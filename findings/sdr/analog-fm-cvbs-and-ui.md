@@ -7,15 +7,15 @@
    - **Live RF canvas (`sdr-canvas.bin`, `OSDR` header `640×360` ARGB):** Renders 256-point FFT + 120-row rolling waterfall + FM discriminator baseband + R1–R8 bar graph.
 2. **UI mod bridge ([`mods/mods/sdr-view/`](../../mods/mods/sdr-view/README.md) + `analog-menu` v0.3.0 + `menu-inject` + `display-hook`):**
    - `odji_analog_start.sh` deploys everything to `/data/local/tmp/odji/` (zero `/vendor` writes) and starts the full IPC pipeline (`menu.cmd`, `analog.cmd`, `analog-on`, `analog.status`, `sdr-canvas.bin`).
-3. **Real-time NTSC/PAL FM-CVBS demodulator ([`sdr/fm_cvbs_demod.c`](../../sdr/fm_cvbs_demod.c), host-verified):**
-   - Freestanding C (`8,176 B` aarch64 object, zero `libm` dependencies) with amplitude-independent `fast_atan2f` FM discriminator, 450 kHz LM1881-style sync separator + leaky integrator, fractional `±½` subcarrier comb-notch filter, quadrature chroma demodulator, and automatic color killer.
+3. **Real-time NTSC/PAL FM-CVBS demodulator ([`sdr/fm_cvbs_demod.c`](../../sdr/fm_cvbs_demod.c), integrated & live-verified on G3 over-the-air):**
+   - Freestanding C (`8,928 B` aarch64 object, zero `libm` dependencies, linked directly into `s2_sdr_daemon` `105,768 B`) with amplitude-independent `fast_atan2f` FM discriminator, 450 kHz LM1881-style sync separator + leaky integrator, flywheel PLL phase acquisition (`hsync_locked`/`missed_hsync`) + plateau midpoint slicing (`0.5 * (sync_avg + blank_avg)`), fractional `±½` subcarrier comb-notch filter, quadrature chroma demodulator, and valid-window burst color killer (`0.014 < amp2 < 0.16`).
+   - **Live over-the-air G3 (`e3t_zv902`, fw `01.00.1400`) analog FPV video decode:** Located a live `5805 MHz` (Band A4, `-38 dBm`) NTSC VTX (`15,737.70 Hz` H-sync, `corr=0.913` @ `15.36 MSPS` `ant=0x04`); `s2_sdr_daemon --analog 5805 --frames 4` decoded live over-the-air video frames (`ANALOG RX OK freq=5805MHz nf=0x0a3b frames=4 sig=-38dBm hsync=70..154 vsync=1..2 cvbs=1`) directly on the E3T ARM64 CPU into `640×360` ARGB `sdr-canvas.bin`.
    - Host benchmarks against synthetic 5.8 GHz VTX signals (`sdr/test_fm_cvbs.c`):
-     - `15.36 MSPS`, 25 dB SNR + color + ±35% multipath fade + +180 kHz LO offset: **`24.96 dB` PSNR**, `5.91 ms/field` (`169.1 fps`), `hsync=776`, `vsync=3`, `color=1`.
-     - `15.36 MSPS`, 10 dB snowy long-range FPV: **`21.90 dB` PSNR**, `hsync=772`, `vsync=3`.
-     - `7.68 MSPS` (`bw_code=3`), 22 dB luma: **`23.77 dB` PSNR**, `2.43 ms/field` (`411.0 fps`).
+     - `15.36 MSPS`, 25 dB SNR + color + ±35% multipath fade + +180 kHz LO offset: **`25.02 dB` PSNR**, `4.13 ms/field` (`242.0 fps`), `hsync=776`, `vsync=3`, `color=1`.
+     - `15.36 MSPS`, 10 dB snowy long-range FPV: **`21.76 dB` PSNR**, `hsync=772`, `vsync=3`.
+     - `7.68 MSPS` (`bw_code=3`), 22 dB luma: **`23.80 dB` PSNR**, `1.72 ms/field` (`581.2 fps`).
 
 **Untested (scoped):**
-- Live over-the-air decoding of a real 5.8 GHz analog CVBS VTX (live lab tests used ambient 5 GHz 802.11 OFDM traffic).
 - Visual on-device presentation of `mod_sdr_view.so` + `mod_analog_menu.so` inside `dji_glasses` running in the `dji_services` SELinux domain.
 
 ---

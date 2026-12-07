@@ -9,9 +9,9 @@
    - `tap=0` (raw ADC), 20 MHz: **61.44 MSPS/antenna** (`~491,520 B/ms`).
 4. **Expanded Band 4 (5470.5–5969.5 MHz, 500 MHz continuous):** Volatile LK ITCM patch expands L1C Band 4 (`NF 0x08ec..0x0adf`), allowing `CMD_TUNE_5G` to lock onto any 0.5 MHz raster frequency across all 48 analog FPV channels (including Raceband R1–R8 `5658..5917 MHz` and Boscam E4–E8 `5645..5945 MHz`) in 90–165 ms.
 5. **Hardware receive-only enforcement:** `is_write_forbidden()` in `s2_ap_hook.c` hard-blocks `TXDFE` (`0x52080000..0x5209ffff` → `0xe0000001`) and `CP/TX-release` (`0x50013150..0x5001315f`).
-6. **Zero-copy `CMD_IQ_STREAM_RAW` (`cmd=13`, offline/host-compiled):** Eliminates the Cortex-M7 AXI copy ceiling (`8.23 MB/s` in `CMD_IQ_STREAM_I8`) by feeding 64 KiB SHARERAM windows directly to CherryUSB DWC3 DMA.
+6. **Zero-copy `CMD_IQ_STREAM_RAW` (`cmd=13`, live-verified):** Feeds 64 KiB SHARERAM windows directly to CherryUSB DWC3 DMA without Cortex-M7 AXI copying, achieving **`25.52 MB/s`** live (`8 MiB` in `313.5 ms` over synchronous 64 KiB `USBDEVFS_BULK` on G3).
 
-**Untested:** Live throughput measurement of `CMD_IQ_STREAM_RAW` (`cmd=13`) paired with async `USBDEVFS_SUBMITURB` on E3T (`bw=3` `30.72 MB/s` / `bw=4` `61.44 MB/s`); manual RX gain override via `g_link_ctx`.
+**Untested:** Live throughput scaling of `CMD_IQ_STREAM_RAW` (`cmd=13`) with pipelined async `USBDEVFS_SUBMITURB` (initial async attempt stopped at `256 KiB` / `18.08 MB/s` before sync `USBDEVFS_BULK` delivered `25.52 MB/s`); manual RX gain override via `g_link_ctx`.
 
 ---
 
@@ -86,8 +86,10 @@ Frequency formula: `f_MHz = 5470.5 + (nf - 0x08ec)` for `nf in [0x08ec, 0x0adf]`
 ## 4. Goggles 3 (`e3t_zv902`, fw `01.00.1400`) Live Verification
 
 - **Multi-target build (`-DTARGET_G3_1400`):** `sdr/build.sh` produces both `s2_ap_hook.bin` (N3 `0900`, `3,717 B`) and `s2_ap_hook_g3.bin` (G3 `1400`, `3,773 B`), auto-selected by `sdr/s2_ap_bringup.py`.
-- **Verified G3 `RXDFE` & L1C differences:**
-  - All 4 chains `RXDFE0..3` (`0x520410b8..40b8`) tick at `1000 Hz` on G3 (`wa521`), while `RXDFE2/3` (`ant_mask=0x0c`) capture works identically (`dump_id=0xc4670000`, `rxdfetop/rfc_id=0xc4680000`, `dump_dst=0x731d8000`).
-  - G3 L1C DTCM addresses: `L1C_DUMP_BASE_PTR=0x71202780`, `L1C_RXDFE_DUMP_CTL=0x71203634`, `L1C_RF_CUR_NF=0x71248f7c`, `g_link_ctx` stock scan slots `0x71286ab0..c8`.
+- **Verified G3 `RXDFE`, DMA packing & scan-cycle behavior (`wa521` + live VTX):**
+  - **All 4 `RXDFE0..3` chains receive 5.8 GHz:** `RXDFE0..3` (`0x520410b8..40b8`) all tick at `1000 Hz` on G3, and capturing `ant=0x03` (`RXDFE0+1`) directly receives the live `5805 MHz` NTSC VTX (`rms ~ 1219/1252`, `15.5 kHz` H-sync `8.1x` over noise), confirming 4-chain 5.8 GHz hardware on G3 (`RXDFE2/3` work identically for 2×2 MIMO).
+  - **`bw=4` DMA ZOH vs single-antenna packing:** With `ant=0x0c` (2 antennas) at `bw=4` (`15.36 MSPS`), the DMA engine shifts 64-bit pairs at `30.72 MHz` by holding each `15.36 MSPS` sample across 2 beats (`50%` zero-order hold duplicates). Using single-antenna `ant=0x04` (`ANT2`) or `ant=0x08` (`ANT3`) writes **true un-duplicated `15.36 MSPS` samples** in the `even` 32-bit words (`245,760` samples = `16.00 ms` per `0x001e0000` `CMD_IQ_CAPTURE`, vs `12.5 ms` ring laps if writing a `14.22 MB/s` `streamraw` file to tmpfs/eMMC).
+  - **35 ms RFIC settle delay & O4 idle scan duty cycle:** `L1C_RF_CUR_NF` (`0x71248f7c`) updates ~15–30 ms before RFIC PLL/AGC unmutes; `tune_5g_sync()` waits `VTASK_DELAY(35)` post-lock for reliable first-shot `SCAN`/`TUNE`. In stock idle O4 search (`sdr state=6`), CP/L1C gates the 5.8 GHz receiver on a **~110 ms cycle** (`~51 ms` active 5.8 GHz / `~60 ms` off), observed in a `136.5 ms` `CMD_IQ_STREAM_I8` capture and handled cleanly by active-window retries in `s2_sdr_daemon`. Stock AGC stays steady across active `16 ms` FM-CVBS fields (`amp ~ 1554..1764`).
+  - G3 L1C DTCM addresses: `L1C_DUMP_BASE_PTR=0x71202780` (`dump_id=0xc4670000`), `L1C_RXDFE_DUMP_CTL=0x71203634`, `L1C_RF_CUR_NF=0x71248f7c`, `g_link_ctx` stock scan slots `0x71286ab0..c8`.
   - G3 Band 4 expansion ITCM patch: `0x71047078=0`, `0x71047084=0x0adf08ec`, `0x71047088=0x00537924`, `0x71047090=0`, `0x710493f4=0x00000888`, `0x710493f8=0x000008ec`, `0x71049408=0x01f40000`, `0x7104940c=0x02270000` (halfword-aligned counts, preserving `band[6].count=0x0227`).
-- **Measured G3 live performance:** USB 3.0 `bench` up to **`27.47 MB/s`**; R1/R4/R8 lock in **`92–163 ms`**; `RXDFE2/3` live I/Q capture at **`15.36 MSPS`** (`bw=4`, R8 `+36.5 dB` PSD over R1) and **`30.72 MSPS`** (`bw=5`); clean `<100 ms` restore to stock O4 hopping (`0x00050856` ↔ `0x00040a00`).
+- **Measured G3 live performance:** USB 3.0 `bench` up to **`27.47 MB/s`**; `CMD_IQ_STREAM_RAW` **`25.52 MB/s`** (`8 MiB` in `313.5 ms`); R1/R4/R8 lock in **`92–163 ms`**; `RXDFE2/3` live I/Q capture at **`15.36 MSPS`** (`bw=4`, R8 `+36.5 dB` PSD over R1) and **`30.72 MSPS`** (`bw=5`); clean `<100 ms` restore to stock O4 hopping (`0x00050856` ↔ `0x00040a00`).

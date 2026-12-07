@@ -54,12 +54,15 @@ typedef struct {
     float    sync_level;       /* tracks 0 IRE sync tip */
     float    white_level;      /* tracks 100 IRE peak white */
     float    level_init;
+    float    sync_thr_locked;  /* smoothed 20 IRE sync/blanking midpoint when locked */
 
     /* Sync detector & flywheel PLL state */
     float    nom_line_samples; /* nominal samples per line (976.21 NTSC / 983.04 PAL @ 15.36M) */
     float    line_pos;         /* sample offset inside current line [0 .. nom_line_samples) */
     int      in_sync;          /* currently below sync threshold */
     int      sync_run;         /* consecutive samples below sync threshold */
+    int      hsync_locked;     /* 1 = flywheel PLL locked to H-sync phase, 0 = acquiring */
+    int      missed_hsync;     /* consecutive free-run lines without H-sync */
     int      vsync_armed;      /* prevents re-triggering V-sync during same vertical interval */
     int      vsync_cooldown;   /* lines until next V-sync allowed */
     int      cur_line;         /* current line index within field */

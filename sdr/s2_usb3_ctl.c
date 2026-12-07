@@ -11,6 +11,9 @@
  *   s2_usb3_ctl read <hex_addr> <hex_len> <outfile>
  *   s2_usb3_ctl iq <outfile> [hex_len] [hex_cfg] [hex_mux0] [hex_mux1]
  *   s2_usb3_ctl iqarm [hex_cfg] [hex_len] [hex_mux0] [hex_mux1]
+ *   s2_usb3_ctl stream [hex_total] [decim] [ant] [shift] [outfile|-]
+ *   s2_usb3_ctl streamraw [hex_total] [ant_hex] [bw_dec] [tap_dec] [outfile|-]
+ *   s2_usb3_ctl restore
  *   s2_usb3_ctl bench [hex_bytes] [hex_addr]
  */
 
@@ -44,8 +47,12 @@ typedef unsigned long      size_t;
 
 /* Linux usbdevice_fs.h ioctls */
 #define USBDEVFS_BULK             0xc0185502UL
+#define USBDEVFS_SUBMITURB        0x8038550aUL
+#define USBDEVFS_DISCARDURB       0x0000550bUL
+#define USBDEVFS_REAPURB          0x4008550cUL
 #define USBDEVFS_CLAIMINTERFACE   0x8004550fUL
 #define USBDEVFS_RELEASEINTERFACE 0x80045510UL
+#define USBDEVFS_URB_TYPE_BULK    3u
 
 struct usbdevfs_bulktransfer {
     u32 ep;
@@ -53,6 +60,21 @@ struct usbdevfs_bulktransfer {
     u32 timeout;
     u32 _pad;
     void *data;
+};
+
+struct usbdevfs_urb {
+    u8   type;
+    u8   endpoint;
+    int  status;
+    u32  flags;
+    void *buffer;
+    int  buffer_length;
+    int  actual_length;
+    int  start_frame;
+    int  number_of_packets;
+    int  error_count;
+    u32  signr;
+    void *usercontext;
 };
 
 struct timespec {
@@ -86,7 +108,9 @@ struct linux_dirent64 {
 #define CMD_TUNE_5G      9u
 #define CMD_SET_BW       10u
 #define CMD_SCAN_CH      11u
-#define CMD_IQ_STREAM_I8 12u
+#define CMD_IQ_STREAM_I8     12u
+#define CMD_IQ_STREAM_RAW    13u
+#define CMD_RESTORE_DIGITAL  14u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -119,7 +143,7 @@ static s64 sys_read(int fd, void *b, size_t n) { return sc6(SYS_read, (u64)fd, (
 static s64 sys_write(int fd, const void *b, size_t n) { return sc6(SYS_write, (u64)fd, (u64)b, n, 0, 0, 0); }
 static s64 sys_ioctl(int fd, u64 req, void *arg) { return sc6(SYS_ioctl, (u64)fd, req, (u64)arg, 0, 0, 0); }
 static s64 sys_getdents64(int fd, void *b, size_t n) { return sc6(SYS_getdents64, (u64)fd, (u64)b, n, 0, 0, 0); }
-static void sys_exit(int code) { sc6(SYS_exit_group, (u64)code, 0, 0, 0, 0, 0); for(;;); }
+__attribute__((unused)) static void sys_exit(int code) { sc6(SYS_exit_group, (u64)code, 0, 0, 0, 0, 0); for(;;); }
 
 static u64 now_us(void)
 {
@@ -316,6 +340,9 @@ static int write_file_all(const char *path, const u8 *buf, u32 len)
 
 /* Static 2 MiB BSS transfer buffer (safe with -Wl,-z,max-page-size=4096) */
 static u8 g_xfer_buf[2u * 1024u * 1024u];
+#define RAW_ASYNC_URBS  8u
+#define RAW_URB_CHUNK   65536u
+static u8 g_async_buf[RAW_ASYNC_URBS][RAW_URB_CHUNK];
 
 static void print_rate(u64 bytes, u64 dt_us)
 {
@@ -334,7 +361,7 @@ static void print_rate(u64 bytes, u64 dt_us)
 int c_main(int argc, char **argv)
 {
     if (argc < 2) {
-        err_str("Usage: s2_usb3_ctl <ping|r32|w32|read|iq|iqarm|tune|bw|scan|stream|bench> ...\n");
+        err_str("Usage: s2_usb3_ctl <ping|r32|w32|read|iq|iqarm|tune|bw|scan|stream|streamraw|restore|bench> ...\n");
         return 2;
     }
 
@@ -510,6 +537,121 @@ int c_main(int argc, char **argv)
         out_str(" decim="); out_u64(decim);
         out_str(" bytes="); out_u64(got);
         out_str(" in "); print_rate(got, dt); out_str("\n");
+    } else if (streq(op, "streamraw")) {
+        /* streamraw [total_hex] [ant_hex] [bw_dec] [tap_dec] [outfile_or_dash] [async] */
+        u32 total = (argc >= 3) ? parse_hex(argv[2]) : 0x00800000u;
+        u32 ant   = (argc >= 4) ? parse_hex(argv[3]) : 0x04u;
+        u32 bw    = (argc >= 5) ? parse_dec(argv[4]) : 0u;
+        u32 tap   = (argc >= 6) ? parse_dec(argv[5]) : 1u;
+        const char *outpath = (argc >= 7) ? argv[6] : NULL;
+        int want_async = (argc >= 8 && streq(argv[7], "async")) ? 1 : 0;
+        s64 ofd = -1;
+        if (outpath && !(outpath[0] == '-' && outpath[1] == 0)) {
+            ofd = sys_open(outpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (ofd < 0) { err_str("ERROR: create streamraw outfile\n"); rc = 1; goto out; }
+        }
+        u64 t0 = now_us();
+        struct odji_rsp rsp;
+        if (send_cmd_hdr(fd, CMD_IQ_STREAM_RAW, total, ant, bw, tap, &rsp, 5000) != 0) {
+            if (ofd >= 0) sys_close((int)ofd);
+            rc = 1; goto out;
+        }
+        u32 expected = rsp.len;
+        u32 got = 0;
+        u32 queued = 0;
+        u32 submitted = 0;
+        int async_ok = want_async;
+        struct usbdevfs_urb urbs[RAW_ASYNC_URBS];
+        if (want_async) {
+            for (u32 i = 0; i < RAW_ASYNC_URBS; i++) {
+                for (u32 b = 0; b < (u32)sizeof(urbs[i]); b++) ((u8 *)&urbs[i])[b] = 0;
+                u32 rem = expected - submitted;
+                if (rem == 0) break;
+                u32 chunk = rem > RAW_URB_CHUNK ? RAW_URB_CHUNK : rem;
+                urbs[i].type = USBDEVFS_URB_TYPE_BULK;
+                urbs[i].endpoint = EP_IN;
+                urbs[i].buffer = g_async_buf[i];
+                urbs[i].buffer_length = (int)chunk;
+                urbs[i].usercontext = (void *)(u64)i;
+                if (sys_ioctl(fd, USBDEVFS_SUBMITURB, &urbs[i]) < 0) {
+                    async_ok = 0;
+                    break;
+                }
+                submitted += chunk;
+                queued++;
+            }
+        }
+        if (async_ok && queued > 0) {
+            while (queued > 0) {
+                struct usbdevfs_urb *reaped = NULL;
+                if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0 || !reaped) {
+                    err_str("ERROR: REAPURB failed\n");
+                    rc = 1;
+                    break;
+                }
+                queued--;
+                if (reaped->status < 0) {
+                    err_str("ERROR: URB status="); out_s64(reaped->status); err_str("\n");
+                    rc = 1;
+                    break;
+                }
+                u32 alen = (u32)reaped->actual_length;
+                if (alen > 0) {
+                    if (ofd >= 0) sys_write((int)ofd, reaped->buffer, alen);
+                    got += alen;
+                }
+                u32 rem = expected - submitted;
+                if (rem > 0) {
+                    u32 chunk = rem > RAW_URB_CHUNK ? RAW_URB_CHUNK : rem;
+                    reaped->status = 0;
+                    reaped->actual_length = 0;
+                    reaped->buffer_length = (int)chunk;
+                    if (sys_ioctl(fd, USBDEVFS_SUBMITURB, reaped) < 0) {
+                        err_str("ERROR: resubmit URB failed\n");
+                        rc = 1;
+                        break;
+                    }
+                    submitted += chunk;
+                    queued++;
+                }
+            }
+            while (queued > 0) {
+                struct usbdevfs_urb *reaped = NULL;
+                for (u32 i = 0; i < RAW_ASYNC_URBS; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
+                if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                queued--;
+            }
+        } else {
+            for (u32 i = 0; i < queued; i++) {
+                struct usbdevfs_urb *reaped = NULL;
+                sys_ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
+                sys_ioctl(fd, USBDEVFS_REAPURB, &reaped);
+            }
+            while (got < expected) {
+                u32 rem = expected - got;
+                u32 chunk = rem > 65536u ? 65536u : rem;
+                s64 n = bulk_xfer(fd, EP_IN, g_xfer_buf, chunk, 5000);
+                if (n < 0) { err_str("ERROR: streamraw bulk IN rc="); out_s64(n); err_str("\n"); rc = 1; break; }
+                if (n == 0) continue;
+                if (ofd >= 0) sys_write((int)ofd, g_xfer_buf, (size_t)n);
+                got += (u32)n;
+            }
+        }
+        if (ofd >= 0) sys_close((int)ofd);
+        u64 dt = now_us() - t0;
+        out_str("STREAM_RAW "); out_str(async_ok ? "async" : "sync");
+        out_str(" ant=0x"); out_hex32(ant);
+        out_str(" bw="); out_u64(bw);
+        out_str(" tap="); out_u64(tap);
+        out_str(" bytes="); out_u64(got);
+        out_str(" in "); print_rate(got, dt); out_str("\n");
+    } else if (streq(op, "restore")) {
+        struct odji_rsp rsp;
+        u32 rb = 0;
+        if (send_cmd_hdr(fd, CMD_RESTORE_DIGITAL, 0, 0, 0, 0, &rsp, 3000) != 0 ||
+            bulk_read_exact(fd, (u8 *)&rb, 4, 3000) != 0) { rc = 1; goto out; }
+        out_str("RESTORE_DIGITAL status=0x"); out_hex32(rsp.status);
+        out_str(" scan_bw=0x"); out_hex32(rb); out_str("\n");
     } else if (streq(op, "bench")) {
         u32 total = (argc >= 3) ? parse_hex(argv[2]) : 0x00800000u; /* 8 MiB */
         u32 src   = (argc >= 4) ? parse_hex(argv[3]) : 0x731d8000u;

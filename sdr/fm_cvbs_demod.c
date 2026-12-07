@@ -136,6 +136,11 @@ static void decode_scanline(fm_cvbs_demod_t *d)
     if (line_sync_h > glob_span * 0.14f && line_sync_h < glob_span * 0.45f) {
         /* 40 IRE sync -> 100 IRE white = 2.5 * sync_h */
         video_span = 0.65f * (line_sync_h * 2.5f) + 0.35f * video_span;
+        /* Anchor sync_thr_locked at exact 50% sync-to-blanking midpoint (20 IRE, bright-scene invariant) */
+        if (d->hsync_locked) {
+            float mid = 0.5f * (sync_avg + blank_avg);
+            d->sync_thr_locked = (d->sync_thr_locked == 0.0f) ? mid : (0.75f * d->sync_thr_locked + 0.25f * mid);
+        }
     }
     if (video_span < 0.04f) video_span = 0.04f;
     float inv_video_span = 1.0f / video_span;
@@ -163,9 +168,10 @@ static void decode_scanline(fm_cvbs_demod_t *d)
             acc_c = (2.0f * acc_c) / (float)cn;
             acc_s = (2.0f * acc_s) / (float)cn;
             float amp2 = acc_c * acc_c + acc_s * acc_s;
-            /* Color killer threshold: burst amplitude >= 0.09 (nominal ~0.18..0.20) */
+            /* Color killer window: valid NTSC/PAL burst sits around amp 0.12..0.25 (amp2 0.014..0.16);
+             * reject weak noise (<0.014) and broadband back-porch FM spikes (>0.16) */
             d->last_burst_amp = amp2;
-            if (amp2 > 0.0081f) {
+            if (amp2 > 0.014f && amp2 < 0.16f) {
                 float r = amp2;
                 for (int k = 0; k < 5; k++) r = 0.5f * (r + amp2 / (r + 1e-9f));
                 float inv_amp = 1.0f / (r + 1e-6f);
@@ -174,6 +180,8 @@ static void decode_scanline(fm_cvbs_demod_t *d)
                 burst_sin = -acc_s * inv_amp;
                 use_chroma = 1;
                 d->color_locked = 1;
+            } else {
+                d->color_locked = 0;
             }
         }
     }
@@ -267,18 +275,25 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
         }
         d->level_init += 1.0f;
     } else {
-        if (vs < d->sync_level)  d->sync_level  += 0.03f * (vs - d->sync_level);
-        else                     d->sync_level  += 0.00003f * (vs - d->sync_level);
+        float ds = vs - d->sync_level;
+        if (ds < -0.35f) ds = -0.35f;
+        if (vs < d->sync_level)  d->sync_level  += 0.03f * ds;
+        else                     d->sync_level  += 0.00003f * ds;
 
-        if (vs > d->white_level) d->white_level += 0.015f * (vs - d->white_level);
-        else                     d->white_level += 0.00002f * (vs - d->white_level);
+        float dw = vs - d->white_level;
+        if (dw > 0.35f) dw = 0.35f;
+        if (vs > d->white_level) d->white_level += 0.015f * dw;
+        else                     d->white_level += 0.00002f * dw;
     }
 
     float span = d->white_level - d->sync_level;
     if (span < 0.08f) span = 0.08f;
 
-    /* Sync slice threshold sits halfway between sync-tip (0.0) and blanking (0.286) = 0.145 */
-    float sync_thr = d->sync_level + 0.145f * span;
+    /* Sync slice threshold sits halfway between sync-tip (0.0) and blanking (0.286) = 0.145;
+     * when locked, prefer the scene-brightness-invariant 50% sync/blanking plateau midpoint */
+    float sync_thr = (d->hsync_locked && d->sync_thr_locked != 0.0f)
+                         ? d->sync_thr_locked
+                         : (d->sync_level + 0.145f * span);
 
     /* Store clean video sample into current scanline buffer */
     if (d->line_len < 2048) {
@@ -293,15 +308,20 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
     if (vs < sync_thr) {
         d->sync_int += 1.0f;
         d->sync_run = (int)d->sync_int;
-        /* Falling-edge H-sync detection inside flywheel window [0.78 .. 1.08] * nom_line */
+        /* Falling-edge H-sync detection: reject V-sync broad pulses (< 0.55*nom) during initial lock,
+         * and tighten to [0.78 .. 1.06]*nom once flywheel PLL is locked */
         if (!d->in_sync && d->sync_run >= min_hsync_s) {
             d->in_sync = 1;
-            if (d->line_pos > d->nom_line_samples * 0.78f) {
+            int min_phase_ok = d->hsync_locked ? (d->line_pos > d->nom_line_samples * 0.78f)
+                                               : (d->line_pos > d->nom_line_samples * 0.55f);
+            if (min_phase_ok) {
                 /* Trim back to the actual falling edge (sync_run + ~0.35 us sync LPF delay) */
                 int lead = d->sync_run + (int)(fs * 0.35e-6f);
                 int trim = d->line_len - lead;
                 if (trim > 0) d->line_len = trim;
-                decode_scanline(d);
+                if (d->hsync_locked) {
+                    decode_scanline(d);
+                }
 
                 /* Preserve the exact leading sync samples already in line_buf */
                 int keep = lead;
@@ -315,6 +335,8 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
                 d->line_pos = (float)keep;
                 d->cur_line++;
                 d->hsync_count++;
+                d->hsync_locked = 1;
+                d->missed_hsync = 0;
                 if (d->vsync_cooldown > 0) d->vsync_cooldown--;
             }
         }
@@ -356,6 +378,11 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
         d->line_len = 0;
         d->line_pos -= d->nom_line_samples;
         d->cur_line++;
+        d->missed_hsync++;
+        if (d->missed_hsync >= 10) {
+            d->hsync_locked = 0;
+            d->sync_thr_locked = 0.0f;
+        }
         if (d->vsync_cooldown > 0) d->vsync_cooldown--;
         if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
             d->cur_line = 0;

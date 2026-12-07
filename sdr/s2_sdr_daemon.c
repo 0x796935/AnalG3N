@@ -31,6 +31,8 @@ typedef long long          s64;
 typedef unsigned long      size_t;
 #define NULL ((void *)0)
 
+#include "fm_cvbs_demod.h"
+
 /* ---- Linux aarch64 syscall numbers ---- */
 #define SYS_unlinkat      35
 #define SYS_openat        56
@@ -506,8 +508,12 @@ static inline s32 fast_fm_discrim(s32 i0, s32 q0, s32 i1, s32 q1)
 }
 
 /* ---- Global daemon & DSP state (static BSS) ---- */
-static u8  g_iq_buf[0x00100000u]; /* 1 MiB I/Q capture buffer */
-static u32 g_psd_db[256];         /* latest 256-bin FFT PSD (0..100 dB) */
+#define ANALOG_IQ_BYTES  0x001e0000u  /* 1,966,080 B = 16.00 ms @ 15.36 MSPS (1-ant un-duplicated) */
+static u8  g_iq_buf[ANALOG_IQ_BYTES]; /* ~1.9 MiB I/Q capture buffer */
+static s16 g_demod_iq[245760 * 2];    /* DC-centered de-interleaved I/Q for FM-CVBS demod */
+static fm_cvbs_demod_t g_demod;
+static int g_demod_inited;
+static u32 g_psd_db[256];             /* latest 256-bin FFT PSD (0..100 dB) */
 static u32 g_psd_peak[256];       /* peak-hold PSD */
 static u8  g_waterfall[120][256]; /* 120-row scrolling waterfall */
 static u32 g_wf_row;
@@ -597,7 +603,7 @@ static u32 thermal_color(u8 v)
 }
 
 static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_num,
-                          s32 sig_db, u32 ant_sel, u32 hsync_score, u32 seq)
+                          s32 sig_db, u32 ant_sel, u32 hsync_score, u32 seq, int use_cvbs)
 {
     g_canvas.hdr.magic       = SDR_CANVAS_MAGIC;
     g_canvas.hdr.w           = CANVAS_W;
@@ -608,6 +614,24 @@ static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_n
     g_canvas.hdr.signal_db   = sig_db;
     g_canvas.hdr.ant_sel     = ant_sel;
     g_canvas.hdr.hsync_score = hsync_score;
+
+    if (use_cvbs) {
+        fm_cvbs_blit_640x360(&g_demod, g_canvas.pixels, (int)CANVAS_W);
+        px_fill(0, 0, CANVAS_W, 24, 0xd0102434);
+        px_fill(0, 23, CANVAS_W, 1, 0xff2fd3c8);
+        char hud[128], *p = hud;
+        p = buf_str(p, "ODJI SDR ");
+        p = buf_str(p, band_lbl); p = buf_u64(p, ch_num);
+        p = buf_str(p, " "); p = buf_u64(p, freq_mhz); p = buf_str(p, "M | ");
+        p = buf_s64(p, sig_db); p = buf_str(p, "dBm | ");
+        p = buf_str(p, g_demod.detected_std == CVBS_STD_PAL ? "PAL " : "NTSC ");
+        p = buf_str(p, g_demod.color_locked ? "CLR | H" : "BW | H");
+        p = buf_u64(p, g_demod.hsync_count);
+        p = buf_str(p, " V"); p = buf_u64(p, g_demod.vsync_count);
+        px_text(8, 8, hud, 0xffe8f7ff);
+        write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, &g_canvas, sizeof(g_canvas));
+        return;
+    }
 
     /* Background */
     px_fill(0, 0, CANVAS_W, CANVAS_H, 0xff08121a);
@@ -737,21 +761,43 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "die=Sparrow2-USB3-5G\n");
-    p = buf_str(p, "air_model=N3-Internal-SDR\n");
+    p = buf_str(p, "air_model=Sparrow2-Internal-SDR\n");
     p = buf_str(p, "air_sw=s2-ap-hook-b4\n");
-    p = buf_str(p, "air_hw=Sparrow2-RXDFE23\n");
+    p = buf_str(p, "air_hw=Sparrow2-RXDFE\n");
     p = buf_str(p, "scan_mask="); p = buf_str(p, g_scan_mask_hex);     p = buf_str(p, "\n");
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
 
-/* ---- Process live I/Q buffer: FFT + Waterfall + FM Discriminator + RSSI ---- */
-static s32 process_iq_frame(const u8 *raw, u32 nbytes, u32 ant_sel, u32 *out_hsync)
+/* ---- Unroll wrapped circular DMA snapshot in-place if needed ---- */
+static void unroll_iq_buf(u32 nbytes, u32 st_reg)
 {
-    u32 npairs = nbytes / 8u; /* 8 B per ANT2+ANT3 pair */
-    if (npairs < 512u) { if (out_hsync) *out_hsync = 0; return -110; }
+    if ((st_reg & 1u) == 0u || nbytes < 16u) return;
+    u32 base_dst = 0x731d8000u;
+    if (st_reg <= base_dst) return;
+    u32 off = (st_reg - base_dst) & ~7u;
+    if (off == 0u || off >= nbytes) return;
+    /* Shift via spare half of g_demod_iq or chunked temp swap in stack? Rotate cleanly in 4 KiB blocks */
+    static u8 rot_tmp[0x001e0000u];
+    u32 tail = nbytes - off;
+    const u8 *src = g_iq_buf;
+    for (u32 i = 0; i < tail; i++) rot_tmp[i] = src[off + i];
+    for (u32 i = 0; i < off; i++)  rot_tmp[tail + i] = src[i];
+    for (u32 i = 0; i < nbytes; i++) g_iq_buf[i] = rot_tmp[i];
+}
+
+/* ---- Process live I/Q buffer: FFT + Waterfall + FM Discriminator + FM-CVBS Video + RSSI ---- */
+static s32 process_iq_frame(const u8 *raw, u32 nbytes, u32 ant_sel, int single_ant,
+                            u32 *out_hsync, int *out_cvbs_ok)
+{
+    u32 npairs = nbytes / 8u;
+    if (npairs < 512u) {
+        if (out_hsync) *out_hsync = 0;
+        if (out_cvbs_ok) *out_cvbs_ok = 0;
+        return -110;
+    }
     const s16 *s = (const s16 *)raw;
 
-    /* Measure ANT2 & ANT3 RMS on first 4096 samples */
+    /* Measure RMS & DC on first 4096 samples */
     u32 n_meas = npairs < 4096u ? npairs : 4096u;
     s64 si2 = 0, sq2 = 0, si3 = 0, sq3 = 0;
     for (u32 k = 0; k < n_meas; k++) {
@@ -769,10 +815,41 @@ static s32 process_iq_frame(const u8 *raw, u32 nbytes, u32 ant_sel, u32 *out_hsy
     }
     u32 rms2 = isqrt32((u32)((e2 * 100ULL) / n_meas)); /* x10 */
     u32 rms3 = isqrt32((u32)((e3 * 100ULL) / n_meas));
-    u32 use_a3 = (ant_sel == 2u) || (ant_sel == 0u && rms3 > rms2);
+    u32 use_a3 = single_ant ? 0u : ((ant_sel == 2u) || (ant_sel == 0u && rms3 > rms2));
     u32 off = use_a3 ? 2u : 0u;
     s32 mi = use_a3 ? mi3 : mi2, mq = use_a3 ? mq3 : mq2;
     u32 rms_x10 = use_a3 ? rms3 : rms2;
+
+    /* Run real-time FM-CVBS demodulator on single-antenna un-duplicated 15.36 MSPS stream */
+    int cvbs_ok = 0;
+    if (single_ant && npairs <= 245760u && rms_x10 >= 800u) {
+        if (!g_demod_inited) {
+            fm_cvbs_init(&g_demod, 15360000u, 1);
+            g_demod_inited = 1;
+        }
+        s64 full_si = 0, full_sq = 0;
+        for (u32 k = 0; k < npairs; k++) {
+            full_si += s[4u * k + 0u];
+            full_sq += s[4u * k + 1u];
+        }
+        s32 fmi = (s32)(full_si / (s64)npairs);
+        s32 fmq = (s32)(full_sq / (s64)npairs);
+        for (u32 k = 0; k < npairs; k++) {
+            s32 vi = (s32)s[4u * k + 0u] - fmi;
+            s32 vq = (s32)s[4u * k + 1u] - fmq;
+            if (vi >  32767) vi =  32767; else if (vi < -32768) vi = -32768;
+            if (vq >  32767) vq =  32767; else if (vq < -32768) vq = -32768;
+            g_demod_iq[2u * k + 0u] = (s16)vi;
+            g_demod_iq[2u * k + 1u] = (s16)vq;
+        }
+        u32 h_before = g_demod.hsync_count;
+        fm_cvbs_process_i16(&g_demod, g_demod_iq, npairs);
+        u32 h_gain = g_demod.hsync_count - h_before;
+        if (h_gain >= 20u || (g_demod.hsync_locked && g_demod.hsync_count >= 50u)) {
+            cvbs_ok = 1;
+        }
+    }
+    if (out_cvbs_ok) *out_cvbs_ok = cvbs_ok;
 
     /* Averaged 256-point FFT across up to 16 non-overlapping blocks */
     u32 nblks = npairs / 256u;
@@ -819,8 +896,13 @@ static s32 process_iq_frame(const u8 *raw, u32 nbytes, u32 ant_sel, u32 *out_hsy
         if ((k & 3u) == 0u && (k >> 2) < 512u) g_fm_scope[k >> 2] = (s8)f;
     }
     if (out_hsync) {
-        u32 sc = (sync_dips * 100u) / 160u;
-        *out_hsync = sc > 100u ? 100u : sc;
+        if (cvbs_ok) {
+            u32 sc = g_demod.hsync_count > 100u ? 100u : g_demod.hsync_count;
+            *out_hsync = sc;
+        } else {
+            u32 sc = (sync_dips * 100u) / 160u;
+            *out_hsync = sc > 100u ? 100u : sc;
+        }
     }
 
     /* Calibrated dBm estimate: rms_x10=30 (rms=3.0 noise floor) -> ~-102 dBm, rms=1000 -> -52 dBm */
@@ -1027,11 +1109,12 @@ int c_main(int argc, char **argv)
         u32 tres[2] = {0};
         s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
         u32 hsync = 0;
+        int cvbs_ok = 0;
         if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, 0x0cu, 0xffffu,
                    &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0) {
-            bdb = process_iq_frame(g_iq_buf, rsp.len, 0u, &hsync);
+            bdb = process_iq_frame(g_iq_buf, rsp.len, 0u, 0, &hsync, &cvbs_ok);
         }
-        render_canvas(1u, BAND_FREQ[bb][bc], BAND_NAMES[bb], bc + 1u, bdb, 0u, hsync, 1u);
+        render_canvas(1u, BAND_FREQ[bb][bc], BAND_NAMES[bb], bc + 1u, bdb, 0u, hsync, 1u, cvbs_ok);
         if (ppm_out) save_canvas_ppm(ppm_out);
         write_analog_status(bdb > -80 ? 1 : 0, bdb, 1u, (u32)((now_us() - t_start) / 1000000ULL));
         close_sparrow2_bulk10(fd);
@@ -1045,22 +1128,32 @@ int c_main(int argc, char **argv)
         u32 rb = 0, tres[2] = {0};
         s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
         s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-        s32 dbm = -105; u32 hsync = 0;
+        s32 dbm = -105; u32 hsync = 0; int cvbs_ok = 0;
         for (u32 f = 1u; f <= test_frames; f++) {
-            if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, 0x0cu, 0xffffu,
-                       &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0) {
-                dbm = process_iq_frame(g_iq_buf, rsp.len, 0u, &hsync);
-                render_canvas(1u, test_freq, "R", 5u, dbm, 0u, hsync, f);
+            s32 f_dbm = -110;
+            for (int tries = 0; tries < 3; tries++) {
+                if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, 0x04u, 0xffffu,
+                           &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0) {
+                    unroll_iq_buf(rsp.len, rsp.status);
+                    f_dbm = process_iq_frame(g_iq_buf, rsp.len, 0u, 1, &hsync, &cvbs_ok);
+                    if (f_dbm > -75) break;
+                }
+                sleep_ms(35);
             }
+            if (f_dbm > dbm || f == 1u) dbm = f_dbm;
+            render_canvas(1u, test_freq, "A", 4u, dbm, 1u, hsync, f, cvbs_ok);
         }
         if (ppm_out) save_canvas_ppm(ppm_out);
         write_analog_status(dbm > -80 ? 1 : 0, dbm, test_frames, (u32)((now_us() - t_start) / 1000000ULL));
-        char msg[128], *mp = msg;
+        char msg[160], *mp = msg;
         mp = buf_str(mp, "ANALOG RX OK freq="); mp = buf_u64(mp, test_freq);
         mp = buf_str(mp, "MHz nf=0x"); mp = buf_hex16(mp, nf);
         mp = buf_str(mp, " frames="); mp = buf_u64(mp, test_frames);
         mp = buf_str(mp, " sig="); mp = buf_s64(mp, dbm);
-        mp = buf_str(mp, "dBm hsync="); mp = buf_u64(mp, hsync); mp = buf_str(mp, "\n");
+        mp = buf_str(mp, "dBm hsync="); mp = buf_u64(mp, g_demod.hsync_count);
+        mp = buf_str(mp, " vsync="); mp = buf_u64(mp, g_demod.vsync_count);
+        mp = buf_str(mp, " cvbs="); mp = buf_u64(mp, (u64)cvbs_ok);
+        mp = buf_str(mp, "\n");
         out_str(msg);
         close_sparrow2_bulk10(fd);
         return 0;
@@ -1155,8 +1248,9 @@ int c_main(int argc, char **argv)
                             }
                         } else if (starts_with(line, "set-mode digital")) {
                             cur_mode = 0;
+                            g_demod_inited = 0;
                             restore_digital_mode(fd);
-                            render_canvas(0u, cur_freq, BAND_NAMES[cur_band], cur_ch, -110, cur_ant, 0u, ++frames);
+                            render_canvas(0u, cur_freq, BAND_NAMES[cur_band], cur_ch, -110, cur_ant, 0u, ++frames, 0);
                         } else if (starts_with(line, "search ")) {
                             int do_all = starts_with(line + 7, "all");
                             u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
@@ -1168,7 +1262,7 @@ int c_main(int argc, char **argv)
                                 s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                             }
                             render_canvas(cur_mode ? 1u : 2u, cur_freq, BAND_NAMES[cur_band], cur_ch,
-                                          cur_dbm, cur_ant, hsync, ++frames);
+                                          cur_dbm, cur_ant, hsync, ++frames, 0);
                         } else if (starts_with(line, "set-antenna ")) {
                             cur_ant = (u32)parse_dec(line + 12);
                         } else if (starts_with(line, "capture")) {
@@ -1190,16 +1284,21 @@ int c_main(int argc, char **argv)
             }
         }
 
-        /* 3. If in ANALOG mode, continuously capture live I/Q + render FFT/waterfall/FM canvas */
+        /* 3. If in ANALOG mode, capture live 16 ms un-duplicated 15.36 MSPS I/Q + demodulate FM-CVBS */
         if (cur_mode == 1) {
-            if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, 0x0cu, 0xffffu,
+            u32 amask = (cur_ant == 2u) ? 0x08u : 0x04u;
+            if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, amask, 0xffffu,
                        &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0) {
-                cur_dbm = process_iq_frame(g_iq_buf, rsp.len, cur_ant, &hsync);
-                frames++;
-                render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant, hsync, frames);
-                if ((frames & 3u) == 0u) {
-                    write_analog_status(cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
-                                        (u32)((now_us() - t_start) / 1000000ULL));
+                int cvbs_ok = 0;
+                unroll_iq_buf(rsp.len, rsp.status);
+                cur_dbm = process_iq_frame(g_iq_buf, rsp.len, cur_ant, 1, &hsync, &cvbs_ok);
+                if (cur_dbm > -75 || cvbs_ok) {
+                    frames++;
+                    render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant, hsync, frames, cvbs_ok);
+                    if ((frames & 3u) == 0u) {
+                        write_analog_status(cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
+                                            (u32)((now_us() - t_start) / 1000000ULL));
+                    }
                 }
             } else {
                 /* Reopen USB handle cleanly if Sparrow2 re-enumerated */

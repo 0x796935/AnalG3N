@@ -238,6 +238,9 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
         if (cur == nf) break;
         VTASK_DELAY(1);
     }
+    if (cur == nf && ms > 0u) {
+        VTASK_DELAY(35); /* RFIC PLL/AGC stays muted ~15-30 ms after CUR_NF updates */
+    }
     if (out_ms) *out_ms = ms;
     return cur;
 }
@@ -418,6 +421,7 @@ static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_
     VTASK_DELAY(2);
 
     REG32(base + 0x38u) = 0u;
+    REG32(base + 0x20u) = 0x55aau;
     REG32(base + 0x24u) = (tap ? 0x00103100u : 0x00123100u);
     REG32(base + 0x28u) = ring_len;
     REG32(base + 0x2cu) = ring_base;

@@ -1,0 +1,8 @@
+{
+  "name": "switch-aircraft",
+  "version": "1.0.0",
+  "target": "dji_glasses",
+  "description": "Adds native Analog FPV entry to Goggles 3 Status -> Switch Aircraft menu",
+  "author": "OpenDJI",
+  "license": "MIT"
+}

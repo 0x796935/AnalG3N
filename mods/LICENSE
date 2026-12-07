@@ -19,13 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-IMPORTANT: This license covers ONLY the original code in this directory
-(mods/). It does not cover any DJI vendor code or binaries, which are NOT
-included here and must not be redistributed. If any file in this directory is
-ever derived from AGPL-3.0 code (e.g. natartos/toolya), that file must be
-marked and re-licensed under AGPL-3.0 instead — see mods/NOTICE. As of
-2026-11-28 no AGPL code is copied; the loader pattern is re-implemented from
-scratch.

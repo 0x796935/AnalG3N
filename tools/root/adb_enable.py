@@ -91,30 +91,44 @@ def selftest() -> None:
     print(f"selftest ok ({got})")
 
 
-def find_device():
-    import usb.core
-
-    dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
-    if dev is None:
-        sys.exit("no DJI goggles (2ca3:0020) found — connect the goggles and retry")
-    return dev
-
-
-def claim(dev):
-    import usb.util
-
-    cfg = dev.get_active_configuration()
-    iface = None
+def _find_duml_iface(dev):
+    cfg = None
+    try:
+        cfg = dev.get_active_configuration()
+    except Exception:
+        cfg = next(iter(dev), None)
+    if cfg is None:
+        return None
     for itf in cfg:
         if (itf.bInterfaceClass, itf.bInterfaceSubClass, itf.bInterfaceProtocol) == (
             IFACE_CLASS,
             IFACE_SUBCLASS,
             IFACE_PROTOCOL,
         ):
-            iface = itf
-            break
+            eps = {ep.bEndpointAddress for ep in itf}
+            if EP_OUT in eps and EP_IN in eps:
+                return itf
+    return None
+
+
+def find_device():
+    import usb.core
+
+    devs = list(usb.core.find(find_all=True, idVendor=VENDOR_ID, idProduct=PRODUCT_ID) or [])
+    if not devs:
+        sys.exit("no DJI goggles (2ca3:0020) found — connect the goggles and retry")
+    for dev in devs:
+        if _find_duml_iface(dev) is not None:
+            return dev
+    sys.exit("DUML interface ff/43/01 with endpoints 0x04/0x85 not found (device not in DUML mode?)")
+
+
+def claim(dev):
+    import usb.util
+
+    iface = _find_duml_iface(dev)
     if iface is None:
-        sys.exit("DUML interface ff/43/01 not found (device not in DUML mode?)")
+        sys.exit("DUML interface ff/43/01 (0x04/0x85) not found (device not in DUML mode?)")
     usb.util.claim_interface(dev, iface.bInterfaceNumber)
     return iface
 

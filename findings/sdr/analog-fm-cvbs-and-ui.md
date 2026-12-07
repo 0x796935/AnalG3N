@@ -1,9 +1,9 @@
 # Internal Analog SDR Daemon, FM-CVBS Demodulator & UI Bridge
 
-**Confirmed live (N3 fw `01.00.0900` + E3T Linux):**
+**Confirmed live (N3 fw `01.00.0900` & G3 fw `01.00.1400` + E3T Linux):**
 1. **`s2_sdr_daemon` ([`sdr/s2_sdr_daemon.c`](../../sdr/s2_sdr_daemon.c)):** Freestanding static ARM64 daemon (`-nostdlib`, zero libc dependencies) running on the goggles' E3T CPU over `usb0bulk10` (`2ca3:1020`).
-   - **47-channel 5.8 GHz hardware scanner:** Sweeps Raceband R1–R8, Band A/B/E/F/H (`5645–5953 MHz`) in ~7 s, writing `scan-results.txt` and updating the 88-bit `scan_mask` in `analog.status`.
-   - **`<100 ms` `DIGITAL ↔ ANALOG` switch:** `set-mode analog` locks the requested 5.8 GHz channel; `set-mode digital` instantly restores stock O4 scan registers (`0x7125331c = 0x00050402`, `0x71253324 = 0x0a000200`, `0x71253328 = 0x00010856`).
+   - **47-channel 5.8 GHz hardware scanner:** Sweeps Raceband R1–R8, Band A/B/E/F/H (`5645–5953 MHz`) in ~7 s, writing `scan-results.txt` and updating the 88-bit `scan_mask` in `analog.status` (verified live on N3 and G3, `-91` to `-51 dBm` on G3).
+   - **`<100 ms` `DIGITAL ↔ ANALOG` switch:** `set-mode analog` locks the requested 5.8 GHz channel; `set-mode digital` issues target-agnostic `CMD_RESTORE_DIGITAL` (`cmd=14`) to instantly restore stock O4 scan registers (N3 `0x7125331c..28` / G3 `0x71286ab0..c8`), immediately resuming live hopping on both N3 and G3.
    - **Live RF canvas (`sdr-canvas.bin`, `OSDR` header `640×360` ARGB):** Renders 256-point FFT + 120-row rolling waterfall + FM discriminator baseband + R1–R8 bar graph.
 2. **UI mod bridge ([`mods/mods/sdr-view/`](../../mods/mods/sdr-view/README.md) + `analog-menu` v0.3.0 + `menu-inject` + `display-hook`):**
    - `odji_analog_start.sh` deploys everything to `/data/local/tmp/odji/` (zero `/vendor` writes) and starts the full IPC pipeline (`menu.cmd`, `analog.cmd`, `analog-on`, `analog.status`, `sdr-canvas.bin`).

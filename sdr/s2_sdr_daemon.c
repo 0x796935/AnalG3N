@@ -99,12 +99,9 @@ struct linux_dirent64 {
 #define CMD_TUNE_5G      9u
 #define CMD_SET_BW       10u
 #define CMD_SCAN_CH      11u
-#define CMD_IQ_STREAM_I8 12u
-
-/* Stock L1C digital scan registers (for <100 ms restore to stock O4 scanning) */
-#define L1C_SCAN_BW      0x7125331cu
-#define L1C_SCAN_SLOT0   0x71253324u
-#define L1C_SCAN_SLOT1   0x71253328u
+#define CMD_IQ_STREAM_I8     12u
+#define CMD_IQ_STREAM_RAW    13u
+#define CMD_RESTORE_DIGITAL  14u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -928,9 +925,7 @@ static void restore_digital_mode(int fd)
 {
     struct odji_rsp rsp;
     u32 rb = 0;
-    s2_cmd(fd, CMD_SET_BW, 5u, 0, 0, 0, &rsp, &rb, 4u, 3000);
-    s2_cmd(fd, CMD_W32, L1C_SCAN_SLOT0, 0x0a000200u, 0, 0, &rsp, &rb, 4u, 3000);
-    s2_cmd(fd, CMD_W32, L1C_SCAN_SLOT1, 0x00010856u, 0, 0, &rsp, &rb, 4u, 3000);
+    s2_cmd(fd, CMD_RESTORE_DIGITAL, 0, 0, 0, 0, &rsp, &rb, 4u, 3000);
 }
 
 /* ---- Load persisted scan-results.txt so Raceband R1-R8 bars show immediately ---- */

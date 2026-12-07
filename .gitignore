@@ -9,6 +9,7 @@ __pycache__/
 mods/build/
 mods/build_host/
 sdr/s2_ap_hook.bin
+sdr/s2_ap_hook_*.bin
 sdr/s2_sdr_agent.bin
 sdr/s2_sdr_daemon
 sdr/s2_usb3_ctl

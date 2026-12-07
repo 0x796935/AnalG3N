@@ -74,30 +74,43 @@ class UsbTransport:
                 "pip install pyusb"
             ) from exc
 
-        dev = usb.core.find(idVendor=vid, idProduct=pid)
-        if dev is None:
+        devs = list(usb.core.find(find_all=True, idVendor=vid, idProduct=pid) or [])
+        if not devs:
             raise TransportError(
                 f"no goggles {vid:04x}:{pid:04x} on USB — connect in PC/OTG "
                 "mode (Settings > About > OTG Wired Connection) and retry"
             )
 
         # Validate the DUML interface exists in the active configuration.
-        try:
-            cfg = dev.get_active_configuration()
-        except usb.core.USBError as exc:
-            raise TransportError(f"cannot read active configuration: {exc}") from exc
-        interfaces = [i for i in cfg if i.bInterfaceNumber == iface]
-        if not interfaces:
+        # On Windows (libusb-win32), each composite interface appears as a separate handle.
+        dev = None
+        intf = None
+        seen_ifaces: list[int] = []
+        last_cfg_err: Exception | None = None
+        for candidate in devs:
+            try:
+                cfg = candidate.get_active_configuration()
+            except usb.core.USBError as exc:
+                last_cfg_err = exc
+                continue
+            for i in cfg:
+                seen_ifaces.append(i.bInterfaceNumber)
+                if i.bInterfaceNumber == iface:
+                    endpoints = {ep.bEndpointAddress for ep in i}
+                    if ep_out in endpoints and ep_in in endpoints:
+                        dev = candidate
+                        intf = i
+                        break
+            if dev is not None:
+                break
+
+        if dev is None or intf is None:
+            if not seen_ifaces and last_cfg_err is not None:
+                raise TransportError(f"cannot read active configuration: {last_cfg_err}") from last_cfg_err
             raise TransportError(
-                f"interface {iface} (MI{iface}) not found; the device exposes: "
-                + ", ".join(str(i.bInterfaceNumber) for i in cfg)
-            )
-        intf = interfaces[0]
-        endpoints = {ep.bEndpointAddress for ep in intf}
-        if ep_out not in endpoints or ep_in not in endpoints:
-            raise TransportError(
-                f"MI{iface} lacks the DUML endpoints 0x{ep_out:02x}/0x{ep_in:02x} "
-                f"(has {', '.join(f'{e:#04x}' for e in sorted(endpoints))})"
+                f"interface {iface} (MI{iface}) with endpoints 0x{ep_out:02x}/0x{ep_in:02x} "
+                f"not found; exposed interfaces: "
+                + ", ".join(str(n) for n in sorted(set(seen_ifaces)))
             )
 
         try:

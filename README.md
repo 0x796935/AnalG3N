@@ -10,9 +10,9 @@
 
 | Area | Status | What Is Solved |
 |---|---|---|
-| **Sparrow2 Radio Die Opened (Retail)** | ✅ Live (N3 `0900`) | `gpio0` pulse → BootROM `2ca3:0040` → `usbfs`-only `brload` → Little Kernel `18d1:d00d` (`eagle-fpga`), interactive `/dev/ttyS1` console (`20` cmds), and **all 6 die images decrypted to plaintext** (`1.77 MB`). |
-| **Internal 5.8 GHz SDR & 2×2 MIMO I/Q** | ✅ Live (N3 `0900`) | Volatile Cortex-M7 AP hook (`s2_ap_hook.c` @ `0x00051000`) opens `usb0bulk10` (`27.37 MB/s` USB 3.0), captures live **`15.36 / 30.72 / 61.44 MSPS`** I/Q from `RXDFE2/3`, and expands Band 4 to **`5470.5–5969.5 MHz`**. |
-| **Live SDR Daemon & UI Bridge** | ✅ Live / ⚠️ Host | Static ARM64 `s2_sdr_daemon` runs a 47-channel 5.8 GHz scanner, `<100 ms` `DIGITAL ↔ ANALOG` switch, and live FFT/waterfall canvas (`sdr-canvas.bin`). Freestanding `fm_cvbs_demod.c` verified offline (`24.96 dB` PSNR @ `169 fps`; live VTX calibration next). |
+| **Sparrow2 Radio Die Opened (Retail)** | ✅ Live (N3 `0900` & G3 `1400`) | `gpio0` pulse → BootROM `2ca3:0040` → `usbfs`-only `brload` → Little Kernel `18d1:d00d` (`eagle-fpga`), interactive `/dev/ttyS1` console (`20` cmds), and **all 6 die images decrypted to plaintext** on both N3 and G3. |
+| **Internal 5.8 GHz SDR & 2×2 MIMO I/Q** | ✅ Live (N3 `0900` & G3 `1400`) | Volatile Cortex-M7 AP hook (`s2_ap_hook.c` @ `0x00051000`, `s2_ap_hook.bin` / `s2_ap_hook_g3.bin`) opens `usb0bulk10` (`27.37 MB/s` N3 / `27.47 MB/s` G3 USB 3.0), captures live **`15.36 / 30.72 / 61.44 MSPS`** I/Q from `RXDFE2/3`, locks Raceband R1–R8 (`92–163 ms` G3), and expands Band 4 to **`5470.5–5969.5 MHz`**. |
+| **Live SDR Daemon & UI Bridge** | ✅ Live / ⚠️ Host | Static ARM64 `s2_sdr_daemon` runs a 47-channel 5.8 GHz scanner, `<100 ms` `DIGITAL ↔ ANALOG` switch (`CMD_RESTORE_DIGITAL`), and live FFT/waterfall canvas (`sdr-canvas.bin`) on N3 & G3. Freestanding `fm_cvbs_demod.c` verified offline (`24.96 dB` PSNR @ `237.7 fps`; live VTX calibration next). |
 | **ADB Root on N3 & G3** | ✅ Live | N3 `fw 0900`: `dji_blackbox` `19/31` RCE + `sys_perf` / host auto-root (`u:r:su:s0`). G3 `fw 1400`: `adb_enable.py` (`07/60..65`). |
 | **Safe Partition Backup & Die Rescue** | ⚠️ Selftest Pass | 9-gate `safe_restore.py` (`backup` / `verify` / `restore`) and BootROM → LK `rescue_die.py`. |
 | **On-Device Mod Framework (`mods/`)** | ✅ / ⚠️ Host | MIT `LD_PRELOAD` loader with `flock` crash guard, `analog-menu` v0.3.0, `sdr-view`, `menu-inject`, `display-hook`, `input-guard`. |
@@ -83,8 +83,10 @@ python3 tools/safe-restore/safe_restore.py backup --out ~/goggles-backup
 
 ### 3. Build & Launch the Internal Sparrow2 SDR Stack
 
+`sdr/s2_ap_bringup.py` and `sdr/sparrow2_lk_dump.py` auto-detect both **Goggles N3 (`e3t_zv300`)** and **Goggles 3 (`e3t_zv902`)**, and run on both Linux and Windows (`libusb-win32` + WSL2 toolchain).
+
 ```sh
-# 1. Cross-compile Sparrow2 Cortex-M7 hook + ARM64 daemon + usbfs die_probe
+# 1. Cross-compile Sparrow2 Cortex-M7 hooks (N3 + G3) + ARM64 daemon + usbfs die_probe
 ./sdr/build.sh
 
 # 2. Cross-compile UI/SDR mods via Android NDK r27c Docker image

@@ -18,6 +18,7 @@ Uses battle-tested sparrow2_lk_dump helpers to:
 """
 from __future__ import annotations
 
+import posixpath
 import subprocess
 import sys
 import time
@@ -27,7 +28,44 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import sparrow2_lk_dump as s2  # noqa: E402
 
-HOOK_BIN = ROOT / "s2_ap_hook.bin"
+PROFILES = {
+    "e3t_zv300": {
+        "label": "Goggles N3 (e3t_zv300, fw 01.00.0900)",
+        "hook_bin": ROOT / "s2_ap_hook.bin",
+        "omc_check_addr": 0x88C,
+        "omc_slot": 0x890,
+        "expected_omc": "00028781",
+        "l1c_band4_check": 0x71047E3C,
+        "l1c_band4_patches": [
+            (0x71047E30, 0x00000000),  # disable uncal entry[3]
+            (0x71047E3C, 0x0ADF08EC),  # entry[4]: nf 2284..2783
+            (0x71047E40, 0x00537924),  # base_khz = 5470500 (exact match @2539)
+            (0x71047E48, 0x00000000),  # disable uncal entry[5]
+            (0x7104B054, 0x00000888),  # band[3].start = 0
+            (0x7104B058, 0x000008EC),  # band[4].start = 2284, band[5].start = 0
+            (0x7104B064, 0x00000064),  # band[3].count = 0
+            (0x7104B068, 0x000001F4),  # band[4].count = 500, band[5].count = 0
+        ],
+    },
+    "e3t_zv902": {
+        "label": "Goggles 3 (e3t_zv902, fw 01.00.1400)",
+        "hook_bin": ROOT / "s2_ap_hook_g3.bin",
+        "omc_check_addr": 0x894,
+        "omc_slot": 0x898,
+        "expected_omc": "0000a625",
+        "l1c_band4_check": 0x71047084,
+        "l1c_band4_patches": [
+            (0x71047078, 0x00000000),  # disable uncal entry[3]
+            (0x71047084, 0x0ADF08EC),  # entry[4]: nf 2284..2783
+            (0x71047088, 0x00537924),  # base_khz = 5470500 (exact match @2539)
+            (0x71047090, 0x00000000),  # disable uncal entry[5]
+            (0x710493F4, 0x00000888),  # band[2].start=0x888, band[3].start = 0
+            (0x710493F8, 0x000008EC),  # band[4].start = 2284, band[5].start = 0
+            (0x71049408, 0x01F40000),  # band[3].count = 0, band[4].count = 500
+            (0x7104940C, 0x02270000),  # band[5].count = 0, preserve band[6].count = 0x227
+        ],
+    },
+}
 USB3_CTL = ROOT / "s2_usb3_ctl"
 
 STAGES = [
@@ -61,21 +99,27 @@ def wait_usb_pid(transport: str, pid: str, timeout: float = 12.0) -> str | None:
 
 
 def main() -> int:
-    if not HOOK_BIN.exists() or not USB3_CTL.exists():
+    transport, product = s2.detect_goggles_transport()
+    if product not in PROFILES:
+        print(f"ERROR: Unsupported goggles product {product!r}", file=sys.stderr)
+        return 1
+    prof = PROFILES[product]
+    hook_bin: Path = prof["hook_bin"]
+
+    if not hook_bin.exists() or not USB3_CTL.exists():
         print("ERROR: Run sdr/build.sh first!", file=sys.stderr)
         return 1
 
-    transport = s2.detect_n3_transport()
     die_probe = "/data/local/tmp/die_probe"
-    print(f"[*] Target N3 detected at adb transport {transport}", flush=True)
+    print(f"[*] Target {prof['label']} detected at adb transport {transport}", flush=True)
 
-    subprocess.check_call(["adb", "-t", transport, "push", str(HOOK_BIN), "/data/local/tmp/s2_ap_hook.bin"])
+    subprocess.check_call(["adb", "-t", transport, "push", str(hook_bin), "/data/local/tmp/s2_ap_hook.bin"])
     subprocess.check_call(["adb", "-t", transport, "push", str(USB3_CTL), "/data/local/tmp/s2_usb3_ctl"])
     s2.run_adb(transport, "chmod 755 /data/local/tmp/s2_usb3_ctl", timeout=5.0)
 
-    hook_sz = HOOK_BIN.stat().st_size
+    hook_sz = hook_bin.stat().st_size
     copy_sz = (hook_sz + 0xfff) & ~0xfff
-    print(f"[*] s2_ap_hook.bin: {hook_sz} B -> 0x00051000 (copy 0x{copy_sz:x} B)", flush=True)
+    print(f"[*] {hook_bin.name}: {hook_sz} B -> 0x00051000 (copy 0x{copy_sz:x} B)", flush=True)
 
     console: s2.LkConsole | None = None
     try:
@@ -108,11 +152,16 @@ def main() -> int:
         print("[+] All 12 stock Sparrow2 images staged (ap.img decrypted @ 0x400)", flush=True)
         console.sync_prompt()
 
-        # Verify AP do_system_init[omc_init] @ 0x890 is stock 0x00028781
-        pre = lk_cmd("dw 0x88c 8")
-        print(f"[*] Pre-patch 0x88c: {pre}", flush=True)
-        if "00028781" not in pre.lower():
-            raise RuntimeError(f"Unexpected word at 0x890 (expected 00028781): {pre}")
+        # Verify AP do_system_init[omc_init] matches stock target expectation
+        omc_check_addr = prof["omc_check_addr"]
+        omc_slot = prof["omc_slot"]
+        expected_omc = prof["expected_omc"]
+        pre = lk_cmd(f"dw 0x{omc_check_addr:x} 8")
+        print(f"[*] Pre-patch 0x{omc_check_addr:x}: {pre}", flush=True)
+        if expected_omc not in pre.lower():
+            raise RuntimeError(
+                f"Unexpected word at 0x{omc_slot:x} (expected {expected_omc}): {pre}"
+            )
 
         # Download s2_ap_hook.bin into LK fastboot buffer (0x61128000) -> AP ITCM 0x51000
         out = s2.run_adb(
@@ -130,24 +179,19 @@ def main() -> int:
         print(f"[*] Hook @ 0x51000: {post_hook}", flush=True)
 
         # Patch 1 word in AP do_system_init: omc_init -> odji_omc_hook (0x00051001)
-        lk_cmd("mw 0x890 0x00051001")
+        lk_cmd(f"mw 0x{omc_slot:x} 0x00051001")
 
         # Expand L1C calibrated Band 4 (5.8 GHz) in volatile L1C ITCM from 5725.5..5874.5 MHz
         # to full continuous 5470.5..5969.5 MHz (NF 0x08ec..0x0adf, 500 MHz -> all 48 analog
         # FPV channels incl. Raceband R1-R8 5658..5917 MHz & Boscam E4-E8 5645..5945 MHz).
-        pre_l1c = lk_cmd("dw 0x71047e3c 4")
+        l1c_check = prof["l1c_band4_check"]
+        pre_l1c = lk_cmd(f"dw 0x{l1c_check:x} 4")
         if "0a8009eb" in pre_l1c.lower():
-            lk_cmd("mw 0x71047e30 0x00000000", wait=0.05)  # disable uncal entry[3]
-            lk_cmd("mw 0x71047e3c 0x0adf08ec", wait=0.05)  # entry[4]: nf 2284..2783
-            lk_cmd("mw 0x71047e40 0x00537924", wait=0.05)  # base_khz = 5470500 (exact match @2539)
-            lk_cmd("mw 0x71047e48 0x00000000", wait=0.05)  # disable uncal entry[5]
-            lk_cmd("mw 0x7104b054 0x00000888", wait=0.05)  # band[3].start = 0
-            lk_cmd("mw 0x7104b058 0x000008ec", wait=0.05)  # band[4].start = 2284, band[5].start = 0
-            lk_cmd("mw 0x7104b064 0x00000064", wait=0.05)  # band[3].count = 0
-            lk_cmd("mw 0x7104b068 0x000001f4", wait=0.05)  # band[4].count = 500, band[5].count = 0
+            for paddr, pval in prof["l1c_band4_patches"]:
+                lk_cmd(f"mw 0x{paddr:x} 0x{pval:08x}", wait=0.05)
             print("[+] L1C Band 4 expanded to full 5470.5..5969.5 MHz (NF 0x08ec..0x0adf)", flush=True)
         else:
-            print(f"[!] L1C 0x71047e3c mismatch (skipping band expansion): {pre_l1c}", flush=True)
+            print(f"[!] L1C 0x{l1c_check:x} mismatch (skipping band expansion): {pre_l1c}", flush=True)
 
         # Redirect data-partition tbb entries (r5 in {2,3,4,5,6,8,9}) to 0x06 (stock AP boot path
         # at 0x6110bcd4: fastboot_okay + "ghs" + lk_init_level USB teardown + arch_chain_load(0x400))!
@@ -178,7 +222,7 @@ def main() -> int:
             print("[!] Full AP UART log:\n" + boot_lines)
             raise RuntimeError("Sparrow2 hooked AP did not enumerate 2ca3:1020!")
 
-        dev_dir = str(Path(dev_hit).parent)
+        dev_dir = posixpath.dirname(dev_hit)
         spd = s2.run_adb(transport, f"cat {dev_dir}/speed 2>/dev/null || true", timeout=5.0).strip()
         print(f"[+] Hooked AP enumerated 2ca3:1020 at {dev_dir} (speed={spd} Mbps)!", flush=True)
 

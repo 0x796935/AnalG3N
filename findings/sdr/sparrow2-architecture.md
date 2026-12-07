@@ -1,12 +1,12 @@
 # Sparrow2 Radio Die Architecture, BootROM, LK Console & Plaintext Extraction
 
-**Confirmed live (retail Goggles N3 `e3t_zv300`, fw `01.00.0900` build `29024`, `SE_PRODUCT_LCS`):**
+**Confirmed live (retail Goggles N3 `e3t_zv300`, fw `01.00.0900` build `29024`, and Goggles 3 `e3t_zv902`, fw `01.00.1400` build `32055`, `SE_PRODUCT_LCS`):**
 1. **Internal USB 3.0 topology:** The booted Sparrow2 die ("C5") enumerates on the goggles' internal xHCI bus (`2-1`) as **`2ca3:1020`** (`5000 Mbps`, USB composite class `EF`, 11 vendor-specific `ff/43/01` interfaces). Interfaces **4, 7, 8, 9** are held by `usbfs` (`dji_sdrs_agent`), while **0, 1, 2, 3, 5, 6, 10** are unclaimed. Goggles 3 (`ZV902`, fw `1400`) shares the exact same `2ca3:1020` C5 die and 11-interface map.
 2. **Volatile BootROM → LK recovery/entry path:** Stopping `dji_sdrs_agent` (`setprop dji.sdrs_agent_service 0`) and pulsing `gpio0` (`0 → 11 ms → 1`) resets Sparrow2 into BootROM **`2ca3:0040`** on USB bus `1-1`. Our freestanding `usbfs`-only loader [`sdr/die-usb/die_probe.c`](../../sdr/die-usb/die_probe.c) executes the full `brload` handshake (`enuflag 0x7c2a5260`, `'D'` → `'J'` → `'I'`), bringing up Little Kernel (LK) fastboot **`18d1:d00d`** (`product: eagle-fpga`, `version: 0.5`).
 3. **Interactive LK UART console (`] `) on `/dev/ttyS1` (921600 8N1):** During the volatile LK window, `/dev/ttyS1` is a bidirectional console with **20 built-in commands** (`help`, `dw`/`dh`/`db`, `mw`/`mh`/`mb`, `fw`/`fh`/`fb`, `mc`, `hexdump`, `hexdump8_ex`, `chain <addr>`, etc.).
-4. **100% plaintext decryption of all 6 Sparrow2 firmware images (`1.77 MB` total):** By staging stock signed images through LK's `fastboot flash` (which verifies and decrypts them in RAM using the die's own hardware keys) and reading RAM via [`sdr/sparrow2_lk_dump.py`](../../sdr/sparrow2_lk_dump.py), all 6 images (`lk`, `scp`, `dsp`, `l1c`, `cp`, `ap`) were recovered in plaintext with verified checksums.
+4. **100% plaintext decryption of all 6 Sparrow2 firmware images:** By staging stock signed images through LK's `fastboot flash` (which verifies and decrypts them in RAM using the die's own hardware keys) and reading RAM via [`sdr/sparrow2_lk_dump.py`](../../sdr/sparrow2_lk_dump.py), N3 (`1.77 MB`) and G3 (`lk_bllk`, `ap_bllk`, `l1c_bllk`, `l1c_seg1`) images were dumped live in plaintext (`mb 0x6110bcc9 0x57` patch is identical on N3 `0900` and G3 `1400`). G3 uses a newer firmware build (`ap.img` `317,344 B`, `l1c.img` `644,736 B`, `cp.img` `509,312 B`, `dsp.img` `255,648 B`, `bootarea.img` `131,072 B`, `scp.img` `46,816 B`).
 
-**Untested / Scoped:** `cmd-addr` validation in unsigned `SDRH` modules via `fastboot flash`; live LK console execution on G3 (though G3 UART boot logs show the identical `I:entering main console loop` and `] ` prompt).
+**Untested / Scoped:** `cmd-addr` validation in unsigned `SDRH` modules via `fastboot flash`.
 
 ---
 

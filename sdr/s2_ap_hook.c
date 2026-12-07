@@ -20,7 +20,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* ---- Verified N3 01.00.0900 AP Thumb-2 symbols (bit0 = 1) ---- */
 typedef int      (*omc_init_fn)(void);
 typedef void     (*ap_log_fn)(int level, const char *fmt, ...);
 typedef int      (*kal_task_create_fn)(void **handle, const void *attr);
@@ -31,6 +30,19 @@ typedef void    *(*dev_open_id_fn)(uint32_t dev_id, uint16_t flags);
 typedef int      (*dev_read_fn)(void *dev, uint32_t off, void *buf, uint32_t len);
 typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint32_t len);
 
+#ifdef TARGET_G3_1400
+/* ---- Verified G3 (e3t_zv902, fw 01.00.1400) AP Thumb-2 symbols (bit0 = 1) ---- */
+#define STOCK_OMC_INIT   ((omc_init_fn)0x0000a625u)
+#define AP_LOG           ((ap_log_fn)0x00006409u)
+#define KAL_TASK_CREATE  ((kal_task_create_fn)0x0001e3d1u)
+#define VTASK_DELAY      ((vtask_delay_fn)0x00031809u)
+#define XTASK_GET_TICK   ((xtask_tick_fn)0x000350edu)
+#define DEV_FIND_NAME    ((dev_find_name_fn)0x0000e311u)
+#define DEV_OPEN_ID      ((dev_open_id_fn)0x0000e36du)
+#define DEV_READ         ((dev_read_fn)0x0000e399u)
+#define DEV_WRITE        ((dev_write_fn)0x0000e425u)
+#else
+/* ---- Verified N3 01.00.0900 AP Thumb-2 symbols (bit0 = 1) ---- */
 #define STOCK_OMC_INIT   ((omc_init_fn)0x00028781u)
 #define AP_LOG           ((ap_log_fn)0x0000587du)
 #define KAL_TASK_CREATE  ((kal_task_create_fn)0x00023391u)
@@ -40,6 +52,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define DEV_OPEN_ID      ((dev_open_id_fn)0x0000e529u)
 #define DEV_READ         ((dev_read_fn)0x0000e555u)
 #define DEV_WRITE        ((dev_write_fn)0x0000e5e1u)
+#endif
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -48,9 +61,15 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define MPU_RBAR  0xe000ed9cu
 #define MPU_RASR  0xe000eda0u
 
+#ifdef TARGET_G3_1400
+/* Live L1C dump base pointer (AP view of L1C DTCM 0x20002780), RXDFE_DUMP_CTRL & I/Q DMA buffer */
+#define L1C_DUMP_BASE_PTR  0x71202780u
+#define L1C_RXDFE_DUMP_CTL 0x71203634u
+#else
 /* Live L1C dump base pointer (AP view of L1C DTCM 0x20001ddc), RXDFE_DUMP_CTRL & I/Q DMA buffer */
 #define L1C_DUMP_BASE_PTR  0x71201ddcu
 #define L1C_RXDFE_DUMP_CTL 0x71202e64u
+#endif
 #define IQ_DUMP_FALLBACK   0x50020000u
 #define IQ_DUMP_DST        0x731d8000u
 #define IQ_DUMP_MAX        0x001e8000u  /* ~1.95 MiB (verified via shminfo @ 0x731b6850) */
@@ -68,13 +87,24 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_TUNE_5G       9u
 #define CMD_SET_BW        10u
 #define CMD_SCAN_CH       11u
-#define CMD_IQ_STREAM_I8  12u
-#define CMD_IQ_STREAM_RAW 13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,3=7.68M,4=15.36M), a3=tap(0/1=post,2=adc) */
+#define CMD_IQ_STREAM_I8     12u
+#define CMD_IQ_STREAM_RAW    13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,3=7.68M,4=15.36M), a3=tap(0/1=post,2=adc) */
+#define CMD_RESTORE_DIGITAL  14u
 
-#define L1C_SCAN_BW       0x7125331cu
-#define L1C_SCAN_SLOT0    0x71253324u
-#define L1C_SCAN_SLOT1    0x71253328u
-#define L1C_RF_CUR_NF     0x71238dacu
+#ifdef TARGET_G3_1400
+#define G3_SCAN_SLOT0_A      0x71286ab0u  /* bw0 << 16 | nf0 (stock 0x00040a00) */
+#define G3_SCAN_SLOT1_A      0x71286ab8u  /* nf1 << 16 | flag (stock 0x08560001) */
+#define G3_SCAN_SLOT1_BW     0x71286abcu  /* bw1 (stock 0x00000005) */
+#define G3_SCAN_SLOT0_B      0x71286ac4u  /* bw0 << 16 | nf0 mirror (stock 0x00040a00) */
+#define G3_SCAN_SLOT1_B      0x71286ac8u  /* bw1 << 16 | nf1 mirror (stock 0x00050856) */
+#define L1C_SCAN_BW          G3_SCAN_SLOT0_A
+#define L1C_RF_CUR_NF        0x71248f7cu  /* cur_bw << 16 | cur_nf */
+#else
+#define L1C_SCAN_BW          0x7125331cu
+#define L1C_SCAN_SLOT0       0x71253324u
+#define L1C_SCAN_SLOT1       0x71253328u
+#define L1C_RF_CUR_NF        0x71238dacu
+#endif
 
 struct __attribute__((packed)) odji_req {
     uint32_t magic;
@@ -146,17 +176,65 @@ static int is_valid_n3_5g_nf(uint32_t nf)
     return 0;
 }
 
+static uint32_t set_bw_code(uint32_t bw)
+{
+#ifdef TARGET_G3_1400
+    uint32_t w_ab0 = (REG32(G3_SCAN_SLOT0_A) & 0x0000ffffu) | (bw << 16);
+    uint32_t w_ac4 = (REG32(G3_SCAN_SLOT0_B) & 0x0000ffffu) | (bw << 16);
+    uint32_t w_ac8 = (REG32(G3_SCAN_SLOT1_B) & 0x0000ffffu) | (bw << 16);
+    REG32(G3_SCAN_SLOT0_A)  = w_ab0;
+    REG32(G3_SCAN_SLOT1_BW) = bw;
+    REG32(G3_SCAN_SLOT0_B)  = w_ac4;
+    REG32(G3_SCAN_SLOT1_B)  = w_ac8;
+#else
+    uint32_t cur = REG32(L1C_SCAN_BW);
+    REG32(L1C_SCAN_BW) = (cur & 0x0000ffffu) | (bw << 16);
+#endif
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    return REG32(L1C_SCAN_BW);
+}
+
+static void restore_digital_stock(void)
+{
+#ifdef TARGET_G3_1400
+    REG32(G3_SCAN_SLOT0_A)  = 0x00040a00u;
+    REG32(G3_SCAN_SLOT1_A)  = 0x08560001u;
+    REG32(G3_SCAN_SLOT1_BW) = 0x00000005u;
+    REG32(G3_SCAN_SLOT0_B)  = 0x00040a00u;
+    REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
+#else
+    set_bw_code(5u);
+    REG32(L1C_SCAN_SLOT0) = 0x0a000200u;
+    REG32(L1C_SCAN_SLOT1) = 0x00010856u;
+#endif
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+
 static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
 {
+#ifdef TARGET_G3_1400
+    uint32_t bw0 = REG32(G3_SCAN_SLOT0_A) & 0xffff0000u;
+    uint32_t bw1 = REG32(G3_SCAN_SLOT1_B) & 0xffff0000u;
+    uint32_t flg = REG32(G3_SCAN_SLOT1_A) & 0x0000ffffu;
+    REG32(G3_SCAN_SLOT0_A) = bw0 | nf;
+    REG32(G3_SCAN_SLOT1_A) = flg | (nf << 16);
+    REG32(G3_SCAN_SLOT0_B) = bw0 | nf;
+    REG32(G3_SCAN_SLOT1_B) = bw1 | nf;
+#else
     uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf << 16);
     uint32_t w1 = (REG32(L1C_SCAN_SLOT1) & 0xffff0000u) | nf;
     REG32(L1C_SCAN_SLOT0) = w0;
     REG32(L1C_SCAN_SLOT1) = w1;
+#endif
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     uint32_t cur = 0u;
     uint32_t ms = 0u;
     for (; ms < 800u; ms++) {
+#ifdef TARGET_G3_1400
+        cur = REG32(L1C_RF_CUR_NF) & 0xffffu;
+#else
         cur = (REG32(L1C_RF_CUR_NF) >> 16) & 0xffffu;
+#endif
         if (cur == nf) break;
         VTASK_DELAY(1);
     }
@@ -328,9 +406,7 @@ static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_
     uint32_t tap = (tap_sel == 2u) ? 0u : 1u;
 
     if (bw_code >= 1u && bw_code <= 6u) {
-        uint32_t cur = REG32(L1C_SCAN_BW);
-        REG32(L1C_SCAN_BW) = (cur & 0x0000ffffu) | (bw_code << 16);
-        __asm__ volatile("dsb sy\n\t" ::: "memory");
+        (void)set_bw_code(bw_code);
     }
 
     const uint32_t ring_base = IQ_DUMP_DST;
@@ -692,11 +768,7 @@ static void odji_sdr_task(void *arg)
                 send_rsp(opened, CMD_SET_BW, err, &err, 4u);
                 break;
             }
-            uint32_t cur = REG32(L1C_SCAN_BW);
-            uint32_t nv = (cur & 0x0000ffffu) | (bw << 16);
-            REG32(L1C_SCAN_BW) = nv;
-            __asm__ volatile("dsb sy\n\t" ::: "memory");
-            uint32_t rb = REG32(L1C_SCAN_BW);
+            uint32_t rb = set_bw_code(bw);
             send_rsp(opened, CMD_SET_BW, 0u, &rb, 4u);
             break;
         }
@@ -769,6 +841,12 @@ static void odji_sdr_task(void *arg)
         }
         case CMD_IQ_STREAM_RAW: {
             run_iq_stream_raw(opened, req->a0, req->a1, req->a2, req->a3);
+            break;
+        }
+        case CMD_RESTORE_DIGITAL: {
+            restore_digital_stock();
+            uint32_t ok = REG32(L1C_SCAN_BW);
+            send_rsp(opened, CMD_RESTORE_DIGITAL, 0u, &ok, 4u);
             break;
         }
         default:

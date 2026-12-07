@@ -1,8 +1,8 @@
 # RXDFE Hardware Engine, Volatile AP Hook & USB 3.0 I/Q Streaming
 
-**Confirmed live (retail Goggles N3 `e3t_zv300`, fw `01.00.0900`):**
-1. **Volatile AP Cortex-M7 hook (`sdr/s2_ap_hook.c`):** Loaded into free AP ITCM `0x00051000` (`.bss` in former LK-SRAM `0x61180000`), adding MPU region `R12` (`0x73000000..0x733fffff` 4 MiB SHARERAM RW) and patching 1 word in `do_system_init` (`0x00000890`: `omc_init 0x00028781 -> 0x00051001`). Opens the unused CherryUSB **`usb0bulk10`** interface (`2ca3:1020` iface 10, `EP 0x0b` OUT / `0x8b` IN) **concurrently** with stock `dji_sdrs_agent` (`iface 4/7/8/9`) and the full L1C/CP/RFIC stack.
-2. **USB 3.0 SuperSpeed throughput:** Up to **27.37 MB/s (`219 Mbps`)** for 1 MiB `CMD_READ_MEM` and **25.60 MB/s** for 8 MiB `CMD_BENCH_TX` over `usb0bulk10` via [`sdr/s2_usb3_ctl.c`](../../sdr/s2_usb3_ctl.c).
+**Confirmed live (retail Goggles N3 `e3t_zv300`, fw `01.00.0900` & Goggles 3 `e3t_zv902`, fw `01.00.1400`):**
+1. **Volatile AP Cortex-M7 hook (`sdr/s2_ap_hook.c`):** Loaded into free AP ITCM `0x00051000` (`.bss` in former LK-SRAM `0x61180000`), adding MPU region `R12` (`0x73000000..0x733fffff` 4 MiB SHARERAM RW) and patching 1 word in `do_system_init` (N3 `0x00000890`: `0x00028781 -> 0x00051001`; G3 `0x00000898`: `0x0000a625 -> 0x00051001`). Opens the unused CherryUSB **`usb0bulk10`** interface (`2ca3:1020` iface 10, `EP 0x0b` OUT / `0x8b` IN) **concurrently** with stock `dji_sdrs_agent` (`iface 4/7/8/9`) and the full L1C/CP/RFIC stack.
+2. **USB 3.0 SuperSpeed throughput:** Up to **27.37 MB/s (`219 Mbps`)** (`CMD_READ_MEM`) and **25.60 MB/s** (`CMD_BENCH_TX`) on N3, and up to **27.47 MB/s** (`CMD_BENCH_TX`, 8 MiB in `291.2 ms`) on G3 over `usb0bulk10` via [`sdr/s2_usb3_ctl.c`](../../sdr/s2_usb3_ctl.c).
 3. **Live 2×2 MIMO I/Q capture (`RXDFE2`/`RXDFE3` → Ch1 DMA → SHARERAM `0x731d8000`):**
    - `tap=1` (post-filter), 20 MHz (`bw=5`): **30.72 MSPS/antenna** (`245,760 B/ms` for `ANT2+ANT3`).
    - `tap=1` (post-filter), 10 MHz (`bw=4`): **15.36 MSPS/antenna** (`122,880 B/ms` for `ANT2+ANT3` — ideal for 8 MHz analog FPV video).
@@ -11,7 +11,7 @@
 5. **Hardware receive-only enforcement:** `is_write_forbidden()` in `s2_ap_hook.c` hard-blocks `TXDFE` (`0x52080000..0x5209ffff` → `0xe0000001`) and `CP/TX-release` (`0x50013150..0x5001315f`).
 6. **Zero-copy `CMD_IQ_STREAM_RAW` (`cmd=13`, offline/host-compiled):** Eliminates the Cortex-M7 AXI copy ceiling (`8.23 MB/s` in `CMD_IQ_STREAM_I8`) by feeding 64 KiB SHARERAM windows directly to CherryUSB DWC3 DMA.
 
-**Untested:** Live throughput measurement of `CMD_IQ_STREAM_RAW` (`cmd=13`) paired with async `USBDEVFS_SUBMITURB` on E3T (`bw=3` `30.72 MB/s` / `bw=4` `61.44 MB/s`); manual RX gain override via `g_link_ctx`; same bringup live on Goggles 3.
+**Untested:** Live throughput measurement of `CMD_IQ_STREAM_RAW` (`cmd=13`) paired with async `USBDEVFS_SUBMITURB` on E3T (`bw=3` `30.72 MB/s` / `bw=4` `61.44 MB/s`); manual RX gain override via `g_link_ctx`.
 
 ---
 
@@ -77,5 +77,17 @@ Frequency formula: `f_MHz = 5470.5 + (nf - 0x08ec)` for `nf in [0x08ec, 0x0adf]`
 
 > **Critical runtime rules:**
 > - **Never read/write `0x710xxxxx` (L1C ITCM) via AP hook at runtime** — causes AP hardfault and watchdog reset to stock. Only patch L1C ITCM from LK.
-> - **Do not write out-of-band NF** (e.g. `0x09a8` without Band 4 expansion, or `0x040a`) into `0x71253324/28` — triggers an L1C assert and resets to stock.
+> - **Do not write out-of-band NF** (e.g. `0x09a8` without Band 4 expansion, or `0x040a`) into `g_link_ctx` scan slots — triggers an L1C assert and resets to stock.
+> - **`CMD_SET_BW` restricts `bw` to `{4, 5}` (`10 MHz` / `20 MHz`):** Calling `CMD_SET_BW` with `bw=3` during idle scan triggered a subsequent Sparrow2 USB timeout/reset on G3; `CMD_RESTORE_DIGITAL` (`cmd=14`) safely restores stock scan slots for the compiled target (`0x7125331c..28` on N3, `0x71286ab0..c8` on G3).
 > - **Bandwidth vs CPU streaming:** Optimized `CMD_IQ_STREAM_I8` (`64 KiB` bursts, `HOOK_RAM 256 KiB`) achieves `6.01 MB/s` (`decim=2`) and `8.23 MB/s` (`decim=1`, `4.12 MSPS` complex int8), capped by uncached Cortex-M7 AXI reads. `CMD_IQ_STREAM_RAW` (`cmd=13`) uses zero-copy DMA (`25–27 MB/s` bus class).
+
+---
+
+## 4. Goggles 3 (`e3t_zv902`, fw `01.00.1400`) Live Verification
+
+- **Multi-target build (`-DTARGET_G3_1400`):** `sdr/build.sh` produces both `s2_ap_hook.bin` (N3 `0900`, `3,717 B`) and `s2_ap_hook_g3.bin` (G3 `1400`, `3,773 B`), auto-selected by `sdr/s2_ap_bringup.py`.
+- **Verified G3 `RXDFE` & L1C differences:**
+  - All 4 chains `RXDFE0..3` (`0x520410b8..40b8`) tick at `1000 Hz` on G3 (`wa521`), while `RXDFE2/3` (`ant_mask=0x0c`) capture works identically (`dump_id=0xc4670000`, `rxdfetop/rfc_id=0xc4680000`, `dump_dst=0x731d8000`).
+  - G3 L1C DTCM addresses: `L1C_DUMP_BASE_PTR=0x71202780`, `L1C_RXDFE_DUMP_CTL=0x71203634`, `L1C_RF_CUR_NF=0x71248f7c`, `g_link_ctx` stock scan slots `0x71286ab0..c8`.
+  - G3 Band 4 expansion ITCM patch: `0x71047078=0`, `0x71047084=0x0adf08ec`, `0x71047088=0x00537924`, `0x71047090=0`, `0x710493f4=0x00000888`, `0x710493f8=0x000008ec`, `0x71049408=0x01f40000`, `0x7104940c=0x02270000` (halfword-aligned counts, preserving `band[6].count=0x0227`).
+- **Measured G3 live performance:** USB 3.0 `bench` up to **`27.47 MB/s`**; R1/R4/R8 lock in **`92–163 ms`**; `RXDFE2/3` live I/Q capture at **`15.36 MSPS`** (`bw=4`, R8 `+36.5 dB` PSD over R1) and **`30.72 MSPS`** (`bw=5`); clean `<100 ms` restore to stock O4 hopping (`0x00050856` ↔ `0x00040a00`).

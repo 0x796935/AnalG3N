@@ -95,7 +95,7 @@ fi
 
 # --- MODE: start ---
 echo "[1/5] Checking local builds..."
-if [ ! -f "$SCRIPT_DIR/s2_ap_hook.bin" ] || [ ! -f "$SCRIPT_DIR/s2_sdr_daemon" ]; then
+if [ ! -f "$SCRIPT_DIR/s2_ap_hook.bin" ] || [ ! -f "$SCRIPT_DIR/s2_ap_hook_g3.bin" ] || [ ! -f "$SCRIPT_DIR/s2_sdr_daemon" ]; then
     sh "$SCRIPT_DIR/build.sh"
 fi
 if [ ! -f "$REPO_ROOT/mods/build/mod_sdr_view.so" ]; then

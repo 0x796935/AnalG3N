@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only Sparrow2 RAM dumper via Little Kernel UART console (/dev/ttyS1).
 
-Targets DJI Goggles N3 (e3t_zv300) exclusively. Always restores
+Targets DJI Goggles N3 (e3t_zv300) and Goggles 3 (e3t_zv902). Always restores
 `setprop dji.sdrs_agent_service 1` on exit (try/finally) so Sparrow2 returns
 to stock 2ca3:1020 ("C5").
 
@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import queue
 import re
-import select
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -51,14 +52,27 @@ def run_adb(transport: str | None, shell_cmd: str, timeout: float = 15.0) -> str
     return (p.stdout or "") + (p.stderr or "")
 
 
-def detect_n3_transport() -> str:
+SUPPORTED_PRODUCTS = ("e3t_zv300", "e3t_zv902")
+
+
+def detect_goggles_transport(product_filter: str | None = None) -> tuple[str, str]:
     out = subprocess.check_output(["adb", "devices", "-l"], text=True)
+    targets = (product_filter,) if product_filter else SUPPORTED_PRODUCTS
     for line in out.splitlines():
-        if "product:e3t_zv300" in line and "device " in line:
-            m = re.search(r"transport_id:(\d+)", line)
-            if m:
-                return m.group(1)
-    raise RuntimeError("No DJI Goggles N3 (e3t_zv300) found via adb devices -l")
+        if "device " not in line:
+            continue
+        for prod in targets:
+            if f"product:{prod}" in line:
+                m = re.search(r"transport_id:(\d+)", line)
+                if m:
+                    return m.group(1), prod
+    wanted = product_filter or " / ".join(SUPPORTED_PRODUCTS)
+    raise RuntimeError(f"No DJI Goggles ({wanted}) found via adb devices -l")
+
+
+def detect_n3_transport() -> str:
+    """Backward-compatible wrapper returning transport_id for N3 or Goggles 3."""
+    return detect_goggles_transport()[0]
 
 
 def find_usb_devnode(transport: str, vid: str, pid: str, timeout: float = 8.0) -> str:
@@ -137,6 +151,22 @@ class LkConsole:
         )
         self.fd = self.proc.stdout.fileno()
         self.buf = b""
+        self._rx_q: queue.Queue[bytes] = queue.Queue()
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, name="lk-uart-reader", daemon=True
+        )
+        self._reader_thread.start()
+
+    def _reader_loop(self) -> None:
+        try:
+            while True:
+                chunk = os.read(self.fd, 32768)
+                if not chunk:
+                    self._rx_q.put(b"")
+                    break
+                self._rx_q.put(chunk)
+        except OSError:
+            self._rx_q.put(b"")
 
     def close(self) -> None:
         try:
@@ -156,13 +186,17 @@ class LkConsole:
     def drain(self, wait: float = 0.2) -> bytes:
         out = bytearray()
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            r, _, _ = select.select([self.fd], [], [], 0.05)
-            if r:
-                chunk = os.read(self.fd, 16384)
-                if not chunk:
-                    break
-                out.extend(chunk)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                chunk = self._rx_q.get(timeout=min(0.05, rem))
+            except queue.Empty:
+                continue
+            if not chunk:
+                break
+            out.extend(chunk)
         return bytes(out)
 
     def send_cmd(self, cmd: str) -> None:
@@ -190,18 +224,18 @@ class LkConsole:
         idle_deadline = deadline
         while time.monotonic() < deadline:
             rem = min(0.15, max(0.01, idle_deadline - time.monotonic()))
-            r, _, _ = select.select([self.fd], [], [], rem)
-            if r:
-                chunk = os.read(self.fd, 32768)
-                if not chunk:
-                    break
-                raw.extend(chunk)
-                if b"] " in raw[-32:] and raw.count(b"\n") >= expected_lines:
-                    break
-                idle_deadline = time.monotonic() + 0.15
-            else:
+            try:
+                chunk = self._rx_q.get(timeout=rem)
+            except queue.Empty:
                 if b"] " in raw[-32:] or time.monotonic() >= idle_deadline:
                     break
+                continue
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if b"] " in raw[-32:] and raw.count(b"\n") >= expected_lines:
+                break
+            idle_deadline = time.monotonic() + 0.15
 
         text = raw.decode("latin1", errors="replace")
         rows: dict[int, bytes] = {}
@@ -296,8 +330,9 @@ def main() -> int:
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    transport = detect_n3_transport()
-    print(f"[*] Detected N3 (e3t_zv300) at adb transport {transport}", flush=True)
+    transport, product = detect_goggles_transport()
+    label = "Goggles N3" if product == "e3t_zv300" else "Goggles 3"
+    print(f"[*] Detected {label} ({product}) at adb transport {transport}", flush=True)
 
     console: LkConsole | None = None
     uart_log = bytearray()

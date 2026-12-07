@@ -36,10 +36,13 @@
 
 #include "../../api.h"
 
-#define IG_STATE_DIR "/data/local/tmp/odji"
-#define IG_FLAG      IG_STATE_DIR "/overlay-on"
-#define IG_LOG       IG_STATE_DIR "/input-guard.log"
-#define IG_STATE     IG_STATE_DIR "/input-guard.state"
+#define IG_STATE_DIR  "/data/local/tmp/odji"
+#define IG_FLAG       IG_STATE_DIR "/overlay-on"
+#define IG_FLAG_ANLG  IG_STATE_DIR "/analog-on"
+#define IG_FLAG_POP   "/tmp/odji-rf-popup.txt"
+#define IG_FLAG_VID   "/tmp/odji-sdr-canvas.bin"
+#define IG_LOG        IG_STATE_DIR "/input-guard.log"
+#define IG_STATE      IG_STATE_DIR "/input-guard.state"
 
 #define IG_JUMP_LEN 16
 
@@ -83,7 +86,8 @@ void ig_patch(uint8_t *code, uint64_t target, uint8_t saved[IG_JUMP_LEN])
 #include <dlfcn.h>
 #include <sys/mman.h>
 
-typedef void (*ew_process_fn)(void *, void *, void *, void *);
+typedef void (*ew_process4_fn)(void *, void *, void *, void *);
+typedef void (*ew_process5_fn)(void *, void *, void *, void *, void *);
 
 static volatile int g_run;
 static pthread_t g_thread;
@@ -108,10 +112,13 @@ static void ig_log(const char *fmt, ...)
 
 static int ig_flag_on(void)
 {
-    return access(IG_FLAG, F_OK) == 0;
+    return (access(IG_FLAG, F_OK) == 0 ||
+            access(IG_FLAG_ANLG, F_OK) == 0 ||
+            access(IG_FLAG_POP, F_OK) == 0 ||
+            access(IG_FLAG_VID, F_OK) == 0);
 }
 
-/* The two entry points are void; forward the four pointer args verbatim. */
+/* Key event entry point (4 args); forward verbatim when not suppressed. */
 static void ig_key_hook(void *a, void *b, void *c, void *d)
 {
     if (ig_should_suppress(ig_flag_on())) {
@@ -119,17 +126,18 @@ static void ig_key_hook(void *a, void *b, void *c, void *d)
         return;
     }
     __atomic_add_fetch(&g_forwarded, 1, __ATOMIC_RELAXED);
-    ((ew_process_fn)g_tramp_key)(a, b, c, d);
+    ((ew_process4_fn)g_tramp_key)(a, b, c, d);
 }
 
-static void ig_touch_hook(void *a, void *b, void *c, void *d)
+/* Touch event entry point (5 args on G3/N3); forward all 5 verbatim. */
+static void ig_touch_hook(void *a, void *b, void *c, void *d, void *e)
 {
     if (ig_should_suppress(ig_flag_on())) {
         __atomic_add_fetch(&g_suppressed, 1, __ATOMIC_RELAXED);
         return;
     }
     __atomic_add_fetch(&g_forwarded, 1, __ATOMIC_RELAXED);
-    ((ew_process_fn)g_tramp_touch)(a, b, c, d);
+    ((ew_process5_fn)g_tramp_touch)(a, b, c, d, e);
 }
 
 static void *ig_page(void *addr)
@@ -139,11 +147,21 @@ static void *ig_page(void *addr)
     return (void *)((uintptr_t)addr & ~((uintptr_t)ps - 1));
 }
 
+static void *ig_resolve_sym(const char *sym)
+{
+    void *target = dlsym(RTLD_DEFAULT, sym);
+    if (target) return target;
+    void *ew = dlopen("/system/lib64/libew_gls.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!ew) ew = dlopen("libew_gls.so", RTLD_NOW | RTLD_NOLOAD);
+    if (ew) target = dlsym(ew, sym);
+    return target;
+}
+
 /* Install one hook. Returns 0 on success, -1 with a reason in *why. */
 static int ig_install(const char *sym, void *hook, void **tramp_out,
                       const char **why)
 {
-    void *target = dlsym(RTLD_DEFAULT, sym);
+    void *target = ig_resolve_sym(sym);
     if (!target) {
         *why = "symbol not loaded";
         return -1;

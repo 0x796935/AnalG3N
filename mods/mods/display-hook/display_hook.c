@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <pthread.h>
 
 #include "../../api.h"
 
@@ -31,6 +32,8 @@ typedef int (*dh_push_fn)(void *, int, void *);
 static dh_push_fn g_real;
 static volatile unsigned long g_pushes;
 static void (*g_pre_push)(void);
+static void (*g_sdr_pre_push)(void);
+static pthread_mutex_t g_push_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void *g_last_handle;
 static int g_last_plane;
 static void *g_last_buf;
@@ -43,6 +46,15 @@ __attribute__((visibility("default")))
 void odji_display_hook_set_pre_push(void (*cb)(void))
 {
     g_pre_push = cb;
+}
+
+/* Dedicated pre-push slot for mod_sdr_view (live Analog video + setup/revert
+ * popups) so stock dji_glasses background refreshes (~2.5 Hz) never flash over
+ * active Analog video or popups, without colliding with analog-menu's slot. */
+__attribute__((visibility("default")))
+void odji_display_hook_set_sdr_pre_push(void (*cb)(void))
+{
+    g_sdr_pre_push = cb;
 }
 
 /* Pure helper for the host test: forward one call and count it. */
@@ -60,12 +72,15 @@ __attribute__((visibility("default")))
 int duss_hal_display_push_frame(void *display_handle, int plane_id,
                                 void *frame_buf)
 {
+    pthread_mutex_lock(&g_push_mtx);
     g_last_handle = display_handle;
     g_last_plane = plane_id;
     g_last_buf = frame_buf;
     g_have_args = 1;
     if (g_pre_push) g_pre_push();
+    if (g_sdr_pre_push) g_sdr_pre_push();
     int rc = dh_forward(g_real, display_handle, plane_id, frame_buf, &g_pushes);
+    pthread_mutex_unlock(&g_push_mtx);
     if (g_real && rc == 0) odji_health_frame();
     return rc;
 }
@@ -76,8 +91,13 @@ int duss_hal_display_push_frame(void *display_handle, int plane_id,
 __attribute__((visibility("default")))
 int odji_display_hook_repush(void)
 {
-    if (!g_have_args || !g_real) return -1;
+    pthread_mutex_lock(&g_push_mtx);
+    if (!g_have_args || !g_real) {
+        pthread_mutex_unlock(&g_push_mtx);
+        return -1;
+    }
     int rc = g_real(g_last_handle, g_last_plane, g_last_buf);
+    pthread_mutex_unlock(&g_push_mtx);
     if (rc == 0) odji_health_frame();
     return rc;
 }
@@ -112,8 +132,6 @@ static void dh_write_state(void)
     fprintf(f, "pushes=%lu real=%p\n", g_pushes, (void *)g_real);
     fclose(f);
 }
-
-#include <pthread.h>
 
 static volatile int g_run;
 static pthread_t g_thread;

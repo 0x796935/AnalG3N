@@ -1,0 +1,9 @@
+{
+  "id": "display-hook",
+  "name": "Display push pass-through (hook_overlay equivalent)",
+  "version": "0.1.0",
+  "so": "mod_display_hook.so",
+  "type": "app",
+  "default": false,
+  "note": "Exports duss_hal_display_push_frame and forwards to the real function via dlsym(RTLD_NEXT); never suppresses a frame. Provides the documented hook_overlay interposition that lets the extra_blending sink open in the pc-display fork child. Must be in LD_PRELOAD before pc_display.so."
+}

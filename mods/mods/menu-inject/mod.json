@@ -1,0 +1,10 @@
+{
+  "id": "menu-inject",
+  "name": "Native ODJI menu row",
+  "version": "0.1.0",
+  "so": "mod_menu_inject.so",
+  "type": "hook",
+  "menu": { "label": "ODJI (native row)" },
+  "default": false,
+  "note": "Adds an ODJI row to the N3 stock left sidebar via the documented MxBindableAbstractMenu slots (55 Reload, 57 Dismiss, 60 Postreload; data source 11 Size / 12 At) and the libew_gls.so object-vtable GOT offsets (0x6316bf0 main, 0x6319460 more). Opt-in: /data/local/tmp/odji/menu-inject-on. Build-gated to fw 0900 (incremental 29024). Also builds as an E420Z n3mods mod (natartos_mod_init)."
+}

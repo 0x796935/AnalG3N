@@ -1,0 +1,32 @@
+# Build & compiled artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.elf
+*.so
+*.log
+mods/build/
+mods/build_host/
+sdr/s2_ap_hook.bin
+sdr/s2_sdr_agent.bin
+sdr/s2_sdr_daemon
+sdr/s2_usb3_ctl
+sdr/die-usb/die_probe
+
+# Local research artifacts, firmware images, and third-party references (never commit)
+.venv/
+.gemini/
+artifacts/
+reference/
+references/
+analysis/
+graphify-out/
+snapshot/
+tool-output/
+bootarea_goggles_*
+
+# Sensitive device/flight data (never commit)
+**/flight_record/
+**/*.DAT
+**/DJIFlightRecord*

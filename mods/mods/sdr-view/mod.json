@@ -1,0 +1,7 @@
+{
+  "name": "sdr-view",
+  "version": "0.1.0",
+  "description": "Live Sparrow2 5.8 GHz RF spectrum/waterfall/scanner overlay & long-press BACK analog-menu launcher",
+  "target": "dji_glasses",
+  "depends": ["display-hook"]
+}

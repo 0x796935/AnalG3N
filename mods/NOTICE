@@ -1,0 +1,32 @@
+NOTICE — attribution
+
+The odji-mods framework (mods/) follows the architecture pattern published by
+the AGPL-3.0 projects:
+
+  - natartos  — https://github.com/grom-labs/natartos  (grom-labs, AGPL-3.0)
+  - toolya    — https://github.com/grom-labs/toolya    (grom-labs, AGPL-3.0)
+    local clones: ../references/natartos, ../references/toolya (gitignored)
+
+Specifically the pattern "an LD_PRELOAD loader inside the vendor UI process
+loads opt-in .so mods from /vendor, with a crash guard and kill switch" is
+documented publicly in natartos' README/MOD_SPEC. No source code from those
+projects is copied into mods/ — loader.c and api.h are original
+implementations. If any snippet is ever reused verbatim, that file must carry
+the AGPL-3.0 license and attribution instead of MIT (see mods/LICENSE).
+
+OpenMAX IL headers
+------------------
+mods/mods/pc-display/include/OMX_*.h are the Khronos OpenMAX IL 1.1.2 headers
+(aspberrypi/userland mirror), Copyright (c) 2008 The Khronos Group Inc.,
+distributed under the Khronos free-use license (MIT-style). They are vendored
+only to build the optional hardware decoder path.
+
+DJI, Goggles, O4 are trademarks of DJI. This project is independent and not
+affiliated with or endorsed by DJI. No DJI vendor code or binaries are
+distributed in this directory.
+
+Related public projects catalogued 2026-11-28 (see
+../analysis/companion-vs-open-2026-11-28.md): tinkerglass-org/tinkerglass
+(AGPL-3.0), E420Z/DJI-GOGGLE-N3-ADB-ROOT-SHELL-APP (MIT+AGPL),
+fpv-wtf/wtfos (MIT), yume-chan/ya-webadb (MIT), o-gs/dji-firmware-tools
+(GPL-3.0), Ammaar-Alam/goggles-bridge (GPL-3.0).

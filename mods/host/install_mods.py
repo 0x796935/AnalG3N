@@ -51,7 +51,9 @@ DEV_ROOT = "/vendor"
 DEV_STATE = "/data/local/tmp/odji"
 LOADER_DST = "/vendor/libodji_loader.so"
 MODS_DIR = "/vendor"          # flat mod directory; ODJI_MODS_DIR points here
-INTERPOSING_MODS = {"display-hook"}  # mod ids that must be in LD_PRELOAD
+# Mods that interpose a host symbol (open/openat, buzzer_*, push_frame) must
+# be in LD_PRELOAD, not merely dlopen()ed by the loader.
+INTERPOSING_MODS = {"display-hook", "sounds", "background", "input-guard"}
 VENDOR_PUSH = os.path.join(REPO, "tools", "root", "vendor_push.py")
 
 
@@ -74,12 +76,14 @@ EM_AARCH64 = 183
 EM_X86_64 = 62
 
 
-def adb_cmd(serial):
+def adb_cmd(serial, transport=None):
+    if transport:
+        return ["adb", "-t", transport]
     return ["adb"] + (["-s", serial] if serial else [])
 
 
-def adb(*args, serial=None, check=True):
-    cmd = adb_cmd(serial) + list(args)
+def adb(*args, serial=None, transport=None, check=True):
+    cmd = adb_cmd(serial, transport) + list(args)
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if check and r.returncode != 0:
         raise SystemExit(f"adb failed ({' '.join(cmd)}):\n{r.stdout}{r.stderr}")
@@ -138,11 +142,11 @@ def check_arch(items):
             raise SystemExit(f"refusing: {src} is not an aarch64 ELF (e_machine={m})")
 
 
-def probe(serial):
+def probe(serial, transport=None):
     """Read-only recon: how is the UI process started? Feeds the injection
     notes (findings/mods-and-ui/mod-framework-and-bionic.md)."""
     def sh(*a):
-        r = adb("shell", *a, serial=serial, check=False)
+        r = adb("shell", *a, serial=serial, transport=transport, check=False)
         return (r.stdout + r.stderr).strip()
 
     print("== odji-mods probe (read-only) ==")
@@ -191,12 +195,15 @@ def main():
     ap.add_argument("--dev-state", default="/data/local/tmp/odji",
                     help="device state dir (loader.log, kill switch)")
     ap.add_argument("--serial", default=None, help="adb -s SERIAL")
+    ap.add_argument("--transport", default=None,
+                    help="adb -t TRANSPORT_ID (needed when several goggles "
+                         "share the same adb serial)")
     args = ap.parse_args()
 
     set_roots(args.dev_root, args.dev_state)
 
     if args.probe:
-        probe(args.serial)
+        probe(args.serial, transport=args.transport)
         return 0
 
     print(WARN)
@@ -217,16 +224,16 @@ def main():
         print("\nDRY RUN ONLY. Re-run with --yes --i-own-this-device to execute.")
         return 0
 
-    devs = adb("devices", serial=args.serial).stdout
+    devs = adb("devices", serial=args.serial, transport=args.transport).stdout
     if devs.count("\tdevice") == 0:
         raise SystemExit("no adb device in 'device' state — enable adb first "
                          "(G3: toolya; N3 fw 0900: E420Z chain / boot-adb.sh)")
-    idout = adb("shell", "id", serial=args.serial).stdout
+    idout = adb("shell", "id", serial=args.serial, transport=args.transport).stdout
     if "uid=0" not in idout:
         raise SystemExit(f"refusing: adb shell is not root ({idout.strip()!r})")
 
     def shell(*a):
-        r = subprocess.run(adb_cmd(args.serial) + ["shell", *a],
+        r = subprocess.run(adb_cmd(args.serial, args.transport) + ["shell", *a],
                            capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise SystemExit(f"remote command failed: {a}\n{r.stdout}{r.stderr}")

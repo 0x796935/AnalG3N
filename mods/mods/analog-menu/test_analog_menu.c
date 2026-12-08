@@ -171,7 +171,8 @@ int main(int argc, char **argv)
     s.brightness = -15;
     s.contrast = 120;
     s.aspect = 2;
-    s.antenna = 2;
+    s.antenna = 8;
+    s.route = 4;
     s.gain = 7;
     char conf[1024];
     am_settings_format(conf, sizeof conf, &s);
@@ -182,9 +183,42 @@ int main(int argc, char **argv)
           s2.menu_side == 1 && s2.startup == 1, "settings enums");
     CHECK(!strcmp(s2.theme, "kestrel") && s2.theme_idx == 3, "theme persist");
     CHECK(s2.brightness == -15 && s2.contrast == 120 && s2.aspect == 2 &&
-          s2.antenna == 2 && s2.gain == 7, "settings values");
+          s2.antenna == 8 && s2.route == 4 && s2.gain == 7, "settings values");
+    am_settings_parse("antenna=99\nroute=99\n", &s2);
+    CHECK(s2.antenna == 8 && s2.route == 4, "antenna/route clamp");
     am_settings_parse("dvr_quality=5\n", &s2);
     CHECK(s2.dvr_quality == 6, "dvr quality snaps to 4/6/8");
+
+    /* ---- sounds + background settings ---- */
+    s.sounds = 2;
+    snprintf(s.bg_home, sizeof s.bg_home, "aurora.jpg");
+    snprintf(s.bg_idle, sizeof s.bg_idle, "idle-aurora.jpg");
+    am_settings_format(conf, sizeof conf, &s);
+    am_settings_parse(conf, &s2);
+    CHECK(s2.sounds == 2, "sounds persist");
+    CHECK(!strcmp(s2.bg_home, "aurora.jpg") &&
+          !strcmp(s2.bg_idle, "idle-aurora.jpg"), "background names persist");
+    am_settings_parse("sounds=9\nbg_home=../x\nbg_idle=a/b\n", &s2);
+    CHECK(s2.sounds == 2, "sounds clamps to 0..2");
+    CHECK(!strcmp(s2.bg_home, "stock") && !strcmp(s2.bg_idle, "stock"),
+          "unsafe background names rejected");
+    CHECK(am_bg_name_ok("stock") && am_bg_name_ok("aurora.jpg"), "bg name ok");
+    CHECK(!am_bg_name_ok("") && !am_bg_name_ok("a/b") &&
+          !am_bg_name_ok("../x"), "bg name rejected");
+
+    am_settings_defaults(&s);
+    snprintf(g_bg_home_names[0], 64, "aurora.jpg");
+    snprintf(g_bg_home_names[1], 64, "stars.jpg");
+    g_bg_home_count = 2;
+    snprintf(s.bg_home, sizeof s.bg_home, "stock");
+    am_cycle_bg(s.bg_home, g_bg_home_names, g_bg_home_count, 1);
+    CHECK(!strcmp(s.bg_home, "aurora.jpg"), "bg cycle stock -> first");
+    am_cycle_bg(s.bg_home, g_bg_home_names, g_bg_home_count, 1);
+    CHECK(!strcmp(s.bg_home, "stars.jpg"), "bg cycle next");
+    am_cycle_bg(s.bg_home, g_bg_home_names, g_bg_home_count, 1);
+    CHECK(!strcmp(s.bg_home, "stock"), "bg cycle wraps to stock");
+    am_cycle_bg(s.bg_home, g_bg_home_names, g_bg_home_count, -1);
+    CHECK(!strcmp(s.bg_home, "stars.jpg"), "bg cycle backwards wraps");
 
     /* ---- status ---- */
     am_status_t st;
@@ -271,17 +305,48 @@ int main(int argc, char **argv)
     am_input(&ui, &s, &st, 158, 1500, 6);  /* back */
     CHECK(s.menu_side == 0, "menu side undone");
 
-    /* ---- theme previews are live; BACK reloads the old theme ---- */
+    /* ---- theme picker applies on OK; BACK cancels ---- */
     init_ui(&ui);
     s.theme_idx = 2;
     ui.row[0] = 0; /* THEME */
-    am_input(&ui, &s, &st, 28, 1600, 6);   /* edit */
-    int tr = am_input(&ui, &s, &st, 106, 1600, 6);
-    CHECK(tr == 2 && s.theme_idx == 3 && ui.pending == 1,
-          "theme previews live");
+    int tr = am_input(&ui, &s, &st, 28, 1600, 6);   /* open picker */
+    CHECK(tr == 0 && ui.theme_page && ui.theme_sel == 2,
+          "theme picker opens");
+    tr = am_input(&ui, &s, &st, 103, 1600, 6);      /* next */
+    CHECK(tr == 0 && ui.theme_sel == 3, "theme picker moves");
+    tr = am_input(&ui, &s, &st, 28, 1600, 6);       /* apply */
+    CHECK(tr == 3 && s.theme_idx == 3 && !ui.theme_page,
+          "theme picker applies");
+    init_ui(&ui);
+    s.theme_idx = 2;
+    ui.row[0] = 0;
+    am_input(&ui, &s, &st, 28, 1600, 6);
+    am_input(&ui, &s, &st, 103, 1600, 6);
     tr = am_input(&ui, &s, &st, 158, 1600, 6);
-    CHECK(tr == 2 && s.theme_idx == 2 && !ui.editing && !ui.pending,
-          "theme undo reloads");
+    CHECK(tr == 0 && !ui.theme_page && s.theme_idx == 2,
+          "theme picker cancel");
+
+    /* ---- sounds + background rows set their writer flags ---- */
+    init_ui(&ui);
+    s.sounds = 0;
+    ui.row[0] = 3; /* GOGGLE DISPLAY / SOUNDS */
+    CHECK(am_input(&ui, &s, &st, 28, 1700, 6) == 0 && ui.editing,
+          "sounds starts edit");
+    CHECK(am_input(&ui, &s, &st, 106, 1700, 6) == 0 && s.sounds == 1,
+          "sounds cycles");
+    CHECK(ui.snd_dirty == 1, "sounds marks dirty");
+    CHECK(am_input(&ui, &s, &st, 28, 1700, 6) == 3, "sounds applies");
+
+    init_ui(&ui);
+    snprintf(s.bg_home, sizeof s.bg_home, "stock");
+    snprintf(g_bg_home_names[0], 64, "aurora.jpg");
+    g_bg_home_count = 1;
+    ui.row[0] = 4; /* GOGGLE DISPLAY / BACKGROUND */
+    am_input(&ui, &s, &st, 28, 1800, 6);
+    am_input(&ui, &s, &st, 106, 1800, 6);
+    CHECK(!strcmp(s.bg_home, "aurora.jpg") && ui.bg_dirty == 1,
+          "background cycles and marks dirty");
+    CHECK(am_input(&ui, &s, &st, 28, 1800, 6) == 3, "background applies");
 
     /* ---- armed interlock ---- */
     init_ui(&ui);
@@ -597,7 +662,10 @@ int main(int argc, char **argv)
         init_ui(&ui);
         ui.stats = 1;
         am_draw(fb, AM_FRAME_W, &t, &s, &st, &ui, NULL, 1000);
-        CHECK(1, "channel + stats draw");
+        init_ui(&ui);
+        ui.mods_page = 1;
+        am_draw(fb, AM_FRAME_W, &t, &s, &st, &ui, NULL, 1000);
+        CHECK(1, "channel + stats + mods draw");
         free(fb);
     }
 

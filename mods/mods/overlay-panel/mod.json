@@ -1,0 +1,9 @@
+{
+  "id": "overlay-panel",
+  "name": "On-screen status panel",
+  "version": "0.1.0",
+  "so": "mod_overlay_panel.so",
+  "type": "app",
+  "default": false,
+  "note": "Composites a small status window into the live 1920x1080 dmabuf surfaces while /data/local/tmp/odji/overlay-on exists; never suppresses a frame; BACK restores the exact pixels. Also writes /data/local/tmp/odji/overlay-health (frames/surfaces/render=live|static). Config: overlay.conf (x,y,w,h,mode,bitrate). Technique documented by E420Z OVERLAY-SDK.md; original MIT code, no AGPL copied."
+}

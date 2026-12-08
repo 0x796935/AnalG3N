@@ -6,10 +6,13 @@ system tabs, a live stats page and role-based themes. It is a regular
 `odji-mods` mod: an aarch64 `.so` loaded by the LD_PRELOAD loader into
 `dji_glasses`.
 
-Status: **v0.3.0 framework + GUI, host-tested** (`./test_host.sh`). The
+Status: **v0.4.0 framework + GUI, host-tested and live-verified on N3**. The
 on-device hook points are the same dmabuf/pre-push path that `overlay-panel`
-already proved on the N3. The analog backend is not wired yet — the mod writes
-state/actions for a future host/die backend.
+already proved on the N3. Live runs cover the DIGITAL→ANALOG trial +
+15 s revert and OK-keep, touch select/activate, the channel grid, the STATS counters, the
+SCREENSHOT dump and stock-input mute via `input-guard`. The analog backend is
+wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
+`DEMOD ROUTE` and `ANTENNA` rows drive the multi-route/multi-chain backend.
 
 ## What it does
 
@@ -23,14 +26,23 @@ state/actions for a future host/die backend.
   backend (`scan_mask` in `analog.status`) are underlined.
 - **Signal readout:** bars + dB, link/die/temperature strip.
 - **Stats page:** link, signal, die, temperature, frames, uptime, mode and a
-  stage table (RF/DFE/DEMOD/DECODE/DISPLAY).
+  stage table (RF/DFE/DEMOD/DECODE/DISPLAY). When the SDR backend has not
+  written `frames`/`uptime_s`, the page falls back to the live UI counters.
 - **DVR:** source, quality, reception log, record and gallery actions; the
   RECORD row reads `recording` from `analog.status` and shows START/STOP, with
   a `REC` marker in the signal strip while recording.
+- **Screenshot:** `GOGGLE → SYSTEM → SCREENSHOT` dumps the composed frame to
+  `/data/local/tmp/odji/analog-shot.ppm` (same path as the host trigger).
 - **Pending-value editing:** left/right changes the value, OK sends it, BACK
   undoes it.
 - **Role-based themes:** `text/data/accent/ground/quiet/border/line`, six
-  palettes (DJI Dark, Kestrel, Ember, Ice, Mono, Violet), hot reload.
+  palettes (DJI Dark, Kestrel, Ember, Ice, Mono, Violet), hot reload. `OK` on
+  the `THEME` row opens a picker with every installed theme (active one
+  marked); `OK` applies live, `BACK` cancels.
+- **SOUNDS:** `OFF` / `UI` / `ALL`, applied live by `mod_sounds.so`; `UI` keeps
+  battery, overheat and pairing tones.
+- **BACKGROUND / SCREENSAVER:** cycle the pictures in
+  `/data/local/tmp/odji/bg` and write `bg.conf` for `mod_background.so`.
 - **Settings** persisted as `key: value` in `/data/local/tmp/odji/analog.conf`.
 - Never suppresses a frame: the stock UI keeps drawing; `BACK` restores the
   exact pixels that were under the panel.
@@ -76,33 +88,44 @@ The mod reads `/dev/input/event1` (non-exclusive), maps the touch axis range to
 1920×1080 and hit-tests the same rectangles the renderer draws. A first tap
 selects; a second tap on the same target sends OK. This two-step rule means a
 stray tap cannot switch mode or tune a channel. While editing, taps on other
-rows are ignored so a pending value cannot be lost by accident.
+rows are ignored so a pending value cannot be lost by accident. The MODS and
+THEME pages use the same rule (tap a row to select, tap again to toggle/apply;
+tap the footer to go back).
 
-Caveat: the stock UI still receives the same touch events (the overlay does not
-suppress input). If a tap also triggers something underneath, enable the
-`input-guard` mod or disable touch. Touch coordinate mapping is host-tested,
-but the event1 path itself is **not yet verified on N3/G3**.
+`analog-menu` creates `/data/local/tmp/odji/overlay-on` while the panel is
+open. With `input-guard` preloaded (the installer preloads it) the stock EW
+key/touch path returns early, so taps and keys drive only the panel. Without
+it the stock UI sees the same events; disable touch if that is a problem.
+Verified on N3: `event1` reports `x 0..1919 y 0..1079`, a tap on
+`CHANNEL PAGE` selects it and a second tap opens the channel grid.
 
 ## Blades and tabs
 
 | Blade | Tabs |
 |---|---|
-| **GOGGLE** | DISPLAY (theme, menu side, brightness, debug), DVR (source, quality, reception log, record, gallery), SYSTEM (start-up, about, backend, stats, diagnostic capture) |
-| **ANALOG** | CHANNEL (mode, band, channel, frequency, fine tune, auto search, search bands, standard), PICTURE (brightness, contrast, saturation, aspect, mirror, flip, 3 presets, reset), SIGNAL (antenna, gain, banner, signal readout, without signal, signal details), SYSTEM (back to digital, start-up, diagnostic capture) |
+| **GOGGLE** | DISPLAY (theme, menu side, brightness, screen backlight, sounds, background, screensaver, debug), DVR (source, quality, reception log, record, gallery), SYSTEM (start-up, about, backend, stats, diagnostic capture, screenshot) |
+| **ANALOG** | CHANNEL (mode, band, channel, frequency, fine tune, auto search, search bands, standard), PICTURE (brightness, contrast, saturation, aspect, mirror, flip, 3 presets, reset), SIGNAL (antenna, demod route, gain, banner, signal readout, without signal, signal details), SYSTEM (back to digital, start-up, diagnostic capture) |
 | **AIR** | VIDEO (mode, bitrate, anti-flicker, rotate — read-only), RADIO (bind, channel page, TX power, max MCS — TX power/MCS read-only), INFO (model, SW, link) |
 
 Rows that need the backend are read-only or graceful placeholders until the
-SDR/air backend lands.
+SDR/air backend lands. Tabs with more than eight rows (ANALOG → PICTURE) show
+a scrollbar on the right edge so the hidden rows are discoverable.
 
 ## Files and flags
 
 | Path | Meaning |
 |---|---|
 | `/data/local/tmp/odji/analog-on` | show the panel (touch to open, remove to close) |
+| `/data/local/tmp/odji/overlay-on` | auto: panel open → `input-guard` mutes stock input |
 | `/data/local/tmp/odji/analog-touch` | opt-in touch input (remove to disable) |
 | `/data/local/tmp/odji/analog.conf` | persisted settings (`key=value`) |
+| `/data/local/tmp/odji/sounds.mode` | `off` / `ui` / `all` for `mod_sounds.so` |
+| `/data/local/tmp/odji/bg.conf` | home/idle picture paths for `mod_background.so` |
+| `/data/local/tmp/odji/bg/*.jpg` | selectable home (`*.jpg`) and idle (`idle*.jpg`) pictures |
 | `/data/local/tmp/odji/analog.cmd` | appended backend actions |
 | `/data/local/tmp/odji/analog.status` | backend status (`link`, `armed`, `signal_db`, `temp_c`, `die`, `air_model`, `recording`, …) |
+| `/data/local/tmp/odji/analog-shot` | touch to dump the next composed frame |
+| `/data/local/tmp/odji/analog-shot.ppm` | one-shot 1920×1080 P6 frame (panel + stock UI) |
 | `/data/local/tmp/odji/analog-menu.log` | mod log |
 | `/data/local/tmp/odji/themes/<name>/theme.json` | theme |
 | `/data/local/tmp/odji/themes/<name>/bg.ppm` | optional background (P6 PPM) |
@@ -133,8 +156,8 @@ SDR/air backend lands.
   margin on the chosen side, so a modded theme can never blit out of frame.
 - Legacy keys (`bg`, `dim`, `accent2`) are accepted for older themes.
 - `background_image` is a P6 PPM relative to the theme directory.
-- `theme.json` hot-reloads on mtime change; the `THEME` row cycles all
-  installed themes.
+- `theme.json` hot-reloads on mtime change; the `THEME` row opens the picker
+  for all installed themes.
 - `mods/host/analog_theme.py --check` validates colours, panel, PPM and
   reports contrast warnings against the ground.
 
@@ -155,6 +178,18 @@ python3 mods/host/analog_theme.py --install mods/mods/analog-menu/themes/my-them
 Rendered locally from the same C code by `test_analog_menu --render` via
 `./previews.sh` (covers all 6 color themes plus channel, stats, pending, right,
 no-link, goggle, and air pages).
+
+For a live panel frame from the goggles:
+
+```sh
+adb shell 'touch /data/local/tmp/odji/analog-shot'
+adb pull /data/local/tmp/odji/analog-shot.ppm
+```
+
+The mod dumps its offscreen canvas right after drawing the panel, so the PPM
+is always the current panel and cannot tear (the stock UI can draw into the
+live dmabuf concurrently). The area outside the panel is black; the theme
+ground and background image are included.
 
 ## Build and test
 
@@ -177,7 +212,8 @@ real switch, then writes `analog.status`. Actions:
 | `set-mode analog band R ch 3 freq 5732` | enable the internal SDR analog path |
 | `set-mode digital` | restore the stock digital path |
 | `set-standard 0/1/2` | AUTO / NTSC / PAL |
-| `set-antenna 0/1/2` | AUTO / A / B |
+| `set-antenna 0..8` | AUTO / ANT2 / ANT3 / RX0 / RX1 / MIMO / DIV / MIMO01 / COMBINE |
+| `set-route 0..4` | HOST16 / HOST8 / AP8 / RAW / HOST16R |
 | `set-gain 0..10` | AUTO or fixed gain |
 | `search all` / `search common` | run the channel scan, fill `scan_mask` |
 | `record-toggle` | start/stop recording |
@@ -194,6 +230,11 @@ The GUI is deliberately backend-agnostic; it never touches RF itself.
 - Mode switch is refused while `armed=1` in `analog.status`.
 - A mode change is a **15 s trial**: keep with OK or it reverts.
 - No frame suppression; `BACK` restores the panel area pixel-exactly.
+- `SCREEN` writes `/sys/class/backlight/aw99703-bl/brightness`, mapped
+  `0..100%` to `300..1453` (`100` = stock). It never writes `0`, and the row
+  shows `READ ONLY` when the node is not writable in the current domain.
+  The stock UI can re-brighten on a UI restart; use `field_daemon.py --dim`
+  when the dim must survive a boot/restart.
 - MIT, original code. The 5×7 font and the surface-blit technique are ours
   (same as `overlay-panel`). UX patterns (blades, pending, trial, role-based
   themes) are inspired by fpvOS/Kestrel and AnalogAscention (both GPL-3.0) —

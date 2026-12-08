@@ -1,0 +1,9 @@
+{
+  "id": "wms-bitrate",
+  "name": "WMS air-link bitrate control",
+  "version": "0.1.0",
+  "so": "mod_wms_bitrate.so",
+  "type": "app",
+  "default": false,
+  "note": "Polls /data/local/tmp/odji/wms-bitrate.conf (lines: '<port> <bitrate>', decimal or 0x hex) and calls dji_network set_sw_bitrate(port, bitrate). Load it into the dji_network process via M1 (stop service, start with LD_PRELOAD, restore). The table is only valid with an active air link."
+}

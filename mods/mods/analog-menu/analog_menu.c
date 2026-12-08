@@ -56,14 +56,27 @@
 #define AM_DIR        "/data/local/tmp/odji"
 #define AM_FLAG_ON    AM_DIR "/analog-on"
 #define AM_FLAG_TOUCH AM_DIR "/analog-touch"
+#define AM_FLAG_OVERLAY AM_DIR "/overlay-on"
 #define AM_CONF_FILE  AM_DIR "/analog.conf"
 #define AM_CMD_FILE   AM_DIR "/analog.cmd"
 #define AM_STATUS     AM_DIR "/analog.status"
+#define AM_MODS_FILE  AM_DIR "/mods.list"
+#define AM_MODS_AVAIL AM_DIR "/mods.available"
+#define AM_ENABLED_DIR AM_DIR "/enabled"
+#define AM_SCREEN_SYSFS "/sys/class/backlight/aw99703-bl/brightness"
+#define AM_SCREEN_STOCK 1453   /* stock N3 level */
+#define AM_SCREEN_MIN   300    /* never go black from the menu */
 #define AM_LOG_FILE   AM_DIR "/analog-menu.log"
 #define AM_THEME_DIR  AM_DIR "/themes"
+#define AM_BG_DIR     AM_DIR "/bg"
+#define AM_BG_CONF    AM_DIR "/bg.conf"
+#define AM_SND_MODE   AM_DIR "/sounds.mode"
+#define AM_FLAG_SHOT  AM_DIR "/analog-shot"
+#define AM_SHOT_FILE  AM_DIR "/analog-shot.ppm"
 #define AM_DEFAULT_THEME "dji-dark"
 #define AM_TRIAL_MS   15000
-#define AM_VERSION    "0.3.0"
+#define AM_VERSION    "0.4.0"
+#define AM_BG_MAX     16
 
 /* ------------------------------------------------------------- themes --- */
 
@@ -99,16 +112,22 @@ typedef struct {
     int startup;       /* 0 ALWAYS DIGITAL, 1 REMEMBER */
     int theme_idx;
     char theme[64];
+    char theme_label[64];  /* pretty name from theme.json ("DJI Dark") */
     int dvr_source;    /* 0 SCREEN, 1 FPV */
     int dvr_log;       /* 0 OFF, 1 WITH DVR, 2 ALWAYS */
     int debug;
     int brightness, contrast, saturation;
+    int screen_bright;  /* hardware backlight 0..100 (100 = stock 1453) */
     int aspect;        /* 0 4:3, 1 16:9, 2 ZOOM */
     int mirror, flip;
-    int antenna;       /* 0 AUTO, 1 A, 2 B */
+    int antenna;       /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 MIMO, 6 DIV */
+    int route;         /* 0 HOST16, 1 HOST8, 2 AP8, 3 RAW */
     int gain;          /* 0 AUTO, 1..10 */
     int preset_slot;   /* 0..2 */
     int dvr_quality;   /* 4/6/8 Mbit/s */
+    int sounds;        /* 0 OFF, 1 UI only, 2 ALL */
+    char bg_home[64];  /* "stock" or a file in /data/local/tmp/odji/bg */
+    char bg_idle[64];
 } am_settings_t;
 
 typedef struct {
@@ -131,6 +150,11 @@ typedef struct {
     int trial_prev;     /* previous mode for revert */
     int channel_panel;
     int stats;
+    int mods_page;
+    int mods_sel;
+    int theme_page;
+    int theme_sel;
+    int theme_dirty;    /* a picker applied a theme; reload after conf write */
     int chan_band, chan_ch;
     int scan_running;
     long scan_start;
@@ -139,6 +163,9 @@ typedef struct {
     long toast_until;
     int dirty;
     int backend_dirty;  /* a backend-relevant setting changed */
+    int bg_dirty;       /* the background choice changed */
+    int snd_dirty;      /* the sounds mode changed */
+    int screen_dirty;   /* the hardware backlight changed */
     am_settings_t backup; /* snapshot for BACK/undo while editing */
 } am_ui_t;
 
@@ -506,16 +533,23 @@ void am_settings_defaults(am_settings_t *s)
     s->dvr_log = 1;
     s->debug = 0;
     s->brightness = 0;
+    s->screen_bright = 100;
     s->contrast = 100;
     s->saturation = 100;
     s->aspect = 0;
     s->mirror = 0;
     s->flip = 0;
     s->antenna = 0;
+    s->route = 0;
     s->gain = 0;
     s->preset_slot = 0;
     s->dvr_quality = 6;
+    s->sounds = 0;
+    snprintf(s->bg_home, sizeof s->bg_home, "stock");
+    snprintf(s->bg_idle, sizeof s->bg_idle, "stock");
 }
+
+int am_bg_name_ok(const char *name);
 
 /* Match "key=" only at the start of a line (leading blanks allowed), so a
  * key like "link" never matches inside "air_link". */
@@ -584,15 +618,22 @@ void am_settings_parse(const char *text, am_settings_t *s)
     am_get_int(text, "dvr_log", &s->dvr_log);
     am_get_int(text, "debug", &s->debug);
     am_get_int(text, "brightness", &s->brightness);
+    am_get_int(text, "screen_bright", &s->screen_bright);
     am_get_int(text, "contrast", &s->contrast);
     am_get_int(text, "saturation", &s->saturation);
     am_get_int(text, "aspect", &s->aspect);
     am_get_int(text, "mirror", &s->mirror);
     am_get_int(text, "flip", &s->flip);
     am_get_int(text, "antenna", &s->antenna);
+    am_get_int(text, "route", &s->route);
     am_get_int(text, "gain", &s->gain);
     am_get_int(text, "preset_slot", &s->preset_slot);
     am_get_int(text, "dvr_quality", &s->dvr_quality);
+    am_get_int(text, "sounds", &s->sounds);
+    if (am_get_str(text, "bg_home", s->bg_home, sizeof s->bg_home) != 0)
+        snprintf(s->bg_home, sizeof s->bg_home, "stock");
+    if (am_get_str(text, "bg_idle", s->bg_idle, sizeof s->bg_idle) != 0)
+        snprintf(s->bg_idle, sizeof s->bg_idle, "stock");
     s->mode = am_clampi(s->mode, 0, 1);
     s->band = am_clampi(s->band, 0, 10);
     s->channel = am_clampi(s->channel, 0, 7);
@@ -610,17 +651,33 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->dvr_log = am_clampi(s->dvr_log, 0, 2);
     s->debug = am_clampi(s->debug, 0, 1);
     s->brightness = am_clampi(s->brightness, -100, 100);
+    s->screen_bright = am_clampi(s->screen_bright, 0, 100);
     s->contrast = am_clampi(s->contrast, 0, 300);
     s->saturation = am_clampi(s->saturation, 0, 400);
     s->aspect = am_clampi(s->aspect, 0, 2);
     s->mirror = am_clampi(s->mirror, 0, 1);
     s->flip = am_clampi(s->flip, 0, 1);
-    s->antenna = am_clampi(s->antenna, 0, 2);
+    s->antenna = am_clampi(s->antenna, 0, 8);
+    s->route = am_clampi(s->route, 0, 4);
     s->gain = am_clampi(s->gain, 0, 10);
     s->preset_slot = am_clampi(s->preset_slot, 0, 2);
     /* Only 4/6/8 are valid; snap a hand-edited value to the nearest. */
     s->dvr_quality = s->dvr_quality >= 7 ? 8 :
                      (s->dvr_quality >= 5 ? 6 : 4);
+    s->sounds = am_clampi(s->sounds, 0, 2);
+    if (!am_bg_name_ok(s->bg_home))
+        snprintf(s->bg_home, sizeof s->bg_home, "stock");
+    if (!am_bg_name_ok(s->bg_idle))
+        snprintf(s->bg_idle, sizeof s->bg_idle, "stock");
+}
+
+/* A background choice is a bare file name inside AM_BG_DIR, or "stock". */
+int am_bg_name_ok(const char *name)
+{
+    if (!name || !*name) return 0;
+    if (!strcmp(name, "stock")) return 1;
+    if (strchr(name, '/') || strstr(name, "..")) return 0;
+    return strlen(name) < 64;
 }
 
 int am_settings_format(char *out, size_t n, const am_settings_t *s)
@@ -632,15 +689,16 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "mode=%d\nband=%s\nchannel=%d\nfreq_mhz=%d\nfine_tune=%s\n"
         "standard=%d\nscan_bands=%d\nbanner=%d\nsignal_readout=%d\n"
         "without_signal=%d\nmenu_side=%d\nstartup=%d\ntheme=%s\ntheme_idx=%d\n"
-        "dvr_source=%d\ndvr_log=%d\ndebug=%d\nbrightness=%d\ncontrast=%d\n"
-        "saturation=%d\naspect=%d\nmirror=%d\nflip=%d\nantenna=%d\ngain=%d\n"
-        "preset_slot=%d\ndvr_quality=%d\n",
+        "dvr_source=%d\ndvr_log=%d\ndebug=%d\nbrightness=%d\nscreen_bright=%d\ncontrast=%d\n"
+        "saturation=%d\naspect=%d\nmirror=%d\nflip=%d\nantenna=%d\nroute=%d\ngain=%d\n"
+        "preset_slot=%d\ndvr_quality=%d\nsounds=%d\nbg_home=%s\nbg_idle=%s\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
         s->standard, s->scan_bands, s->banner, s->signal_readout,
         s->without_signal, s->menu_side, s->startup, s->theme, s->theme_idx,
-        s->dvr_source, s->dvr_log, s->debug, s->brightness, s->contrast,
-        s->saturation, s->aspect, s->mirror, s->flip, s->antenna, s->gain,
-        s->preset_slot, s->dvr_quality);
+        s->dvr_source, s->dvr_log, s->debug, s->brightness, s->screen_bright,
+        s->contrast, s->saturation, s->aspect, s->mirror, s->flip,
+        s->antenna, s->route, s->gain,
+        s->preset_slot, s->dvr_quality, s->sounds, s->bg_home, s->bg_idle);
 }
 
 void am_status_defaults(am_status_t *st)
@@ -678,17 +736,176 @@ void am_status_parse(const char *text, am_status_t *st)
     *st = n;
 }
 
+/* --------------------------------------------------------------- mods --- */
+
+/* The loader publishes every .so + marker state in mods.available and the
+ * loaded set (so/name/version) in mods.list. The MODS page toggles the
+ * enabled/<so> markers; the running process keeps its loaded set until the
+ * UI is restarted, hence the explicit prompt. */
+#define AM_MODS_MAX 16
+typedef struct {
+    char so[64];
+    char name[64];
+    char ver[32];
+    int enabled;
+    int loaded;
+} am_mod_t;
+
+static am_mod_t g_mods[AM_MODS_MAX];
+static int g_mods_count;        /* available mods */
+static int g_mods_loaded;       /* loaded in this session */
+static char g_mods_names[96];   /* loaded names, footer fits the panel */
+static int g_mods_restart;      /* a marker was toggled */
+
+static void am_mod_label(const char *so, char *out, size_t n)
+{
+    const char *p = so;
+    if (!strncmp(p, "mod_", 4)) p += 4;
+    size_t len = strlen(p);
+    if (len > 3 && !strcmp(p + len - 3, ".so")) len -= 3;
+    size_t j = 0;
+    for (size_t i = 0; i < len && j + 1 < n; i++)
+        out[j++] = p[i] == '_' ? ' ' : p[i];
+    out[j] = 0;
+}
+
+static int am_mod_find(const char *so)
+{
+    for (int i = 0; i < g_mods_count; i++)
+        if (!strcmp(g_mods[i].so, so)) return i;
+    return -1;
+}
+
+static int am_mod_add(const char *so, int enabled)
+{
+    if (g_mods_count >= AM_MODS_MAX) return -1;
+    int i = g_mods_count++;
+    memset(&g_mods[i], 0, sizeof g_mods[i]);
+    snprintf(g_mods[i].so, sizeof g_mods[i].so, "%s", so);
+    snprintf(g_mods[i].name, sizeof g_mods[i].name, "%s",
+             so[0] ? so : "?");
+    if (so[0]) am_mod_label(so, g_mods[i].name, sizeof g_mods[i].name);
+    g_mods[i].enabled = enabled;
+    return i;
+}
+
+static void am_mods_footer(void)
+{
+    size_t used = 0;
+    g_mods_names[0] = 0;
+    for (int i = 0; i < g_mods_count; i++) {
+        if (!g_mods[i].loaded) continue;
+        if (used >= sizeof g_mods_names - 1) break;
+        int n = snprintf(g_mods_names + used, sizeof g_mods_names - used,
+                         "%s%s", used ? ", " : "", g_mods[i].name);
+        if (n > 0) used += (size_t)n;
+    }
+}
+
+static void __attribute__((unused)) am_seed_mods(void)
+{
+    g_mods_count = 0;
+    g_mods_loaded = 0;
+    g_mods_restart = 0;
+    g_mods_names[0] = 0;
+
+    FILE *fa = fopen(AM_MODS_AVAIL, "r");
+    if (fa) {
+        char line[160];
+        while (fgets(line, sizeof line, fa)) {
+            char so[64];
+            int en = 1;
+            if (sscanf(line, "%63s %d", so, &en) != 2) continue;
+            am_mod_add(so, en ? 1 : 0);
+        }
+        fclose(fa);
+    }
+
+    FILE *fl = fopen(AM_MODS_FILE, "r");
+    if (fl) {
+        char line[160];
+        while (fgets(line, sizeof line, fl)) {
+            char a[64] = {0}, b[64] = {0}, c[64] = {0};
+            int k = sscanf(line, "%63s %63s %63s", a, b, c);
+            if (k < 2) continue;
+            const char *so = k == 3 ? a : "";
+            const char *name = k == 3 ? b : a;
+            const char *ver = k == 3 ? c : b;
+            int i = so[0] ? am_mod_find(so) : -1;
+            if (i < 0 && !so[0]) {
+                for (int j = 0; j < g_mods_count; j++)
+                    if (!strcmp(g_mods[j].name, name)) { i = j; break; }
+            }
+            if (i < 0) i = am_mod_add(so[0] ? so : "", 1);
+            if (i < 0) continue;
+            snprintf(g_mods[i].name, sizeof g_mods[i].name, "%s", name);
+            snprintf(g_mods[i].ver, sizeof g_mods[i].ver, "%s", ver);
+            g_mods[i].loaded = 1;
+            g_mods_loaded++;
+        }
+        fclose(fl);
+    }
+    am_mods_footer();
+}
+
+static int am_mod_toggle(int idx)
+{
+    if (idx < 0 || idx >= g_mods_count) return -1;
+    const char *so = g_mods[idx].so;
+    if (!so[0]) return -1;
+    /* The page cannot disable its own mod: after a restart it would not be
+     * there to re-enable it. */
+    if (strstr(so, "analog_menu") || !strcmp(g_mods[idx].name, "analog-menu"))
+        return -2;
+
+    char path[256];
+    if (g_mods[idx].enabled) {
+        /* Switching one off: materialize the implicit "all enabled" state
+         * into markers first, otherwise creating enabled/ would disable
+         * every other mod too. */
+        mkdir(AM_ENABLED_DIR, 0755);
+        for (int i = 0; i < g_mods_count; i++) {
+            if (i == idx || !g_mods[i].enabled || !g_mods[i].so[0]) continue;
+            snprintf(path, sizeof path, "%s/%s", AM_ENABLED_DIR,
+                     g_mods[i].so);
+            int fd = open(path, O_WRONLY | O_CREAT, 0644);
+            if (fd >= 0) close(fd);
+        }
+        snprintf(path, sizeof path, "%s/%s", AM_ENABLED_DIR, so);
+        unlink(path);
+        g_mods[idx].enabled = 0;
+    } else {
+        mkdir(AM_ENABLED_DIR, 0755);
+        snprintf(path, sizeof path, "%s/%s", AM_ENABLED_DIR, so);
+        int fd = open(path, O_WRONLY | O_CREAT, 0644);
+        if (fd < 0) return -1;
+        close(fd);
+        g_mods[idx].enabled = 1;
+    }
+    g_mods_restart = 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------- themes --- */
+
+/* Filled by am_scan_themes() in the runtime block; the theme picker page and
+ * the THEMES row read it, so the arrays live outside the host-test guard. */
+static int g_theme_count;
+static char g_theme_names[16][64];
+static char g_theme_labels[16][64];
+
 /* --------------------------------------------------------------- rows --- */
 
 enum {
-    R_THEME, R_MENU_SIDE, R_BRIGHT, R_DEBUG,
+    R_THEME, R_MENU_SIDE, R_BRIGHT, R_SOUNDS, R_BACKGROUND, R_SCREENSAVER,
+    R_DEBUG, R_SCREEN,
     R_DVR_SOURCE, R_DVR_QUALITY, R_DVR_LOG, R_DVR_RECORD, R_DVR_GALLERY,
-    R_STARTUP, R_ABOUT, R_BACKEND, R_STATS, R_DIAG,
+    R_STARTUP, R_ABOUT, R_BACKEND, R_MODS, R_STATS, R_DIAG, R_SCREENSHOT,
     R_MODE, R_BAND, R_CHANNEL, R_FREQ, R_FINE, R_SEARCH, R_SEARCH_BANDS,
     R_STANDARD,
     R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET,
-    R_ANTENNA, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
+    R_ANTENNA, R_ROUTE, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
     R_SIGNAL_DETAILS,
     R_BACK_DIGITAL,
     R_AIR_VIDEO, R_AIR_BITRATE, R_AIR_ANTIFLICKER, R_AIR_ROTATE,
@@ -702,10 +919,14 @@ typedef struct { const char *label; const char *help; int kind; } am_rowdesc_t;
 static am_rowdesc_t am_row_desc(int id)
 {
     switch (id) {
-    case R_THEME: return (am_rowdesc_t){"THEME", "Colour palette for every screen. Applies live.", 0};
+    case R_THEME: return (am_rowdesc_t){"THEME", "Pick a colour palette; applies live.", 1};
     case R_MENU_SIDE: return (am_rowdesc_t){"MENU SIDE", "Put the menu on the left or right edge.", 0};
-    case R_BRIGHT: return (am_rowdesc_t){"BRIGHTNESS", "Panel brightness, 0-100.", 0};
+    case R_BRIGHT: return (am_rowdesc_t){"BRIGHTNESS", "Panel brightness, -100 to 100.", 0};
+    case R_SOUNDS: return (am_rowdesc_t){"SOUNDS", "OFF, UI (keep warnings) or ALL. Applies live.", 0};
+    case R_BACKGROUND: return (am_rowdesc_t){"BACKGROUND", "Home picture from " AM_BG_DIR ". Applies at next UI start.", 0};
+    case R_SCREENSAVER: return (am_rowdesc_t){"SCREENSAVER", "Idle picture from " AM_BG_DIR ". Applies on the next cycle.", 0};
     case R_DEBUG: return (am_rowdesc_t){"DEBUG INFO", "Show a diagnostic line in the footer.", 0};
+    case R_SCREEN: return (am_rowdesc_t){"SCREEN", "Hardware backlight 0-100 (100 = stock). Read-only if sysfs is denied.", 0};
     case R_DVR_SOURCE: return (am_rowdesc_t){"DVR SOURCE", "Record the screen with HUD or the clean FPV stream.", 0};
     case R_DVR_QUALITY: return (am_rowdesc_t){"DVR QUALITY", "Recording bitrate (4, 6 or 8 Mbit/s).", 0};
     case R_DVR_LOG: return (am_rowdesc_t){"RECEPTION LOG", "Write a CSV per field next to recordings.", 0};
@@ -714,8 +935,10 @@ static am_rowdesc_t am_row_desc(int id)
     case R_STARTUP: return (am_rowdesc_t){"START-UP", "Start in digital always, or remember the last mode.", 0};
     case R_ABOUT: return (am_rowdesc_t){"ABOUT", "ODJI Analog menu, MIT. UX inspired by fpvOS/AnalogAscention (GPL, ideas only).", 2};
     case R_BACKEND: return (am_rowdesc_t){"BACKEND", "Status of the SDR backend (die, link, signal).", 2};
+    case R_MODS: return (am_rowdesc_t){"MODS", "Show the loaded mods and versions.", 1};
     case R_STATS: return (am_rowdesc_t){"STATS", "Open the live stats page.", 1};
     case R_DIAG: return (am_rowdesc_t){"DIAGNOSTIC CAPTURE", "Save 1 s of raw SDR data + state for a bug report.", 1};
+    case R_SCREENSHOT: return (am_rowdesc_t){"SCREENSHOT", "Save this frame to /data/local/tmp/odji/analog-shot.ppm.", 1};
     case R_MODE: return (am_rowdesc_t){"MODE", "Switch DIGITAL <-> ANALOG. Refused while armed.", 0};
     case R_BAND: return (am_rowdesc_t){"BAND", "Analog band A,B,E,F,R,L,D,U,O,H,X.", 0};
     case R_CHANNEL: return (am_rowdesc_t){"CHANNEL", "Channel 1-8 in the band.", 0};
@@ -733,7 +956,8 @@ static am_rowdesc_t am_row_desc(int id)
     case R_PRESET_SAVE: return (am_rowdesc_t){"SAVE PRESET", "Keep the picture settings in the chosen slot.", 1};
     case R_PRESET_LOAD: return (am_rowdesc_t){"LOAD PRESET", "Restore the picture settings from the slot.", 1};
     case R_RESET: return (am_rowdesc_t){"RESET PICTURE", "Put the picture settings back to defaults.", 1};
-    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO uses the stronger chain; A or B fixes one.", 0};
+    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO scans all chains; ANT2/ANT3/RX0/RX1 fix one (RX0/RX1 = G3); MIMO captures both; DIV picks the stronger per frame.", 0};
+    case R_ROUTE: return (am_rowdesc_t){"DEMOD ROUTE", "HOST16 = raw I/Q to E3T, HOST8 = int8 I/Q, AP8 = on-AP FM-S8, RAW = capture only.", 0};
     case R_GAIN: return (am_rowdesc_t){"GAIN", "AUTO, or 1-10 for very close transmitters.", 0};
     case R_BANNER: return (am_rowdesc_t){"BANNER", "OFF, BRIEF (4 s after a change) or ALWAYS.", 0};
     case R_SIGNAL_READOUT: return (am_rowdesc_t){"SIGNAL READOUT", "Bars, dB (C/N), or both.", 0};
@@ -756,9 +980,10 @@ static am_rowdesc_t am_row_desc(int id)
 }
 
 static const int AM_TAB_GOGGLE[][9] = {
-    {R_THEME, R_MENU_SIDE, R_BRIGHT, R_DEBUG, -1},
+    {R_THEME, R_MENU_SIDE, R_BRIGHT, R_SOUNDS, R_BACKGROUND, R_SCREENSAVER,
+     R_DEBUG, R_SCREEN, -1},
     {R_DVR_SOURCE, R_DVR_QUALITY, R_DVR_LOG, R_DVR_RECORD, R_DVR_GALLERY, -1},
-    {R_STARTUP, R_ABOUT, R_BACKEND, R_STATS, R_DIAG, -1},
+    {R_STARTUP, R_ABOUT, R_BACKEND, R_MODS, R_STATS, R_DIAG, R_SCREENSHOT, -1},
 };
 static const char *const AM_TAB_GOGGLE_NAMES[] = {"DISPLAY", "DVR", "SYSTEM"};
 
@@ -767,7 +992,7 @@ static const int AM_TAB_ANALOG[][10] = {
      R_STANDARD, -1},
     {R_BRIGHT, R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
      R_PRESET_SAVE, R_PRESET_LOAD, R_RESET},
-    {R_ANTENNA, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
+    {R_ANTENNA, R_ROUTE, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
      R_SIGNAL_DETAILS, -1},
     {R_BACK_DIGITAL, R_STARTUP, R_DIAG, -1},
 };
@@ -869,11 +1094,29 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
 {
     switch (id) {
     case R_THEME:
-        snprintf(buf, n, "%s", s->theme[0] ? s->theme : "DJI DARK");
+        snprintf(buf, n, "%s", s->theme_label[0] ? s->theme_label
+                              : (s->theme[0] ? s->theme : "DJI DARK"));
         return 0;
     case R_MENU_SIDE: snprintf(buf, n, "%s", s->menu_side ? "RIGHT" : "LEFT"); return 0;
     case R_BRIGHT: snprintf(buf, n, "%d", s->brightness); return 0;
+    case R_SOUNDS: {
+        const char *v[] = {"OFF", "UI", "ALL"};
+        snprintf(buf, n, "%s", v[s->sounds]);
+        return 0;
+    }
+    case R_BACKGROUND:
+        snprintf(buf, n, "%s", strcmp(s->bg_home, "stock") ? s->bg_home : "STOCK");
+        return 0;
+    case R_SCREENSAVER:
+        snprintf(buf, n, "%s", strcmp(s->bg_idle, "stock") ? s->bg_idle : "STOCK");
+        return 0;
     case R_DEBUG: snprintf(buf, n, "%s", s->debug ? "ON" : "OFF"); return 0;
+    case R_SCREEN:
+        if (access(AM_SCREEN_SYSFS, W_OK) != 0)
+            snprintf(buf, n, "READ ONLY");
+        else
+            snprintf(buf, n, "%d", s->screen_bright);
+        return 0;
     case R_DVR_SOURCE: snprintf(buf, n, "%s", s->dvr_source ? "FPV" : "SCREEN"); return 0;
     case R_DVR_QUALITY: snprintf(buf, n, "%d MBIT/S", s->dvr_quality); return 0;
     case R_DVR_LOG: {
@@ -892,8 +1135,10 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
                  sok ? (cok ? "READY" : "NO CMD") : "NO STATUS", st->die);
         return 2;
     }
+    case R_MODS: snprintf(buf, n, "%d LOADED", g_mods_loaded); return 0;
     case R_STATS: snprintf(buf, n, "SHOW"); return 0;
     case R_DIAG: snprintf(buf, n, "CAPTURE"); return 0;
+    case R_SCREENSHOT: snprintf(buf, n, "DUMP"); return 0;
     case R_MODE: snprintf(buf, n, "%s", s->mode ? "ANALOG" : "DIGITAL"); return 0;
     case R_BAND: snprintf(buf, n, "%s", AM_BANDS[s->band]); return 0;
     case R_CHANNEL: snprintf(buf, n, "%d", s->channel + 1); return 0;
@@ -923,8 +1168,13 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_PRESET_LOAD: snprintf(buf, n, "LOAD"); return 0;
     case R_RESET: snprintf(buf, n, "RESET"); return 0;
     case R_ANTENNA: {
-        const char *v[] = {"AUTO", "A", "B"};
+        const char *v[] = {"AUTO", "ANT2", "ANT3", "RX0", "RX1", "MIMO", "DIV", "MIMO01", "COMBINE"};
         snprintf(buf, n, "%s", v[s->antenna]);
+        return 0;
+    }
+    case R_ROUTE: {
+        const char *v[] = {"HOST16", "HOST8", "AP8", "RAW", "HOST16R"};
+        snprintf(buf, n, "%s", v[s->route]);
         return 0;
     }
     case R_GAIN:
@@ -1058,6 +1308,10 @@ static void am_draw_channel_panel(uint32_t *fb, int stride,
     am_text(fb, stride, x + 28, y + 70 + 11 * ch + 12, buf, sc, t->data);
 }
 
+static unsigned long g_frames;   /* UI frames composited by this mod */
+static long g_start_ms;           /* monotonic start, for the UI uptime */
+static long am_now_ms(void);
+
 static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
                           const am_settings_t *s, const am_status_t *st,
                           int x, int y, int w, int h)
@@ -1079,8 +1333,19 @@ static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
             break;
         case 2: snprintf(buf, sizeof buf, "%s", st->die); break;
         case 3: snprintf(buf, sizeof buf, "%d C", st->temp_c); break;
-        case 4: snprintf(buf, sizeof buf, "%d", st->frames); break;
-        case 5: snprintf(buf, sizeof buf, "%d S", st->uptime_s); break;
+        /* The SDR backend reports its own counters; when it is not running
+         * (or has not written analog.status yet) show the live UI numbers
+         * instead of a misleading 0. */
+        case 4:
+            snprintf(buf, sizeof buf, "%lu",
+                     st->frames > 0 ? (unsigned long)st->frames : g_frames);
+            break;
+        case 5: {
+            long up = st->uptime_s > 0 ? st->uptime_s
+                                       : (am_now_ms() - g_start_ms) / 1000;
+            snprintf(buf, sizeof buf, "%ld S", up > 0 ? up : 0);
+            break;
+        }
         case 6: snprintf(buf, sizeof buf, "%s", s->mode ? "ANALOG" : "DIGITAL"); break;
         default: snprintf(buf, sizeof buf, "%s", st->recording ? "REC" : "OFF"); break;
         }
@@ -1103,6 +1368,111 @@ static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
         am_text(fb, stride, x + 60 + i * 150, ry + 60, stages[i], sc, t->data);
         am_text(fb, stride, x + 60 + i * 150, ry + 92, state[i], sc,
                 state[i][0] == '-' ? t->quiet : t->accent);
+    }
+}
+
+static void am_draw_mods_page(uint32_t *fb, int stride, const am_theme_t *t,
+                              const am_ui_t *ui, int x, int y, int w, int h)
+{
+    int sc = t->font_scale;
+    int ry = y + 24;
+    (void)h;
+    am_text(fb, stride, x + 28, ry, "MODS", sc + 1, t->text);
+    const char *hint = g_mods_restart ? "RESTART UI TO APPLY"
+                                      : "ON/OFF  OK TOGGLE";
+    am_text(fb, stride, x + w - 28 - am_text_w(hint, 1), ry + 8, hint, 1,
+            g_mods_restart ? t->accent : t->quiet);
+    ry += 50;
+    if (g_mods_count == 0) {
+        am_text(fb, stride, x + 40, ry, "NO MODS.AVAILABLE", sc, t->quiet);
+        return;
+    }
+    int sel = am_clampi(ui->mods_sel, 0, g_mods_count - 1);
+    int first = sel > 9 ? sel - 9 : 0;
+    const int rowh = 44;
+    int row_y = y + 80;
+    for (int i = first; i < g_mods_count && i < first + 10; i++) {
+        int srow = i == sel;
+        if (srow) {
+            am_blend_rect(fb, stride, x + 24, row_y - 6, w - 48, rowh - 6,
+                          t->accent, 34);
+            am_rect(fb, stride, x + 24, row_y - 6, 5, rowh - 6, t->accent);
+        }
+        am_text(fb, stride, x + 44, row_y + 4,
+                g_mods[i].enabled ? "ON" : "OFF", sc,
+                g_mods[i].enabled ? t->accent : t->quiet);
+        am_text(fb, stride, x + 130, row_y + 4, g_mods[i].name, sc,
+                srow ? t->text : t->data);
+        if (g_mods[i].ver[0]) {
+            int vw = am_text_w(g_mods[i].ver, sc);
+            am_text(fb, stride, x + w - 52 - vw, row_y + 4, g_mods[i].ver,
+                    sc, t->quiet);
+        }
+        if (g_mods[i].enabled && !g_mods[i].loaded)
+            am_text(fb, stride, x + w - 220, row_y + 4, "PENDING", 1,
+                    t->quiet);
+        row_y += rowh;
+    }
+    if (g_mods_count > 10) {
+        int tx = x + w - 18;
+        int ty = y + 80;
+        int th = 10 * rowh - 10;
+        am_rect(fb, stride, tx, ty, 3, th, t->line);
+        int thumb = th * 10 / g_mods_count;
+        if (thumb < 24) thumb = 24;
+        if (thumb > th) thumb = th;
+        int max_first = g_mods_count - 10;
+        int pos = max_first > 0 ? (th - thumb) * first / max_first : 0;
+        am_rect(fb, stride, tx, ty + pos, 3, thumb, t->accent);
+    }
+}
+
+static void am_draw_themes_page(uint32_t *fb, int stride, const am_theme_t *t,
+                                const am_settings_t *s, const am_ui_t *ui,
+                                int x, int y, int w, int h)
+{
+    int sc = t->font_scale;
+    int ry = y + 24;
+    (void)h;
+    am_text(fb, stride, x + 28, ry, "THEMES", sc + 1, t->text);
+    am_text(fb, stride, x + w - 28 - am_text_w("OK APPLY  BACK CLOSE", 1),
+            ry + 8, "OK APPLY  BACK CLOSE", 1, t->quiet);
+    ry += 50;
+    if (g_theme_count == 0) {
+        am_text(fb, stride, x + 40, ry, "NO THEMES", sc, t->quiet);
+        return;
+    }
+    int sel = am_clampi(ui->theme_sel, 0, g_theme_count - 1);
+    int first = sel > 9 ? sel - 9 : 0;
+    const int rowh = 44;
+    int row_y = y + 80;
+    for (int i = first; i < g_theme_count && i < first + 10; i++) {
+        int srow = i == sel;
+        if (srow) {
+            am_blend_rect(fb, stride, x + 24, row_y - 6, w - 48, rowh - 6,
+                          t->accent, 34);
+            am_rect(fb, stride, x + 24, row_y - 6, 5, rowh - 6, t->accent);
+        }
+        const char *label = g_theme_labels[i][0] ? g_theme_labels[i]
+                                                : g_theme_names[i];
+        am_text(fb, stride, x + 44, row_y + 4, label, sc,
+                srow ? t->text : t->data);
+        if (i == s->theme_idx)
+            am_text(fb, stride, x + w - 52 - am_text_w("ACTIVE", 1),
+                    row_y + 4, "ACTIVE", 1, t->accent);
+        row_y += rowh;
+    }
+    if (g_theme_count > 10) {
+        int tx = x + w - 18;
+        int ty = y + 80;
+        int th = 10 * rowh - 10;
+        am_rect(fb, stride, tx, ty, 3, th, t->line);
+        int thumb = th * 10 / g_theme_count;
+        if (thumb < 24) thumb = 24;
+        if (thumb > th) thumb = th;
+        int max_first = g_theme_count - 10;
+        int pos = max_first > 0 ? (th - thumb) * first / max_first : 0;
+        am_rect(fb, stride, tx, ty + pos, 3, thumb, t->accent);
     }
 }
 
@@ -1165,6 +1535,14 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
         am_draw_stats(fb, stride, t, s, st, x, y + 130, w, h - 130);
         return;
     }
+    if (ui->mods_page) {
+        am_draw_mods_page(fb, stride, t, ui, x, y + 130, w, h - 130);
+        return;
+    }
+    if (ui->theme_page) {
+        am_draw_themes_page(fb, stride, t, s, ui, x, y + 130, w, h - 130);
+        return;
+    }
 
     /* rows, windowed to 8 */
     int count = 0;
@@ -1200,11 +1578,20 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
         }
         ry += rowh;
     }
-    /* scroll indicators */
-    if (first > 0) am_text(fb, stride, x + w - 40, y + 140, "^", sc, t->quiet);
-    if (first + 8 < count)
-        am_text(fb, stride, x + w - 40, y + 140 + 8 * rowh - 20, "V", sc,
-                t->quiet);
+    /* Scrollbar: the tab list is longer than the 8 visible rows on PICTURE
+     * (10) and SYSTEM (5), so show position instead of a cryptic "^"/"V". */
+    if (count > 8) {
+        int tx = x + w - 18;
+        int ty = y + 140;
+        int th = 8 * rowh - 10;
+        am_rect(fb, stride, tx, ty, 3, th, t->line);
+        int thumb = th * 8 / count;
+        if (thumb < 24) thumb = 24;
+        if (thumb > th) thumb = th;
+        int max_first = count - 8;
+        int pos = max_first > 0 ? (th - thumb) * first / max_first : 0;
+        am_rect(fb, stride, tx, ty + pos, 3, thumb, t->accent);
+    }
 }
 
 static am_rect_t am_effective_panel(const am_theme_t *t,
@@ -1223,10 +1610,14 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
     int alpha = am_clampi(t->bg_alpha + s->brightness, 40, 255);
     char line[256];
 
+    /* Clear the panel first: blending over the previous canvas frame leaves
+     * the old glyphs visible (a toast replacing the help line ghosted at
+     * ~9% until the next redraw). The theme ground is the intended base. */
+    am_rect(fb, stride, x, y, w, h,
+            (bg && bg->px) ? t->ground
+                           : am_blend(0xFF000000u, t->ground, alpha));
     if (bg && bg->px)
         am_image_blit(fb, stride, bg, x, y, w, h, alpha);
-    else
-        am_blend_rect(fb, stride, x, y, w, h, t->ground, alpha);
 
     am_frame_rect(fb, stride, x, y, w, h, 2, t->border);
     am_rect(fb, stride, x + 24, y + 22, 6, 34, t->accent);
@@ -1250,8 +1641,18 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
             snprintf(help, sizeof help, "ARROWS MOVE   OK TUNE   BACK CLOSE");
     } else if (ui->stats) {
         snprintf(help, sizeof help, "BACK CLOSE");
+    } else if (ui->mods_page) {
+        snprintf(help, sizeof help, "%s",
+                 ui->toast[0] ? ui->toast
+                 : (g_mods_restart
+                    ? "RESTART UI TO APPLY   BACK CLOSE"
+                    : "UP/DOWN SELECT   OK TOGGLE   BACK CLOSE"));
+    } else if (ui->theme_page) {
+        snprintf(help, sizeof help, "UP/DOWN SELECT   OK APPLY   BACK CLOSE");
     } else if (ui->row[ui->blade] < 0) {
         snprintf(help, sizeof help, "LEFT/RIGHT BLADE   DOWN ROWS");
+    } else if (hid == R_MODS && g_mods_names[0]) {
+        snprintf(help, sizeof help, "LOADED: %s", g_mods_names);
     } else {
         snprintf(help, sizeof help, "%s",
                  ui->toast[0] ? ui->toast : am_row_desc(hid).help);
@@ -1285,6 +1686,24 @@ static void am_toast(am_ui_t *ui, const char *msg)
     ui->toast_until = (long)(time(NULL) * 1000) + 2500;
 }
 
+/* ------------------------------------------------ background choices --- */
+static char g_bg_home_names[AM_BG_MAX][64];
+static int  g_bg_home_count;
+static char g_bg_idle_names[AM_BG_MAX][64];
+static int  g_bg_idle_count;
+
+/* Cycle a 64-byte name through <names> and the implicit "stock" entry. */
+static void am_cycle_bg(char *cur, char names[][64], int count, int dir)
+{
+    int idx = -1;
+    for (int i = 0; i < count; i++)
+        if (!strcmp(cur, names[i])) { idx = i; break; }
+    int total = count + 1;
+    idx = (idx + dir + total) % total;
+    if (idx < 0 || idx >= count) snprintf(cur, 64, "stock");
+    else snprintf(cur, 64, "%s", names[idx]);
+}
+
 static int am_change(int id, am_settings_t *s, int dir, int theme_count)
 {
     switch (id) {
@@ -1294,9 +1713,15 @@ static int am_change(int id, am_settings_t *s, int dir, int theme_count)
             s->theme[0] = 0; /* resolved by the runtime after reload */
         }
         return 1;
+    case R_SOUNDS: s->sounds = (s->sounds + dir + 3) % 3; return 1;
+    case R_BACKGROUND: am_cycle_bg(s->bg_home, g_bg_home_names,
+                                   g_bg_home_count, dir); return 1;
+    case R_SCREENSAVER: am_cycle_bg(s->bg_idle, g_bg_idle_names,
+                                    g_bg_idle_count, dir); return 1;
     case R_MENU_SIDE: s->menu_side ^= 1; return 1;
     case R_BRIGHT: s->brightness = am_clampi(s->brightness + dir * 5, -100, 100); return 1;
     case R_DEBUG: s->debug ^= 1; return 1;
+    case R_SCREEN: s->screen_bright = am_clampi(s->screen_bright + dir * 5, 0, 100); return 1;
     case R_DVR_SOURCE: s->dvr_source ^= 1; return 1;
     case R_DVR_QUALITY: {
         int v[] = {4, 6, 8};
@@ -1328,7 +1753,8 @@ static int am_change(int id, am_settings_t *s, int dir, int theme_count)
     case R_MIRROR: s->mirror ^= 1; return 1;
     case R_FLIP: s->flip ^= 1; return 1;
     case R_PRESET_SLOT: s->preset_slot = (s->preset_slot + dir + 3) % 3; return 1;
-    case R_ANTENNA: s->antenna = (s->antenna + dir + 3) % 3; return 1;
+    case R_ANTENNA: s->antenna = (s->antenna + dir + 9) % 9; return 1;
+    case R_ROUTE: s->route = (s->route + dir + 5) % 5; return 1;
     case R_GAIN:
         if (s->gain == 0) s->gain = dir > 0 ? 1 : 10;
         else {
@@ -1352,7 +1778,7 @@ static int am_is_backend_row(int id)
 {
     switch (id) {
     case R_MODE: case R_BAND: case R_CHANNEL: case R_FREQ: case R_FINE:
-    case R_STANDARD: case R_ANTENNA: case R_GAIN:
+    case R_STANDARD: case R_ANTENNA: case R_ROUTE: case R_GAIN:
         return 1;
     default:
         return 0;
@@ -1375,8 +1801,25 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
         ui->backend_dirty = 1;
         return 3;
     }
+    /* The trial banner promises "KEEP WITH OK". Accept the risky mode change
+     * when OK is pressed on the MODE row, instead of entering a second edit
+     * that would start another trial. */
+    if (ui->trial && key == 28 && !ui->editing && !ui->pending &&
+        !ui->channel_panel && !ui->stats) {
+        int n = 0;
+        const int *rr = am_tab_rows(ui->blade, ui->tab[ui->blade], &n);
+        int row = ui->row[ui->blade];
+        if (row >= 0 && row < n && rr[row] == R_MODE) {
+            ui->trial = 0;
+            ui->dirty = 1;
+            am_toast(ui, "TRIAL KEPT");
+            return 0;
+        }
+    }
     if (key == 158) { /* back */
         if (ui->stats) { ui->stats = 0; return 0; }
+        if (ui->mods_page) { ui->mods_page = 0; return 0; }
+        if (ui->theme_page) { ui->theme_page = 0; return 0; }
         if (ui->channel_panel) { ui->channel_panel = 0; return 0; }
         if (ui->editing) {
             int was_theme = 0;
@@ -1389,6 +1832,8 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             ui->editing = 0;
             ui->pending = 0;
             ui->trial = 0;
+            ui->bg_dirty = 0;
+            ui->snd_dirty = 0;
             /* Theme previews are live; reload the snapshot so BACK really
              * undoes the visual change too. */
             return was_theme ? 2 : 0;
@@ -1396,6 +1841,8 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
         if (ui->pending) {
             *s = ui->backup;
             ui->pending = 0;
+            ui->bg_dirty = 0;
+            ui->snd_dirty = 0;
             return 0;
         }
         if (ui->trial) {
@@ -1425,6 +1872,40 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
         return 0;
     }
     if (ui->stats) return 0;
+    if (ui->mods_page) {
+        if (g_mods_count > 0) {
+            if (key == 103)
+                ui->mods_sel = (ui->mods_sel + 1) % g_mods_count;
+            else if (key == 108)
+                ui->mods_sel = (ui->mods_sel + g_mods_count - 1) % g_mods_count;
+            else if (key == 28) {
+                int r = am_mod_toggle(ui->mods_sel);
+                if (r == -2) am_toast(ui, "CANNOT DISABLE SELF");
+                else if (r == 0) am_toast(ui, "RESTART UI TO APPLY");
+                else am_toast(ui, "TOGGLE FAILED");
+            }
+        }
+        return 0;
+    }
+    if (ui->theme_page) {
+        if (theme_count > 0) {
+            int sel = am_clampi(ui->theme_sel, 0, theme_count - 1);
+            if (key == 103) ui->theme_sel = (sel + 1) % theme_count;
+            else if (key == 108)
+                ui->theme_sel = (sel + theme_count - 1) % theme_count;
+            else if (key == 28) {
+                s->theme_idx = sel;
+                if (g_theme_names[sel][0])
+                    snprintf(s->theme, sizeof s->theme, "%s",
+                             g_theme_names[sel]);
+                ui->theme_page = 0;
+                ui->theme_dirty = 1;
+                am_toast(ui, "THEME APPLIED");
+                return 3;   /* save conf; am_handle_result reloads it */
+            }
+        }
+        return 0;
+    }
 
     if (ui->row[ui->blade] < 0) {
         if (key == 105 || key == 106) {
@@ -1461,6 +1942,7 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             } else if (id == R_MODE) {
                 ui->trial = 0; /* toggled back to the starting mode */
             }
+            if (id == R_SCREEN) ui->screen_dirty = 1;
             ui->editing = 0;
             ui->pending = 0;
             ui->dirty = 1;
@@ -1486,6 +1968,8 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
                 }
             }
             if (am_is_backend_row(id)) ui->backend_dirty = 1;
+            if (id == R_BACKGROUND || id == R_SCREENSAVER) ui->bg_dirty = 1;
+            if (id == R_SOUNDS) ui->snd_dirty = 1;
             ui->pending = 1;
             return (id == R_THEME) ? 2 : 0;
         }
@@ -1514,14 +1998,31 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
     }
     if (key == 28) { /* OK */
         am_rowdesc_t d = am_row_desc(id);
+        if (id == R_SCREEN && access(AM_SCREEN_SYSFS, W_OK) != 0) {
+            am_toast(ui, "READ ONLY");
+            return 0;
+        }
         if (d.kind == 0) { ui->backup = *s; ui->editing = 1; ui->pending = 0; return 0; }
         if (d.kind == 2) { am_toast(ui, "READ ONLY"); return 0; }
         switch (id) {
+        case R_THEME:
+            ui->theme_page = 1;
+            ui->theme_sel = s->theme_idx;
+            return 0;
         case R_STATS: ui->stats = 1; return 0;
+        case R_MODS:
+            ui->mods_page = 1;
+            ui->mods_sel = 0;
+            return 0;
         case R_DIAG:
             snprintf(ui->action, sizeof ui->action, "capture");
             am_toast(ui, "CAPTURE QUEUED");
             return 3;
+        case R_SCREENSHOT: {
+            int fd = open(AM_FLAG_SHOT, O_WRONLY | O_CREAT, 0644);
+            if (fd >= 0) close(fd);
+            return 0;   /* the dump worker toasts FRAME SAVED afterwards */
+        }
         case R_SEARCH:
             ui->scan_running = 1;
             ui->scan_start = now_ms;
@@ -1641,6 +2142,22 @@ static am_hit_t am_hit_test(const am_theme_t *t, const am_ui_t *ui,
         return h;
     }
     if (ui->stats) return h;
+    if (ui->mods_page || ui->theme_page) {
+        int count = ui->mods_page ? g_mods_count : g_theme_count;
+        int sel = am_clampi(ui->mods_page ? ui->mods_sel : ui->theme_sel,
+                            0, count > 0 ? count - 1 : 0);
+        int first = sel > 9 ? sel - 9 : 0;
+        for (int i = first; i < count && i < first + 10; i++) {
+            am_rect_t r = {x + 24, y + 210 + (i - first) * 44 - 6,
+                           w - 48, 38};
+            if (am_in_rect(px, py, &r)) {
+                h.kind = AM_HIT_ROW;
+                h.index = i;
+                return h;
+            }
+        }
+        return h;
+    }
     for (int i = 0; i < 3; i++) {
         am_rect_t r;
         if (!am_blade_rect(t, i, &r)) break;
@@ -1701,6 +2218,17 @@ static int am_touch_input(am_ui_t *ui, am_settings_t *s, am_status_t *st,
         }
         return 0;
     case AM_HIT_ROW:
+        if (ui->mods_page) {
+            if (ui->mods_sel != h->index) { ui->mods_sel = h->index; return 0; }
+            return am_input(ui, s, st, 28, now_ms, theme_count);
+        }
+        if (ui->theme_page) {
+            if (ui->theme_sel != h->index) {
+                ui->theme_sel = h->index;
+                return 0;
+            }
+            return am_input(ui, s, st, 28, now_ms, theme_count);
+        }
         if (ui->editing || ui->pending) {
             /* only the row being edited may be activated */
             if (ui->row[ui->blade] != h->index) return 0;
@@ -1803,11 +2331,21 @@ int am_maps_find(const char *text, unsigned long *out, int max)
     return count;
 }
 
+/* Monotonic milliseconds; also available to the host test because STATS
+ * falls back to the UI's own uptime when the backend writes none. */
+static long am_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 #ifndef ODJI_ANALOG_TEST
 
 #include <pthread.h>
 #include <dlfcn.h>
 #include <dirent.h>
+#include <strings.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
 
@@ -1831,8 +2369,6 @@ static long g_last_status;
 static am_rect_t g_panel;      /* geometry the backups were captured from */
 static int g_panel_valid;
 static time_t g_theme_mtime;
-static int g_theme_count;
-static char g_theme_names[16][64];
 
 static void am_log(const char *fmt, ...)
 {
@@ -1846,13 +2382,6 @@ static void am_log(const char *fmt, ...)
     fclose(f);
 }
 
-static long am_now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 static int am_read_file(const char *path, char *buf, size_t n)
 {
     FILE *f = fopen(path, "rb");
@@ -1863,19 +2392,151 @@ static int am_read_file(const char *path, char *buf, size_t n)
     return (int)got;
 }
 
+/* Write-then-rename: a kill mid-write must never leave a truncated file. */
+static void am_write_text_atomic(const char *path, const char *text)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    int ok = fputs(text, f) >= 0 && fflush(f) == 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) { unlink(tmp); return; }
+    if (rename(tmp, path) != 0) unlink(tmp);
+}
+
 static void am_write_conf(void)
 {
     char buf[1024];
     am_settings_format(buf, sizeof buf, &g_set);
-    /* Write-then-rename: a kill mid-write must never leave a truncated conf. */
-    char tmp[256];
-    snprintf(tmp, sizeof tmp, "%s.tmp", AM_CONF_FILE);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
-    int ok = fputs(buf, f) >= 0 && fflush(f) == 0;
-    if (fclose(f) != 0) ok = 0;
-    if (!ok) { unlink(tmp); return; }
-    if (rename(tmp, AM_CONF_FILE) != 0) unlink(tmp);
+    am_write_text_atomic(AM_CONF_FILE, buf);
+}
+
+/* Hardware backlight: 100% is the stock 1453 level, 0% is a visible 300 (never
+ * a black screen). The write is best-effort; the row is READ ONLY when the
+ * sysfs node is not writable in the current SELinux domain. */
+static void am_apply_screen(void)
+{
+    int pct = am_clampi(g_set.screen_bright, 0, 100);
+    int val = AM_SCREEN_MIN + (AM_SCREEN_STOCK - AM_SCREEN_MIN) * pct / 100;
+    int fd = open(AM_SCREEN_SYSFS, O_WRONLY);
+    if (fd < 0) {
+        am_log("screen: write denied (%s)", AM_SCREEN_SYSFS);
+        return;
+    }
+    char b[16];
+    int n = snprintf(b, sizeof b, "%d", val);
+    if (write(fd, b, (size_t)n) != n)
+        am_log("screen: write failed (%d)", val);
+    else
+        am_log("screen: brightness=%d (%d%%)", val, pct);
+    close(fd);
+}
+
+/* The sounds mod reads this file on every buzzer call; no restart needed. */
+static void am_write_sounds_mode(void)
+{
+    static const char *const mode[] = {"off\n", "ui\n", "all\n"};
+    am_write_text_atomic(AM_SND_MODE, mode[g_set.sounds]);
+}
+
+/* The background mod reads bg.conf when the UI opens a picture. */
+static void am_write_bg_conf(void)
+{
+    char home[128], idle[128], buf[320];
+    if (!strcmp(g_set.bg_home, "stock"))
+        snprintf(home, sizeof home, "stock");
+    else
+        snprintf(home, sizeof home, "%s/%s", AM_BG_DIR, g_set.bg_home);
+    if (!strcmp(g_set.bg_idle, "stock"))
+        snprintf(idle, sizeof idle, "stock");
+    else
+        snprintf(idle, sizeof idle, "%s/%s", AM_BG_DIR, g_set.bg_idle);
+    snprintf(buf, sizeof buf, "home=%s\nidle=%s\n", home, idle);
+    am_write_text_atomic(AM_BG_CONF, buf);
+}
+
+static int am_cmp_name(const void *a, const void *b);
+
+static const char *am_path_base(const char *p)
+{
+    const char *base = p;
+    for (; p && *p; p++)
+        if (*p == '/') base = p + 1;
+    return base;
+}
+
+/* Reflect what the background mod is actually serving, including its
+ * "drop bg/home.jpg in place" default, so the menu never shows a stale name. */
+static void am_seed_bg(void)
+{
+    char buf[512], v[256];
+    int have = am_read_file(AM_BG_CONF, buf, sizeof buf) > 0;
+    if (have && am_get_str(buf, "home", v, sizeof v) == 0) {
+        const char *base = am_path_base(v);
+        snprintf(g_set.bg_home, sizeof g_set.bg_home, "%s",
+                 !strcmp(v, "stock") ? "stock" :
+                 (am_bg_name_ok(base) ? base : "stock"));
+    } else {
+        snprintf(g_set.bg_home, sizeof g_set.bg_home, "%s",
+                 access(AM_BG_DIR "/home.jpg", R_OK) == 0 ? "home.jpg" : "stock");
+    }
+    if (have && am_get_str(buf, "idle", v, sizeof v) == 0) {
+        const char *base = am_path_base(v);
+        snprintf(g_set.bg_idle, sizeof g_set.bg_idle, "%s",
+                 !strcmp(v, "stock") ? "stock" :
+                 (am_bg_name_ok(base) ? base : "stock"));
+    } else {
+        snprintf(g_set.bg_idle, sizeof g_set.bg_idle, "%s",
+                 access(AM_BG_DIR "/idle.jpg", R_OK) == 0 ? "idle.jpg" : "stock");
+    }
+}
+
+/* Reflect the live buzzer policy, so a mode set from the host is not shown
+ * as OFF until the row is touched. */
+static void am_seed_sounds(void)
+{
+    char buf[32];
+    if (am_read_file(AM_SND_MODE, buf, sizeof buf) <= 0) return;
+    if (!strncmp(buf, "all", 3) || buf[0] == '2') g_set.sounds = 2;
+    else if (!strncmp(buf, "ui", 2) || buf[0] == '1') g_set.sounds = 1;
+    else if (!strncmp(buf, "off", 3) || buf[0] == '0') g_set.sounds = 0;
+}
+
+static int am_is_jpeg_name(const char *name)
+{
+    size_t len = strlen(name);
+    if (len < 5) return 0;
+    const char *ext = name + len - 4;
+    return !strcasecmp(ext, ".jpg") ||
+           (len >= 5 && !strcasecmp(name + len - 5, ".jpeg"));
+}
+
+/* List home and idle candidates in AM_BG_DIR; "idle*" belongs to the saver. */
+static void am_scan_bg(void)
+{
+    g_bg_home_count = 0;
+    g_bg_idle_count = 0;
+    DIR *d = opendir(AM_BG_DIR);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.' || !am_is_jpeg_name(e->d_name)) continue;
+            if (!strncmp(e->d_name, "idle", 4)) {
+                if (g_bg_idle_count < AM_BG_MAX)
+                    snprintf(g_bg_idle_names[g_bg_idle_count++],
+                             sizeof g_bg_idle_names[0], "%s", e->d_name);
+            } else if (g_bg_home_count < AM_BG_MAX) {
+                snprintf(g_bg_home_names[g_bg_home_count++],
+                         sizeof g_bg_home_names[0], "%s", e->d_name);
+            }
+        }
+        closedir(d);
+    }
+    qsort(g_bg_home_names, (size_t)g_bg_home_count,
+          sizeof g_bg_home_names[0], am_cmp_name);
+    qsort(g_bg_idle_names, (size_t)g_bg_idle_count,
+          sizeof g_bg_idle_names[0], am_cmp_name);
 }
 
 static void am_append_cmd(const char *fmt, ...)
@@ -1907,6 +2568,7 @@ static void am_apply_actions(void)
         am_append_cmd("set-mode digital");
     am_append_cmd("set-standard %d", g_set.standard);
     am_append_cmd("set-antenna %d", g_set.antenna);
+    am_append_cmd("set-route %d", g_set.route);
     am_append_cmd("set-gain %d", g_set.gain);
 }
 
@@ -1918,9 +2580,12 @@ static void am_load_theme(int idx)
     if (am_read_file(path, json, sizeof json) < 0) {
         am_log("theme missing: %s", path);
         am_theme_defaults(&g_theme);
+        snprintf(g_set.theme_label, sizeof g_set.theme_label, "%s",
+                 g_theme.name);
         return;
     }
     am_theme_parse(json, &g_theme);
+    snprintf(g_set.theme_label, sizeof g_set.theme_label, "%s", g_theme.name);
     snprintf(g_set.theme, sizeof g_set.theme, "%s", g_theme_names[idx]);
     g_set.theme_idx = idx;
     am_image_free(&g_bg);
@@ -1938,6 +2603,24 @@ static void am_load_theme(int idx)
 static int am_cmp_name(const void *a, const void *b)
 {
     return strcmp((const char *)a, (const char *)b);
+}
+
+static void am_theme_label_from_file(const char *slug, char *out, size_t n)
+{
+    out[0] = 0;
+    char path[256], json[8192];
+    snprintf(path, sizeof path, "%s/%s/theme.json", AM_THEME_DIR, slug);
+    if (am_read_file(path, json, sizeof json) <= 0) return;
+    char *p = strstr(json, "\"name\"");
+    if (!p) return;
+    p = strchr(p, ':');
+    if (!p) return;
+    p = strchr(p, '"');
+    if (!p) return;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < n) out[i++] = *p++;
+    out[i] = 0;
 }
 
 static void am_scan_themes(void)
@@ -1963,6 +2646,9 @@ static void am_scan_themes(void)
     }
     qsort(g_theme_names, (size_t)g_theme_count, sizeof g_theme_names[0],
           am_cmp_name);
+    for (int i = 0; i < g_theme_count; i++)
+        am_theme_label_from_file(g_theme_names[i], g_theme_labels[i],
+                                 sizeof g_theme_labels[i]);
     int idx = -1;
     for (int i = 0; i < g_theme_count; i++)
         if (!strcmp(g_theme_names[i], g_set.theme)) { idx = i; break; }
@@ -1983,6 +2669,23 @@ static void am_handle_result(int r)
         am_load_theme(g_set.theme_idx);
     } else if (r == 3) {
         am_write_conf();
+        if (g_ui.theme_dirty) {
+            am_scan_themes();
+            am_load_theme(g_set.theme_idx);
+            g_ui.theme_dirty = 0;
+        }
+        if (g_ui.screen_dirty) {
+            am_apply_screen();
+            g_ui.screen_dirty = 0;
+        }
+        if (g_ui.snd_dirty) {
+            am_write_sounds_mode();
+            g_ui.snd_dirty = 0;
+        }
+        if (g_ui.bg_dirty) {
+            am_write_bg_conf();
+            g_ui.bg_dirty = 0;
+        }
         if (g_ui.action[0]) {
             am_append_cmd("%s", g_ui.action);
             g_ui.action[0] = 0;
@@ -1991,7 +2694,10 @@ static void am_handle_result(int r)
             am_apply_actions();
             g_ui.backend_dirty = 0;
         }
-        am_log("apply: mode=%d theme=%s", g_set.mode, g_theme.name);
+        am_log("apply: blade=%d tab=%d row=%d mode=%d theme=%s sounds=%d "
+               "bg=%s/%s", g_ui.blade, g_ui.tab[g_ui.blade],
+               g_ui.row[g_ui.blade], g_set.mode, g_theme.name, g_set.sounds,
+               g_set.bg_home, g_set.bg_idle);
     }
 }
 
@@ -2036,7 +2742,42 @@ static void am_blit(void)
     am_blit_rect(g_canvas, g_surf, g_nsurf, g_have, &g_panel);
 }
 
-static void am_pre_push(void) { am_blit(); }
+/* One-shot diagnostic frame dump. Called right after the worker's panel draw,
+ * so the PPM has the current panel; the live surface is not read because the
+ * stock UI can draw into it concurrently (visible tearing). */
+static void am_shot_if_requested(void)
+{
+    if (access(AM_FLAG_SHOT, F_OK) != 0) return;
+    if (!g_canvas) return;   /* keep the flag until the canvas exists */
+    unlink(AM_FLAG_SHOT);
+    /* Dump the offscreen canvas, not the live dmabuf: the stock UI draws the
+     * background into the surface concurrently, so a surface read can tear. */
+    const uint32_t *src = g_canvas;
+    FILE *f = fopen(AM_SHOT_FILE, "wb");
+    if (!f) { am_log("shot: open failed"); return; }
+    fprintf(f, "P6\n%d %d\n255\n", AM_FRAME_W, AM_FRAME_H);
+    for (int y = 0; y < AM_FRAME_H; y++) {
+        const uint32_t *row = src + (long)y * AM_FRAME_W;
+        for (int x = 0; x < AM_FRAME_W; x++) {
+            uint32_t v = row[x];
+            unsigned char rgb[3] = {
+                (unsigned char)((v >> 16) & 0xff),
+                (unsigned char)((v >> 8) & 0xff),
+                (unsigned char)(v & 0xff)
+            };
+            fwrite(rgb, 1, sizeof rgb, f);
+        }
+    }
+    fclose(f);
+    am_log("shot: wrote %s", AM_SHOT_FILE);
+    /* Feedback on the next frame: the dump itself stays free of the toast. */
+    am_toast(&g_ui, "FRAME SAVED");
+}
+
+static void am_pre_push(void)
+{
+    am_blit();
+}
 
 static int am_register_pre_push(void)
 {
@@ -2064,8 +2805,26 @@ static void am_capture_all(const am_rect_t *p)
     am_capture_rects(g_surf, g_nsurf, g_have, g_backup, p);
 }
 
+/* Mirror the panel state to input-guard. While overlay-on exists the stock
+ * EW entry points return early, so the stock menu does not react to the same
+ * 5-way/touch events the panel reads. The flag is harmless when input-guard
+ * is not loaded. */
+static void am_overlay_flag(int on)
+{
+    if (on) {
+        int fd = open(AM_FLAG_OVERLAY, O_WRONLY | O_CREAT, 0644);
+        if (fd >= 0) close(fd);
+    } else {
+        unlink(AM_FLAG_OVERLAY);
+    }
+}
+
 static void am_paint(int on, int was_on)
 {
+    if (on != was_on) {
+        am_overlay_flag(on);
+        am_log(on ? "overlay-on" : "overlay-off");
+    }
     am_rect_t p = am_effective_panel(&g_theme, &g_set);
     if (on && g_nsurf > 0) {
         long now = am_now_ms();
@@ -2086,7 +2845,11 @@ static void am_paint(int on, int was_on)
                     &g_bg, now);
             g_last_render = now;
         }
-        if (g_canvas) am_blit();
+        if (g_canvas) {
+            am_blit();
+            g_frames++;
+        }
+        am_shot_if_requested();
         if (g_repush && now - g_last_repush >= 33) {
             g_repush();
             g_last_repush = now;
@@ -2126,8 +2889,17 @@ static void *am_worker(void *arg)
                 am_status_parse(buf, &g_st);
             am_scan_themes();
             am_load_theme(g_set.theme_idx);
+            am_scan_bg();
+            am_seed_bg();
+            am_seed_sounds();
+            am_seed_mods();
             g_ui.dirty = 0;
-            am_log("on: theme=%s mode=%d", g_theme.name, g_set.mode);
+            g_ui.bg_dirty = 0;
+            g_ui.snd_dirty = 0;
+            g_ui.theme_dirty = 0;
+            g_ui.screen_dirty = 0;
+            am_log("on: theme=%s mode=%d sounds=%d bg=%s/%s", g_theme.name,
+                   g_set.mode, g_set.sounds, g_set.bg_home, g_set.bg_idle);
         }
         if (on && ms - g_last_status > 1000) {
             char sbuf[2048];
@@ -2182,6 +2954,7 @@ static void *am_worker(void *arg)
                           ev.code == 106 || ev.code == 108))
                         continue;
                     if (ev.value != 1 && ev.value != 2) continue;
+                    if (g_set.debug) am_log("key %d", ev.code);
                     int r = am_input(&g_ui, &g_set, &g_st, ev.code, ms,
                                      g_theme_count);
                     am_handle_result(r);
@@ -2255,10 +3028,18 @@ static void *am_worker(void *arg)
                 fdt = -1;
             }
         }
-        if (!on && fdt >= 0) {
-            close(fdt);
-            fdt = -1;
+        if (!on) {
+            /* Close the input fds with the panel: a new open starts with an
+             * empty evdev queue, so keys pressed while the panel was hidden
+             * cannot replay into it on the next open (bump safety). */
+            if (fd0 >= 0) { close(fd0); fd0 = -1; }
+            if (fd3 >= 0) { close(fd3); fd3 = -1; }
+            if (fdt >= 0) { close(fdt); fdt = -1; }
         }
+        /* Transition state: without this the "on" block re-reads the conf and
+         * reloads the theme every 10 ms, and clears the pending bg/sounds
+         * flags before OK can write them. */
+        was_on = on;
         struct timespec ts = {0, 10 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
@@ -2269,6 +3050,10 @@ static int am_start(void)
 {
     if (g_run) return 0;
     g_run = 1;
+    /* A stale flag from a crashed panel would mute stock input forever. The
+     * worker recreates it on the first open iteration if analog-on is set. */
+    unlink(AM_FLAG_OVERLAY);
+    g_start_ms = am_now_ms();
     g_canvas = calloc((size_t)AM_FRAME_W * AM_FRAME_H, sizeof(uint32_t));
     if (!g_canvas) am_log("canvas alloc failed");
     am_theme_defaults(&g_theme);

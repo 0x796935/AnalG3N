@@ -1,0 +1,9 @@
+{
+  "id": "buzzer-mute",
+  "name": "PWM buzzer mute",
+  "version": "0.1.0",
+  "so": "mod_buzzer_mute.so",
+  "type": "app",
+  "default": false,
+  "note": "Interposes buzzer_play/buzzer_stop (imported by dji_glasses from libapp_util.so) and mutes the button beeps. Logs the first calls (type/name/loop/vol) so safety warnings can be kept later. MIT, original code."
+}

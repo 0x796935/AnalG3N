@@ -3,25 +3,26 @@
  * (original MIT code).
  *
  * The E420Z overlay notes document that kernel EVIOCGRAB is denied on the N3,
- * so input must be suppressed above evdev. This mod installs two small inline
- * hooks on the exported BSP entry points in libew_gls.so:
+ * so input must be suppressed above evdev. The two BSP entry points are
+ * exported by libew_gls.so and called through its GOT/PLT:
  *
  *     void EwBspKeyEventProcess  (void *, void *, void *, void *);
  *     void EwBspTouchEventProcess(void *, void *, void *, void *);
  *
- * Both return void (verified against the 0900 decomp), so returning early is
- * safe. While /data/local/tmp/odji/overlay-on exists the hooks return without
- * forwarding; otherwise they call a trampoline with the original prologue and
- * continue into the real function.
+ * This mod is therefore plain LD_PRELOAD symbol interposition, like
+ * mod_sounds/mod_background: while /data/local/tmp/odji/overlay-on exists
+ * the exported entry points return without forwarding; otherwise they call
+ * the real libew_gls implementation through dlsym(RTLD_NEXT, ...).
+ *
+ * The earlier inline-hook implementation needed an executable trampoline,
+ * and mprotect(RX) on that mapping is denied in the injected su domain on
+ * the N3 ("mprotect trampoline failed"). The GOT/PLT route needs no code
+ * pages and works in both the su and dji_services domains.
  *
  * The overlay panel reads /dev/input/event0+event3 directly, so it keeps
  * working while the stock UI is muted.
  *
- * Hooks are installed from a late thread because the odji loader (and the
- * E420Z loader) preload mods before dji_glasses dlopens libew_gls.so.
- *
- * License: MIT. The hook technique (save prologue, absolute jump, trampoline)
- * is generic; no E420Z/natartos code is copied.
+ * License: MIT. No E420Z/natartos code is copied.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -50,7 +51,9 @@ int ig_should_suppress(int flag_present)
     return flag_present ? 1 : 0;
 }
 
-/* ldr x16, #8 ; br x16 ; .quad target  — a 16-byte absolute branch. */
+/* ldr x16, #8 ; br x16 ; .quad target  — a 16-byte absolute branch.
+ * Kept for the host test and older loaders; the live path no longer patches
+ * code (see the interposition runtime below). */
 void ig_encode_jump(uint8_t out[IG_JUMP_LEN], uint64_t target)
 {
     uint32_t insn[2];
@@ -81,18 +84,19 @@ void ig_patch(uint8_t *code, uint64_t target, uint8_t saved[IG_JUMP_LEN])
 
 #include <pthread.h>
 #include <dlfcn.h>
-#include <sys/mman.h>
 
 typedef void (*ew_process_fn)(void *, void *, void *, void *);
 
 static volatile int g_run;
 static pthread_t g_thread;
-static void *g_tramp_key;
-static void *g_tramp_touch;
-static volatile int g_key_hooked;
-static volatile int g_touch_hooked;
 static volatile unsigned long g_suppressed;
 static volatile unsigned long g_forwarded;
+static volatile unsigned long g_key_calls;
+static volatile unsigned long g_touch_calls;
+static volatile int g_key_missing;
+static volatile int g_touch_missing;
+static ew_process_fn g_key_real;
+static ew_process_fn g_touch_real;
 
 static void ig_log(const char *fmt, ...)
 {
@@ -111,113 +115,77 @@ static int ig_flag_on(void)
     return access(IG_FLAG, F_OK) == 0;
 }
 
-/* The two entry points are void; forward the four pointer args verbatim. */
-static void ig_key_hook(void *a, void *b, void *c, void *d)
+/* Resolve the next definition (the real libew_gls C function). Lazy because
+ * libew_gls may not be mapped yet when this .so is preloaded. */
+static ew_process_fn ig_resolve(ew_process_fn *slot, const char *name,
+                                volatile int *missing)
 {
+    ew_process_fn f = *slot;
+    if (f) return f;
+    f = (ew_process_fn)dlsym(RTLD_NEXT, name);
+    if (f) {
+        *slot = f;
+        *missing = 0;
+    } else {
+        *missing = 1;
+    }
+    return f;
+}
+
+__attribute__((visibility("default")))
+void EwBspKeyEventProcess(void *a, void *b, void *c, void *d)
+{
+    __atomic_add_fetch(&g_key_calls, 1, __ATOMIC_RELAXED);
     if (ig_should_suppress(ig_flag_on())) {
         __atomic_add_fetch(&g_suppressed, 1, __ATOMIC_RELAXED);
         return;
     }
+    ew_process_fn f = ig_resolve(&g_key_real, "EwBspKeyEventProcess",
+                                 &g_key_missing);
+    if (!f) return;
     __atomic_add_fetch(&g_forwarded, 1, __ATOMIC_RELAXED);
-    ((ew_process_fn)g_tramp_key)(a, b, c, d);
+    f(a, b, c, d);
 }
 
-static void ig_touch_hook(void *a, void *b, void *c, void *d)
+__attribute__((visibility("default")))
+void EwBspTouchEventProcess(void *a, void *b, void *c, void *d)
 {
+    __atomic_add_fetch(&g_touch_calls, 1, __ATOMIC_RELAXED);
     if (ig_should_suppress(ig_flag_on())) {
         __atomic_add_fetch(&g_suppressed, 1, __ATOMIC_RELAXED);
         return;
     }
+    ew_process_fn f = ig_resolve(&g_touch_real, "EwBspTouchEventProcess",
+                                 &g_touch_missing);
+    if (!f) return;
     __atomic_add_fetch(&g_forwarded, 1, __ATOMIC_RELAXED);
-    ((ew_process_fn)g_tramp_touch)(a, b, c, d);
+    f(a, b, c, d);
 }
 
-static void *ig_page(void *addr)
+/* Export the native E420Z-loader name too, for completeness. */
+__attribute__((visibility("default")))
+void natartos_EwBspKeyEventProcess(void *a, void *b, void *c, void *d)
 {
-    long ps = sysconf(_SC_PAGESIZE);
-    if (ps <= 0) ps = 4096;
-    return (void *)((uintptr_t)addr & ~((uintptr_t)ps - 1));
-}
-
-/* Install one hook. Returns 0 on success, -1 with a reason in *why. */
-static int ig_install(const char *sym, void *hook, void **tramp_out,
-                      const char **why)
-{
-    void *target = dlsym(RTLD_DEFAULT, sym);
-    if (!target) {
-        *why = "symbol not loaded";
-        return -1;
-    }
-
-    uint8_t saved[IG_JUMP_LEN];
-    memcpy(saved, target, IG_JUMP_LEN);
-
-    void *tr = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (tr == MAP_FAILED) {
-        *why = "mmap trampoline failed";
-        return -1;
-    }
-    ig_build_trampoline((uint8_t *)tr, saved, (uint64_t)target + IG_JUMP_LEN);
-    if (mprotect(tr, 4096, PROT_READ | PROT_EXEC) != 0) {
-        munmap(tr, 4096);
-        *why = "mprotect trampoline failed";
-        return -1;
-    }
-
-    void *page = ig_page(target);
-    long ps = sysconf(_SC_PAGESIZE);
-    if (ps <= 0) ps = 4096;
-    if (mprotect(page, (size_t)ps, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        munmap(tr, 4096);
-        *why = "mprotect target failed";
-        return -1;
-    }
-    ig_patch((uint8_t *)target, (uint64_t)hook, saved);
-    __builtin___clear_cache((char *)target, (char *)target + IG_JUMP_LEN);
-    mprotect(page, (size_t)ps, PROT_READ | PROT_EXEC);
-
-    *tramp_out = tr;
-    *why = "ok";
-    return 0;
+    EwBspKeyEventProcess(a, b, c, d);
 }
 
 static void ig_write_state(void)
 {
     FILE *f = fopen(IG_STATE, "w");
     if (!f) return;
-    fprintf(f, "key_hooked=%d touch_hooked=%d suppressed=%lu forwarded=%lu "
-               "flag=%d\n",
-            g_key_hooked, g_touch_hooked, g_suppressed, g_forwarded,
-            ig_flag_on());
+    fprintf(f, "key_calls=%lu touch_calls=%lu suppressed=%lu forwarded=%lu "
+               "key_real=%d touch_real=%d flag=%d\n",
+            g_key_calls, g_touch_calls, g_suppressed, g_forwarded,
+            g_key_missing ? 0 : 1, g_touch_missing ? 0 : 1, ig_flag_on());
     fclose(f);
 }
 
 static void *ig_worker(void *arg)
 {
     (void)arg;
-    const char *why = "";
-    for (int i = 0; i < 150 && g_run; i++) { /* up to ~30 s */
-        if (!g_key_hooked &&
-            ig_install("EwBspKeyEventProcess", (void *)ig_key_hook,
-                       &g_tramp_key, &why) == 0) {
-            g_key_hooked = 1;
-            ig_log("key hook installed (%s)", why);
-        }
-        if (!g_touch_hooked &&
-            ig_install("EwBspTouchEventProcess", (void *)ig_touch_hook,
-                       &g_tramp_touch, &why) == 0) {
-            g_touch_hooked = 1;
-            ig_log("touch hook installed (%s)", why);
-        }
-        if (g_key_hooked && g_touch_hooked) break;
-        usleep(200 * 1000);
-    }
-    if (!g_key_hooked) ig_log("key hook not installed: %s", why);
-    if (!g_touch_hooked) ig_log("touch hook not installed: %s", why);
-
-    while (g_run) {
+    for (;;) {
         ig_write_state();
+        if (!g_run) break;
         usleep(1000 * 1000);
     }
     return NULL;
@@ -227,7 +195,7 @@ static int ig_start(void)
 {
     if (g_run) return 0;
     g_run = 1;
-    ig_log("init");
+    ig_log("init: PLT interposition");
     if (pthread_create(&g_thread, NULL, ig_worker, NULL) != 0) {
         ig_log("pthread_create failed");
         g_run = 0;
@@ -257,7 +225,7 @@ static int mod_register_menu(const char *label, odji_menu_cb cb, void *ud)
 
 static const odji_mod_t MOD = {
     .name = "input-guard",
-    .version = "0.1.0",
+    .version = "0.2.0",
     .api_version = ODJI_MOD_API_VERSION,
     .init = mod_init,
     .exit = mod_exit,
@@ -269,18 +237,20 @@ ODJI_MOD_API_EXPORT const odji_mod_t *odji_mod_entry(void)
     return &MOD;
 }
 
-/* Direct-preload autostart (E420Z-loader path), opt-in. */
+/* LD_PRELOAD constructor: start the state worker even before the loader's
+ * odji_mod_entry() is called. The exported entry points above are available
+ * to the dynamic linker from the moment this .so is mapped. */
 __attribute__((constructor)) static void ig_ctor(void)
 {
-    const char *a = getenv("ODJI_INPUT_AUTOSTART");
-    if (a && a[0] == '1') ig_start();
+    ig_start();
 }
 
 ODJI_MOD_API_EXPORT int natartos_mod_init(void *(*loader_dlsym)(void *,
                                                                const char *))
 {
     (void)loader_dlsym;
-    return ig_start();
+    ig_start();
+    return 0;
 }
 
 #endif /* __aarch64__ && !ODJI_INPUT_TEST */

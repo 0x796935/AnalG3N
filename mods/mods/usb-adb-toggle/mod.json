@@ -1,0 +1,12 @@
+{
+  "id": "usb-adb-toggle",
+  "name": "USB/ADB mode toggle",
+  "version": "0.1.0",
+  "so": "mod_usb_adb_toggle.so",
+  "menu": {
+    "label": "USB/ADB toggle (host)"
+  },
+  "default": false,
+  "note": "The USB-mode switch is sent from the HOST (the goggles are the USB device): (6,0x3A) and (7,0xAA) DUML frames with the mode pair at payload[1]/[2] \u2014 see tools/n3_adb_enable6.py and mods/host/usb_adb_toggle.py. This .so is a device-side marker that logs when the framework is active; the actual switch is always gated behind explicit host-side confirmation.",
+  "type": "tweak"
+}

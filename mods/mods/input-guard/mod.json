@@ -1,9 +1,10 @@
 {
   "id": "input-guard",
   "name": "EW input suppression while the overlay is open",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "so": "mod_input_guard.so",
   "type": "app",
   "default": false,
-  "note": "Inline-hooks the exported libew_gls.so entry points EwBspKeyEventProcess and EwBspTouchEventProcess (both void). While /data/local/tmp/odji/overlay-on exists they return without forwarding, so the stock menu does not react while the overlay panel is up; otherwise a trampoline runs the original prologue. Late resolution (the loader preloads before libew_gls.so is mapped). MIT, original code; no E420Z/natartos code copied."
+  "preload": true,
+  "note": "LD_PRELOAD interposition of the exported libew_gls.so GOT/PLT entry points EwBspKeyEventProcess and EwBspTouchEventProcess (both void). While /data/local/tmp/odji/overlay-on exists they return without forwarding, so the stock menu does not react while the overlay panel is up; otherwise dlsym(RTLD_NEXT, ...) forwards to the real function. No inline patch/trampoline, so it works in the injected su domain. MIT, original code; no E420Z/natartos code copied."
 }

@@ -1,0 +1,12 @@
+{
+  "id": "sdr-status",
+  "name": "SDR status logger",
+  "version": "0.1.0",
+  "so": "mod_sdr_status.so",
+  "menu": {
+    "label": "SDR status (log)"
+  },
+  "default": true,
+  "note": "Logs the OFDM/SDR surface state (DUML set 0x09 on target 0x0e) to /data/local/tmp/odji/sdr-status.log. The DUML query itself runs host-side (mods/host/sdr_status.py) because the goggles are the USB device; this mod consumes the host-written snapshot.",
+  "type": "app"
+}

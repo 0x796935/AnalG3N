@@ -1,0 +1,9 @@
+{
+  "id": "pc-display",
+  "name": "PC display receiver (skeleton)",
+  "version": "0.1.0",
+  "so": "mod_pc_display.so",
+  "type": "app",
+  "default": false,
+  "note": "TCP 5572 [u32le len][Annex-B AU] receiver skeleton; logs each AU (length + NAL type). The OMX vc8000d -> extra_blending tunnel is the next step; the proven reference is E420Z mods/h264/h264live.c (AGPL, not copied). Use the E420Z prebuilt n3h264live.so for a working display today."
+}

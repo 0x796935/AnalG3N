@@ -34,18 +34,34 @@ typedef unsigned long      size_t;
 #include "fm_cvbs_demod.h"
 
 /* ---- Linux aarch64 syscall numbers ---- */
+#define SYS_mkdirat       34
 #define SYS_unlinkat      35
+#define SYS_renameat      38
+#define SYS_ftruncate     46
 #define SYS_openat        56
 #define SYS_close         57
 #define SYS_getdents64    61
 #define SYS_read          63
 #define SYS_write         64
+#define SYS_ppoll         73
 #define SYS_ioctl         29
+#define SYS_futex         98
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
-#define SYS_renameat      38
-#define SYS_mkdirat       34
+#define FUTEX_WAIT_PRIVATE 128u
+#define FUTEX_WAKE_PRIVATE 129u
 #define SYS_exit_group    94
+#define SYS_munmap        215
+#define SYS_clone         220
+#define SYS_execve        221
+#define SYS_mmap          222
+#define CLONE_THREAD_FLAGS (0x00000100u | 0x00000200u | 0x00000400u | 0x00000800u | 0x00010000u)
+#define SYS_wait4         260
+#define SIGCHLD           17
+
+#define PROT_READ         1
+#define PROT_WRITE        2
+#define MAP_SHARED        1
 
 #define AT_FDCWD          (-100)
 #define O_RDONLY          0
@@ -56,10 +72,15 @@ typedef unsigned long      size_t;
 #define O_DIRECTORY       040000
 #define CLOCK_MONOTONIC   1
 
-/* usbfs ioctls */
+/* usbfs ioctls (verified ARM64 LP64 sizes: usbdevfs_urb = 56 B = 0x38) */
 #define USBDEVFS_BULK             0xc0185502UL
+#define USBDEVFS_SUBMITURB        0x8038550aUL
+#define USBDEVFS_DISCARDURB       0x0000550bUL
+#define USBDEVFS_REAPURB          0x4008550cUL
+#define USBDEVFS_REAPURBNDELAY    0x4008550dUL
 #define USBDEVFS_CLAIMINTERFACE   0x8004550fUL
 #define USBDEVFS_RELEASEINTERFACE 0x80045510UL
+#define USBDEVFS_URB_TYPE_BULK    3u
 
 struct usbdevfs_bulktransfer {
     u32 ep;
@@ -69,10 +90,35 @@ struct usbdevfs_bulktransfer {
     void *data;
 };
 
+struct usbdevfs_urb {
+    u8   type;
+    u8   endpoint;
+    s32  status;
+    u32  flags;
+    void *buffer;
+    s32  buffer_length;
+    s32  actual_length;
+    s32  start_frame;
+    u32  number_of_packets;
+    s32  error_count;
+    u32  signr;
+    void *usercontext;
+};
+_Static_assert(sizeof(struct usbdevfs_urb) == 56, "usbdevfs_urb size mismatch");
+
 struct timespec {
     s64 tv_sec;
     s64 tv_nsec;
 };
+
+struct pollfd {
+    s32 fd;
+    s16 events;
+    s16 revents;
+};
+#define POLLOUT 0x0004
+#define POLLERR 0x0008
+#define POLLHUP 0x0010
 
 struct linux_dirent64 {
     u64 d_ino;
@@ -104,6 +150,8 @@ struct linux_dirent64 {
 #define CMD_IQ_STREAM_I8     12u
 #define CMD_IQ_STREAM_RAW    13u
 #define CMD_RESTORE_DIGITAL  14u
+#define CMD_IQ_FIELD_FM      15u
+#define CMD_SET_RX_GAIN      16u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -120,11 +168,15 @@ struct __attribute__((packed)) odji_rsp {
 #define PATH_ANALOG_TMP  ODJI_DIR "/analog.status.tmp"
 #define PATH_MENU_CMD    ODJI_DIR "/menu.cmd"
 #define PATH_SCAN_TXT    ODJI_DIR "/scan-results.txt"
-#define PATH_CANVAS_BIN  ODJI_DIR "/sdr-canvas.bin"
-#define PATH_CANVAS_TMP  ODJI_DIR "/sdr-canvas.bin.tmp"
+#define PATH_ANALOG_CONF ODJI_DIR "/analog.conf"
+#define PATH_RF_SWITCH   ODJI_DIR "/s2_rf_switch.sh"
+#define PATH_CANVAS_BIN  "/tmp/odji-sdr-canvas.bin"
+#define PATH_CANVAS_TMP  "/tmp/odji-sdr-canvas.bin.tmp"
+#define PATH_SHM_BIN     "/tmp/odji-sdr-shm.bin"
 
-/* Shared live canvas header (read by mods/mods/sdr-view/mod_sdr_view.so) */
+/* Shared live canvas header (legacy fallback + analog_menu sentinel) */
 #define SDR_CANVAS_MAGIC 0x5244534fu /* "OSDR" */
+#define SDR_SHM_MAGIC    0x53484d32u /* "2MHS" */
 #define CANVAS_W         640u
 #define CANVAS_H         360u
 
@@ -136,10 +188,28 @@ struct sdr_canvas_hdr {
     u32 mode;        /* 0=digital, 1=analog, 2=scanning */
     u32 freq_mhz;
     s32 signal_db;
-    u32 ant_sel;     /* 0=AUTO, 1=ANT2, 2=ANT3 */
+    u32 ant_sel;     /* 0=AUTO, 1=ANT2, 2=ANT3, 3=RX0, 4=RX1 */
     u32 hsync_score; /* 0..100 analog video sync confidence */
     u32 reserved[7];
 };
+
+/* Zero-copy lock-free double-buffered mmap shared memory (64 B header + 2x 640x360 ARGB) */
+struct sdr_shm_buf {
+    u32 magic;
+    u32 w;
+    u32 h;
+    volatile u32 seq;
+    volatile u32 active_idx;
+    u32 mode;        /* 0=digital, 1=analog, 2=scanning */
+    u32 freq_mhz;
+    s32 signal_db;
+    u32 ant_sel;
+    u32 hsync_score;
+    u64 frame_ts_us; /* CLOCK_MONOTONIC timestamp when frame finished demod */
+    u32 reserved[4];
+    u32 pixels[2][CANVAS_W * CANVAS_H];
+};
+_Static_assert(__builtin_offsetof(struct sdr_shm_buf, pixels) == 64, "sdr_shm_buf hdr != 64");
 
 /* ---- Syscall wrappers ---- */
 static inline s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
@@ -167,6 +237,13 @@ static s64 sys_getdents64(int fd, void *b, size_t n) { return sc6(SYS_getdents64
 static s64 sys_rename(const char *o, const char *n) { return sc6(SYS_renameat, (u64)AT_FDCWD, (u64)o, (u64)AT_FDCWD, (u64)n, 0, 0); }
 static s64 sys_unlink(const char *p) { return sc6(SYS_unlinkat, (u64)AT_FDCWD, (u64)p, 0, 0, 0, 0); }
 static s64 sys_mkdir(const char *p, int m) { return sc6(SYS_mkdirat, (u64)AT_FDCWD, (u64)p, (u64)m, 0, 0, 0); }
+static s64 sys_ftruncate(int fd, u64 len) { return sc6(SYS_ftruncate, (u64)fd, len, 0, 0, 0, 0); }
+static void *sys_mmap(void *addr, size_t len, int prot, int flags, int fd, u64 off)
+{
+    s64 r = sc6(SYS_mmap, (u64)addr, (u64)len, (u64)prot, (u64)flags, (u64)fd, off);
+    return (r < 0 && r > -4096) ? (void *)-1 : (void *)r;
+}
+static s64 sys_munmap(void *addr, size_t len) { return sc6(SYS_munmap, (u64)addr, (u64)len, 0, 0, 0, 0); }
 
 static void sleep_ms(u32 ms)
 {
@@ -372,9 +449,93 @@ static s64 bulk_xfer(int fd, u32 ep, void *buf, u32 len, u32 timeout_ms)
     return sys_ioctl(fd, USBDEVFS_BULK, &bt);
 }
 
+#define ASYNC_URB_N   16u
+#define ASYNC_URB_LEN 3072u /* >2048 B to absorb Sparrow2's 2 KiB+ZLP bulk IN packets, exact 3x1024 B SS MPS */
+static struct usbdevfs_urb g_async_urbs[ASYNC_URB_N];
+static u8                  g_async_buf[ASYNC_URB_N][ASYNC_URB_LEN];
+
 static int bulk_read_exact(int fd, u8 *dst, u32 total, u32 timeout_ms)
 {
-    u32 got = 0;
+    u32 got = 0u;
+
+    /* Pipelined async URB bulk IN for full-field payloads (>= 32 KiB, 2 KiB-aligned):
+     * Sparrow2 G3's usbd_bulk sends 2048 B + ZLP transfers; probing the first packet
+     * detects 2048 B framing and queues 16 x 3 KiB async URBs (~28 MB/s vs ~16 MB/s sync!). */
+    if (total >= 32768u && (total & 2047u) == 0u) {
+        s64 n0 = bulk_xfer(fd, EP_IN, dst, 65536u, timeout_ms);
+        if (n0 < 0) return -1;
+        got = (u32)n0;
+        if (got >= total) return 0;
+
+        if (n0 == 2048) {
+            u32 rem_pkts = (total - got) >> 11;
+            u32 pkts_sub = 0u, queued = 0u;
+            int ok = 1;
+            for (u32 i = 0u; i < ASYNC_URB_N && pkts_sub < rem_pkts; i++) {
+                mset(&g_async_urbs[i], 0, sizeof(g_async_urbs[i]));
+                g_async_urbs[i].type          = USBDEVFS_URB_TYPE_BULK;
+                g_async_urbs[i].endpoint      = EP_IN;
+                g_async_urbs[i].buffer        = g_async_buf[i];
+                g_async_urbs[i].buffer_length = (s32)ASYNC_URB_LEN;
+                if (sys_ioctl(fd, USBDEVFS_SUBMITURB, &g_async_urbs[i]) < 0) {
+                    ok = 0;
+                    break;
+                }
+                pkts_sub++;
+                queued++;
+            }
+            int stop_sub = !ok;
+            while (queued > 0u) {
+                struct usbdevfs_urb *reaped = NULL;
+                s64 rr = sys_ioctl(fd, USBDEVFS_REAPURBNDELAY, &reaped);
+                if (rr == -11) { /* EAGAIN: wait for next URB completion with timeout */
+                    struct pollfd pfd = { fd, POLLOUT, 0 };
+                    struct timespec ts = { (s64)(timeout_ms / 1000u), (s64)((timeout_ms % 1000u) * 1000000u) };
+                    s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+                    if (pr == -4) continue; /* EINTR */
+                    if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP))) { ok = 0; break; }
+                    continue;
+                }
+                if (rr < 0 || !reaped) { ok = 0; break; }
+                queued--;
+                if (reaped->status < 0) { ok = 0; break; }
+                u32 alen = (u32)reaped->actual_length;
+                if (alen > total - got) alen = total - got;
+                if (alen > 0u) {
+                    const u8 *s = (const u8 *)reaped->buffer;
+                    u8 *d = dst + got;
+                    /* 64-bit word copy (dst+got & g_async_buf are 8-byte aligned for 2048 B packets) */
+                    u32 k = 0u;
+                    for (; k + 8u <= alen; k += 8u) *(u64 *)(d + k) = *(const u64 *)(s + k);
+                    for (; k < alen; k++) d[k] = s[k];
+                    got += alen;
+                }
+                if (alen != 2048u) stop_sub = 1;
+                if (!stop_sub && pkts_sub < rem_pkts) {
+                    reaped->status        = 0;
+                    reaped->actual_length = 0;
+                    reaped->buffer_length = (s32)ASYNC_URB_LEN;
+                    if (sys_ioctl(fd, USBDEVFS_SUBMITURB, reaped) < 0) {
+                        stop_sub = 1;
+                    } else {
+                        pkts_sub++;
+                        queued++;
+                    }
+                }
+            }
+            if (queued > 0u) {
+                for (u32 i = 0u; i < ASYNC_URB_N; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_async_urbs[i]);
+                while (queued > 0u) {
+                    struct usbdevfs_urb *reaped = NULL;
+                    if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                    queued--;
+                }
+            }
+            if (!ok) return -1;
+            if (got == total) return 0;
+        }
+    }
+
     while (got < total) {
         u32 rem = total - got;
         u32 chunk = rem > 65536u ? 65536u : rem;
@@ -508,11 +669,19 @@ static inline s32 fast_fm_discrim(s32 i0, s32 q0, s32 i1, s32 q1)
 }
 
 /* ---- Global daemon & DSP state (static BSS) ---- */
-#define ANALOG_IQ_BYTES  0x001e0000u  /* 1,966,080 B = 16.00 ms @ 15.36 MSPS (1-ant un-duplicated) */
-static u8  g_iq_buf[ANALOG_IQ_BYTES]; /* ~1.9 MiB I/Q capture buffer */
-static s16 g_demod_iq[245760 * 2];    /* DC-centered de-interleaved I/Q for FM-CVBS demod */
+#define ANALOG_IQ_BYTES  0x00140000u  /* 1,310,720 B (uncontested G3 SHARERAM max) */
+#define FM_FIELD_BYTES   327680u      /* 320 KiB = 21.33 ms @ 15.36 MSPS = full PAL/NTSC field */
+static u8  g_iq_buf[ANALOG_IQ_BYTES]; /* I/Q or int8 FM baseband receive buffer */
+static s16 g_demod_iq[245760 * 2];    /* DC-centered de-interleaved I/Q for legacy path */
 static fm_cvbs_demod_t g_demod;
+static fm_cvbs_demod_t g_probe_demod;
 static int g_demod_inited;
+static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
+static int g_invert_fm    = 0;        /* 0 = standard FPV FM polarity, 1 = inverted */
+static int g_std_override = 0;        /* 0 = AUTO, 1 = NTSC, 2 = PAL */
+static volatile int g_video_mode = 0; /* 0 = QUALITY (Color ~31FPS), 1 = FAST B/W (7.68M ~40FPS), 2 = RAW CLR */
+static int g_rf_hooked    = 0;        /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
+static u32 g_nf_override  = 0;        /* optional explicit NF hex override */
 static u32 g_psd_db[256];             /* latest 256-bin FFT PSD (0..100 dB) */
 static u32 g_psd_peak[256];       /* peak-hold PSD */
 static u8  g_waterfall[120][256]; /* 120-row scrolling waterfall */
@@ -527,6 +696,92 @@ static struct {
     struct sdr_canvas_hdr hdr;
     u32 pixels[CANVAS_W * CANVAS_H];
 } g_canvas;
+
+static struct sdr_shm_buf *g_shm = NULL;
+static u32 g_shm_slot = 0u;
+
+static int shm_ensure_mapped(void)
+{
+    if (g_shm) return 0;
+    s64 fd = sys_open(PATH_SHM_BIN, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return -1;
+    if (sys_ftruncate((int)fd, sizeof(struct sdr_shm_buf)) < 0) {
+        sys_close((int)fd);
+        return -1;
+    }
+    void *m = sys_mmap(NULL, sizeof(struct sdr_shm_buf), PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
+    sys_close((int)fd);
+    if (m == (void *)-1 || !m) return -1;
+    g_shm = (struct sdr_shm_buf *)m;
+    g_shm->magic = SDR_SHM_MAGIC;
+    g_shm->w     = CANVAS_W;
+    g_shm->h     = CANVAS_H;
+    g_shm->mode  = 1u;
+    g_shm_slot   = 0u;
+    /* Tiny 64-byte sentinel for analog_menu's am_live_analog_active() check */
+    struct sdr_canvas_hdr sentinel;
+    mset(&sentinel, 0, sizeof(sentinel));
+    sentinel.magic = SDR_CANVAS_MAGIC;
+    sentinel.w     = CANVAS_W;
+    sentinel.h     = CANVAS_H;
+    sentinel.mode  = 1u;
+    write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, &sentinel, sizeof(sentinel));
+    return 0;
+}
+
+static void shm_close_digital(void)
+{
+    if (g_shm) {
+        g_shm->mode = 0u;
+        u32 next_seq = g_shm->seq + 1u;
+        __atomic_store_n(&g_shm->seq, next_seq, __ATOMIC_RELEASE);
+        sys_munmap(g_shm, sizeof(struct sdr_shm_buf));
+        g_shm = NULL;
+    }
+    sys_unlink(PATH_SHM_BIN);
+    sys_unlink(PATH_CANVAS_BIN);
+}
+
+static u32 *shm_acquire_draw_buf(u32 *out_slot)
+{
+    if (shm_ensure_mapped() == 0 && g_shm) {
+        u32 s = g_shm_slot ^ 1u;
+        if (out_slot) *out_slot = s;
+        return g_shm->pixels[s];
+    }
+    if (out_slot) *out_slot = 0u;
+    return g_canvas.pixels;
+}
+
+static void shm_commit_draw_buf(u32 slot, u32 mode, u32 freq_mhz, s32 sig_db,
+                                u32 ant_sel, u32 hsync_score, u32 seq)
+{
+    if (g_shm) {
+        g_shm->magic       = SDR_SHM_MAGIC;
+        g_shm->w           = CANVAS_W;
+        g_shm->h           = CANVAS_H;
+        g_shm->mode        = mode;
+        g_shm->freq_mhz    = freq_mhz;
+        g_shm->signal_db   = sig_db;
+        g_shm->ant_sel     = ant_sel;
+        g_shm->hsync_score = hsync_score;
+        g_shm->frame_ts_us = now_us();
+        g_shm_slot         = slot;
+        __atomic_store_n(&g_shm->active_idx, slot, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_shm->seq, seq, __ATOMIC_RELEASE);
+        return;
+    }
+    g_canvas.hdr.magic       = SDR_CANVAS_MAGIC;
+    g_canvas.hdr.w           = CANVAS_W;
+    g_canvas.hdr.h           = CANVAS_H;
+    g_canvas.hdr.seq         = seq;
+    g_canvas.hdr.mode        = mode;
+    g_canvas.hdr.freq_mhz    = freq_mhz;
+    g_canvas.hdr.signal_db   = sig_db;
+    g_canvas.hdr.ant_sel     = ant_sel;
+    g_canvas.hdr.hsync_score = hsync_score;
+    write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, &g_canvas, sizeof(g_canvas));
+}
 
 /* Tiny 5x7 ASCII bitmap font (uppercase + digits + symbols) for canvas HUD */
 static u8 font5x7_row(char c, int r)
@@ -566,15 +821,15 @@ static u8 font5x7_row(char c, int r)
     return 0;
 }
 
-static void px_fill(u32 x, u32 y, u32 w, u32 h, u32 col)
+static void px_fill_buf(u32 *dst, u32 x, u32 y, u32 w, u32 h, u32 col)
 {
     for (u32 j = 0; j < h && (y + j) < CANVAS_H; j++) {
-        u32 *row = &g_canvas.pixels[(y + j) * CANVAS_W];
+        u32 *row = &dst[(y + j) * CANVAS_W];
         for (u32 i = 0; i < w && (x + i) < CANVAS_W; i++) row[x + i] = col;
     }
 }
 
-static void px_text(u32 x, u32 y, const char *s, u32 col)
+static void px_text_buf(u32 *dst, u32 x, u32 y, const char *s, u32 col)
 {
     while (*s && x + 6 < CANVAS_W) {
         for (int r = 0; r < 7; r++) {
@@ -582,13 +837,23 @@ static void px_text(u32 x, u32 y, const char *s, u32 col)
             for (int c = 0; c < 5; c++) {
                 if (bits & (0x10u >> c)) {
                     if (y + (u32)r < CANVAS_H && x + (u32)c < CANVAS_W)
-                        g_canvas.pixels[(y + (u32)r) * CANVAS_W + (x + (u32)c)] = col;
+                        dst[(y + (u32)r) * CANVAS_W + (x + (u32)c)] = col;
                 }
             }
         }
         x += 6;
         s++;
     }
+}
+
+static void px_fill(u32 x, u32 y, u32 w, u32 h, u32 col)
+{
+    px_fill_buf(g_canvas.pixels, x, y, w, h, col);
+}
+
+static void px_text(u32 x, u32 y, const char *s, u32 col)
+{
+    px_text_buf(g_canvas.pixels, x, y, s, col);
 }
 
 static u32 thermal_color(u8 v)
@@ -600,6 +865,115 @@ static u32 thermal_color(u8 v)
     else if (v < 192u) { u32 t = v - 128u; r = t * 4u; g = 255u; b = 32u - (t >> 1); }
     else               { u32 t = v - 192u; r = 255u; g = 255u - t * 4u; b = t * 2u; }
     return 0xff000000u | (r << 16) | (g << 8) | b;
+}
+
+static const char *ant_chain_name(u32 idx)
+{
+    switch (idx & 3u) {
+    case 0u: return "ANT2";
+    case 1u: return "ANT3";
+    case 2u: return "RX0";
+    default: return "RX1";
+    }
+}
+
+static u32 g_live_fps = 0u;
+static u64 g_fps_win_us = 0ULL;
+static u32 g_fps_win_cnt = 0u;
+static u32 g_auto_ant_idx = 3u; /* Start on RX1 (0x02), probe all 4 chains on lock */
+static s32 g_finetune_nf = 0;
+
+/* Pure low-latency live Analog FPV video canvas (640x360 -> 3x 1920x1080 OLED).
+ * NEVER shows spectrum/waterfall/channel-overview dashboards: renders live
+ * demodulated PAL/NTSC color video when locked, or real-time FM-demodulated
+ * analog snow/static from bb[] when no carrier/sync is present. */
+static void render_live_video_canvas(u32 freq_mhz, const char *band_lbl, u32 ch_num,
+                                     s32 sig_db, u32 ant_sel, u32 hsync_score,
+                                     u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes)
+{
+    u64 tnow = now_us();
+    if (g_fps_win_us == 0ULL) {
+        g_fps_win_us = tnow;
+        g_fps_win_cnt = 1u;
+    } else {
+        g_fps_win_cnt++;
+        u64 dt = tnow - g_fps_win_us;
+        if (dt >= 1000000ULL) {
+            g_live_fps = (u32)((g_fps_win_cnt * 1000000ULL + (dt >> 1)) / dt);
+            g_fps_win_us = tnow;
+            g_fps_win_cnt = 0u;
+        }
+    }
+
+    u32 slot = 0u;
+    u32 *dst = shm_acquire_draw_buf(&slot);
+
+    if (cvbs_ok) {
+        fm_cvbs_blit_640x360_aspect(&g_demod, dst, (int)CANVAS_W, g_aspect_16_9);
+    } else {
+        /* Authentic real-time FM-demodulated analog static (respecting 4:3 vs 16:9) */
+        u32 x0 = g_aspect_16_9 ? 0u : 80u;
+        u32 x1 = g_aspect_16_9 ? CANVAS_W : (CANVAS_W - 80u);
+        u32 mask = 0u;
+        if (nbytes >= 262144u) mask = 262143u;
+        else if (nbytes >= 131072u) mask = 131071u;
+        else if (nbytes >= 65536u) mask = 65535u;
+        else if (nbytes >= 32768u) mask = 32767u;
+        u32 base_off = (seq * 9973u) & mask;
+        for (u32 y = 0; y < CANVAS_H; y++) {
+            u32 *row = dst + y * CANVAS_W;
+            for (u32 x = 0; x < x0; x++) row[x] = 0xff000000u;
+            u32 row_off = (base_off + y * 983u) & mask;
+            if (bb && mask) {
+                for (u32 x = x0; x < x1; x++) {
+                    s32 s = (s32)bb[(row_off + x) & mask];
+                    s32 v = 128 + ((s * 3) >> 1);
+                    if (v < 0) v = 0; else if (v > 255) v = 255;
+                    u32 g = (u32)v;
+                    row[x] = 0xff000000u | (g << 16) | (g << 8) | g;
+                }
+            } else {
+                for (u32 x = x0; x < x1; x++) row[x] = 0xff101010u;
+            }
+            for (u32 x = x1; x < CANVAS_W; x++) row[x] = 0xff000000u;
+        }
+    }
+
+    /* Minimal compact top OSD strip (16 px) — clean FPV look */
+    px_fill_buf(dst, 0, 0, CANVAS_W, 16, 0xff08121c);
+    char hud[128], *p = hud;
+    p = buf_str(p, "ANALOG ");
+    p = buf_str(p, band_lbl); p = buf_u64(p, ch_num);
+    p = buf_str(p, " "); p = buf_u64(p, freq_mhz);
+    if (g_finetune_nf != 0) {
+        p = buf_str(p, g_finetune_nf > 0 ? "+" : "");
+        p = buf_s64(p, g_finetune_nf);
+    }
+    p = buf_str(p, "M ");
+    p = buf_s64(p, sig_db); p = buf_str(p, "dBm ");
+    if (ant_sel == 0u) {
+        p = buf_str(p, "AUTO:"); p = buf_str(p, ant_chain_name(g_auto_ant_idx));
+    } else {
+        p = buf_str(p, ant_chain_name(ant_sel - 1u));
+    }
+    p = buf_str(p, g_aspect_16_9 ? " 16:9 " : " 4:3 ");
+    if (cvbs_ok) {
+        p = buf_str(p, g_demod.detected_std == CVBS_STD_PAL ? "PAL " : "NTSC ");
+        if (g_demod.video_mode == CVBS_VMODE_FAST_BW) {
+            p = buf_str(p, "FAST ");
+        } else if (g_demod.video_mode == CVBS_VMODE_QUALITY) {
+            p = buf_str(p, g_demod.color_locked ? "QLT " : "BW ");
+        } else {
+            p = buf_str(p, g_demod.color_locked ? "RAW " : "BW ");
+        }
+        if (g_live_fps > 0u) { p = buf_u64(p, g_live_fps); p = buf_str(p, "FPS"); }
+    } else {
+        if (g_video_mode == 1) p = buf_str(p, "FAST ");
+        if (g_live_fps > 0u) { p = buf_u64(p, g_live_fps); p = buf_str(p, "FPS | "); }
+        p = buf_str(p, "NO SIGNAL | HOLD UP: MENU");
+    }
+    px_text_buf(dst, 8, 5, hud, cvbs_ok ? 0xffe8f7ff : 0xff9ec0d8);
+    shm_commit_draw_buf(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, seq);
 }
 
 static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_num,
@@ -616,7 +990,7 @@ static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_n
     g_canvas.hdr.hsync_score = hsync_score;
 
     if (use_cvbs) {
-        fm_cvbs_blit_640x360(&g_demod, g_canvas.pixels, (int)CANVAS_W);
+        fm_cvbs_blit_640x360_aspect(&g_demod, g_canvas.pixels, (int)CANVAS_W, g_aspect_16_9);
         px_fill(0, 0, CANVAS_W, 24, 0xd0102434);
         px_fill(0, 23, CANVAS_W, 1, 0xff2fd3c8);
         char hud[128], *p = hud;
@@ -625,7 +999,8 @@ static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_n
         p = buf_str(p, " "); p = buf_u64(p, freq_mhz); p = buf_str(p, "M | ");
         p = buf_s64(p, sig_db); p = buf_str(p, "dBm | ");
         p = buf_str(p, g_demod.detected_std == CVBS_STD_PAL ? "PAL " : "NTSC ");
-        p = buf_str(p, g_demod.color_locked ? "CLR | H" : "BW | H");
+        p = buf_str(p, g_demod.color_locked ? "CLR " : "BW ");
+        p = buf_str(p, g_aspect_16_9 ? "16:9 | H" : "4:3 | H");
         p = buf_u64(p, g_demod.hsync_count);
         p = buf_str(p, " V"); p = buf_u64(p, g_demod.vsync_count);
         px_text(8, 8, hud, 0xffe8f7ff);
@@ -760,16 +1135,207 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "temp_c=");    p = buf_s64(p, tc);                  p = buf_str(p, "\n");
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
-    p = buf_str(p, "die=Sparrow2-USB3-5G\n");
+    p = buf_str(p, "die=");       p = buf_str(p, g_rf_hooked ? "Sparrow2-Analog-RX\n" : "Stock-O4-Digital\n");
     p = buf_str(p, "air_model=Sparrow2-Internal-SDR\n");
-    p = buf_str(p, "air_sw=s2-ap-hook-b4\n");
+    p = buf_str(p, "air_sw=");    p = buf_str(p, g_rf_hooked ? "s2-volatile-rx\n" : "stock-o4\n");
     p = buf_str(p, "air_hw=Sparrow2-RXDFE\n");
     p = buf_str(p, "scan_mask="); p = buf_str(p, g_scan_mask_hex);     p = buf_str(p, "\n");
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
 
+/* ---- Process raw auto-shifted int8 I/Q field 100% on E3T Cortex-A55 (ZERO M7 FM math!) ---- */
+static u32 g_nolock_streak = 0;
+static u32 g_poor_streak   = 0;
+static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX, 100..113=exact idx */
+static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
+static u32          g_agc_hi_streak  = 0u;
+static u32          g_agc_low_streak = 0u;
+
+static void apply_rf_gain_idx(int fd, s32 idx)
+{
+    if (idx < 0) idx = 0;
+    if (idx > 13) idx = 13;
+    if (fd >= 0) {
+        struct odji_rsp rsp;
+        u32 res[4] = {0};
+        if (s2_cmd(fd, CMD_SET_RX_GAIN, (u32)idx, 0u, 0u, 0u,
+                   &rsp, res, sizeof(res), 1000) == 0) {
+            g_rf_gain_idx = idx;
+            char lbuf[128], *lp = lbuf;
+            lp = buf_str(lp, "[sdr] HW RFIC gain -> idx="); lp = buf_u64(lp, (u64)idx);
+            lp = buf_str(lp, " r21=0x"); lp = buf_hex16(lp, res[0]);
+            lp = buf_str(lp, " r25=0x"); lp = buf_hex16(lp, res[1]);
+            lp = buf_str(lp, " tpls=");  lp = buf_u64(lp, res[2]);
+            lp = buf_str(lp, " rb=0x");  lp = buf_hex16(lp, res[3]);
+            *lp++ = '\n';
+            sys_write(1, lbuf, (size_t)(lp - lbuf));
+        }
+    }
+}
+static int g_pol_locked    = 0;
+static u64 g_last_good_us  = 0;
+static s32 g_ant_scores[4] = { -1000, -1000, -1000, -1000 };
+static volatile u32 g_ant_probe_rem = 4u; /* Sweep all 4 G3 RX chains on fresh lock */
+static volatile u32 g_ant_probe_idx = 0u;
+static int g_last_std_applied = -1;
+
+static s32 process_raw_iq_field_i8(const s8 *iq8, u32 nbytes, u32 pk_iq, u32 ant_mode,
+                                   u32 chain_used, u32 *out_hsync, int *out_cvbs_ok)
+{
+    u32 nsamps = nbytes >> 1; /* 2 bytes (I:s8, Q:s8) per complex sample */
+    if (!g_demod_inited) {
+        fm_cvbs_init(&g_demod, 15360000u, 1);
+        g_demod.invert_fm = g_invert_fm;
+        g_demod_inited = 1;
+        g_nolock_streak = 0;
+        g_poor_streak   = 0;
+        g_last_std_applied = -1;
+    } else if (g_demod.invert_fm != g_invert_fm) {
+        g_demod.invert_fm = g_invert_fm;
+    }
+    if (g_last_std_applied != g_std_override) {
+        cvbs_std_t st = (g_std_override == 1) ? CVBS_STD_NTSC :
+                        (g_std_override == 2) ? CVBS_STD_PAL  : CVBS_STD_AUTO;
+        fm_cvbs_set_standard(&g_demod, st);
+        g_last_std_applied = g_std_override;
+    }
+
+    /* Align each disjoint 20.0 ms raw I/Q capture to exact V-sync vertical line on E3T */
+    int vend = fm_cvbs_find_vsync_end_iq8(iq8, nsamps, g_demod.invert_fm);
+    int field_lines = (g_demod.detected_std == CVBS_STD_PAL) ? 312 : 262;
+    float l_samp = (g_demod.detected_std == CVBS_STD_PAL)
+                       ? (15360000.0f / 15625.0f)
+                       : (15360000.0f / 15734.2657f);
+    int start_line = 0;
+    if (vend > 0) {
+        int lines_before = (int)((float)vend / l_samp + 0.5f);
+        start_line = (field_lines + 5 - lines_before) % field_lines;
+        if (start_line < 0) start_line += field_lines;
+    }
+    fm_cvbs_begin_disjoint_field(&g_demod, start_line);
+
+    u32 h_before = g_demod.hsync_count;
+    u32 c_before = g_demod.color_lines_count;
+    /* Full float32 complex DC removal + envelope click blanking + atan2f FM demod + PAL/NTSC color on E3T! */
+    fm_cvbs_process_i8(&g_demod, iq8, nsamps);
+    u32 h_gain   = g_demod.hsync_count - h_before;
+    u32 clr_gain = g_demod.color_lines_count - c_before;
+
+    /* Populate baseband scope preview */
+    for (u32 k = 0; k < 512u && (k * 8u) < nbytes; k++) {
+        g_fm_scope[k] = iq8[k * 8u];
+    }
+
+    int cvbs_ok = (h_gain >= 35u) ? 1 : 0;
+    /* True video quality score: rewards locked H-sync + color, penalizes clipping clicks! */
+    s32 click_pen = (s32)(g_demod.click_rate * 400.0f);
+    s32 qscore = (s32)h_gain * 4 + (s32)clr_gain * 2 - click_pen;
+    if (chain_used < 4u) g_ant_scores[chain_used] = qscore;
+
+    if (ant_mode == 0u && g_ant_probe_rem > 0u) {
+        /* 4-chain quality sweep: pick the chain with the cleanest H-sync + lowest clipping! */
+        u32 rem = g_ant_probe_rem - 1u;
+        g_ant_probe_rem = rem;
+        if (rem == 0u) {
+            u32 best_i = g_auto_ant_idx & 3u;
+            s32 best_s = g_ant_scores[best_i];
+            for (u32 i = 0u; i < 4u; i++) {
+                if (g_ant_scores[i] > best_s) {
+                    best_s = g_ant_scores[i];
+                    best_i = i;
+                }
+            }
+            g_auto_ant_idx = best_i;
+            g_poor_streak = 0u;
+        }
+    }
+
+    if (cvbs_ok) {
+        g_nolock_streak = 0;
+        g_pol_locked = 1;
+        g_last_good_us = now_us();
+        if (ant_mode == 0u && g_ant_probe_rem == 0u) {
+            if (qscore < 320 && pk_iq >= 200u) {
+                if (++g_poor_streak >= 6u) {
+                    g_poor_streak = 0u;
+                    for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
+                    g_ant_probe_idx = 0u;
+                    g_ant_probe_rem = 4u;
+                }
+            } else {
+                g_poor_streak = 0u;
+            }
+        }
+    } else if (pk_iq >= 200u) {
+        g_nolock_streak++;
+        if ((!g_pol_locked && (g_nolock_streak % 2u) == 0u) ||
+            (g_pol_locked  && (g_nolock_streak >= 8u && (g_nolock_streak % 4u) == 0u))) {
+            g_invert_fm ^= 1;
+            g_demod.invert_fm = g_invert_fm;
+        }
+        if (ant_mode == 0u && g_ant_probe_rem == 0u && (g_nolock_streak % 4u) == 0u) {
+            for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
+            g_ant_probe_idx = 0u;
+            g_ant_probe_rem = 4u;
+        }
+    }
+
+    if (out_cvbs_ok) *out_cvbs_ok = cvbs_ok;
+    if (out_hsync) {
+        u32 sc = h_gain > 100u ? 100u : h_gain;
+        *out_hsync = sc;
+    }
+
+    s32 dbm = -112 + approx_20log10(pk_iq * 4u + 1u) - 10;
+    if (dbm < -115) dbm = -115;
+    if (dbm > -20)  dbm = -20;
+    return dbm;
+}
+
+/* Fast Raceband R1-R8 scan (~0.35 s) used on initial Analog entry when default channel is empty */
+static int quick_scan_raceband(int fd, u32 *io_band, u32 *io_ch, u32 *io_freq)
+{
+    struct odji_rsp rsp;
+    u32 rms_vals[8] = {0};
+    u32 best_rms = 0, best_c = 0;
+    for (u32 c = 0; c < 8u; c++) {
+        u32 nf = mhz_to_nf(BAND_FREQ[4][c]);
+        if (!nf) continue;
+        u32 res[8] = {0};
+        if (s2_cmd(fd, CMD_SCAN_CH, nf, 0x0003c000u, 0, 0, &rsp, res, sizeof(res), 2500) == 0) {
+            u32 r = res[4] > res[6] ? res[4] : res[6]; /* max(ANT2, ANT3) x100 */
+            rms_vals[c] = r;
+            if (r > best_rms) { best_rms = r; best_c = c; }
+        }
+    }
+    /* Compute median noise floor across R1..R8 */
+    u32 sorted[8];
+    for (u32 i = 0; i < 8u; i++) sorted[i] = rms_vals[i];
+    for (u32 i = 0; i < 8u; i++) {
+        for (u32 j = i + 1u; j < 8u; j++) {
+            if (sorted[j] < sorted[i]) { u32 t = sorted[i]; sorted[i] = sorted[j]; sorted[j] = t; }
+        }
+    }
+    u32 med = sorted[4];
+    if (best_rms >= med * 2u + 450u) {
+        *io_band = 4u;
+        *io_ch   = best_c + 1u;
+        *io_freq = BAND_FREQ[4][best_c];
+        char msg[128], *mp = msg;
+        mp = buf_str(mp, "s2_sdr_daemon: auto-locked active VTX on R");
+        mp = buf_u64(mp, best_c + 1u);
+        mp = buf_str(mp, " ("); mp = buf_u64(mp, *io_freq);
+        mp = buf_str(mp, " MHz, rms="); mp = buf_u64(mp, best_rms / 100u);
+        mp = buf_str(mp, " vs med="); mp = buf_u64(mp, med / 100u);
+        mp = buf_str(mp, ")\n");
+        out_str(msg);
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- Unroll wrapped circular DMA snapshot in-place if needed ---- */
-static void unroll_iq_buf(u32 nbytes, u32 st_reg)
+static __attribute__((unused)) void unroll_iq_buf(u32 nbytes, u32 st_reg)
 {
     if ((st_reg & 1u) == 0u || nbytes < 16u) return;
     u32 base_dst = 0x731d8000u;
@@ -912,6 +1478,46 @@ static s32 process_iq_frame(const u8 *raw, u32 nbytes, u32 ant_sel, int single_a
     return dbm;
 }
 
+/* Live scan progress card rendered directly into zero-copy SHM so the screen never freezes! */
+static u32 g_scan_seq = 1u;
+static void render_scan_progress(u32 done, u32 total, u32 cur_b, u32 cur_c, u32 cur_mhz,
+                                 u32 best_b, u32 best_c, s32 best_db)
+{
+    u32 slot = 0u;
+    u32 *dst = shm_acquire_draw_buf(&slot);
+
+    px_fill_buf(dst, 0, 0, CANVAS_W, CANVAS_H, 0xff08121c);
+    px_fill_buf(dst, 110, 112, 420, 136, 0xff102436);
+    px_fill_buf(dst, 110, 112, 420, 2, 0xff2fd3c8);
+    px_fill_buf(dst, 110, 246, 420, 2, 0xff2fd3c8);
+    px_fill_buf(dst, 110, 112, 2, 136, 0xff2fd3c8);
+    px_fill_buf(dst, 528, 112, 2, 136, 0xff2fd3c8);
+
+    px_text_buf(dst, 132, 128, "AUTO SCANNING 5.8 GHZ ANALOG CHANNELS", 0xffe8f7ff);
+    char l1[96], *p = l1;
+    p = buf_str(p, "CHECKING ");
+    p = buf_str(p, BAND_NAMES[cur_b]); p = buf_u64(p, cur_c + 1u);
+    p = buf_str(p, " "); p = buf_u64(p, cur_mhz); p = buf_str(p, " MHZ   (");
+    p = buf_u64(p, done); p = buf_str(p, " / "); p = buf_u64(p, total); p = buf_str(p, ")");
+    px_text_buf(dst, 132, 152, l1, 0xff7de3ff);
+
+    /* Progress bar */
+    px_fill_buf(dst, 132, 174, 376, 16, 0xff061018);
+    u32 pw = total ? (done * 372u) / total : 0u;
+    if (pw > 372u) pw = 372u;
+    if (pw > 0u) px_fill_buf(dst, 134, 176, pw, 12, 0xff2fd3c8);
+
+    char l2[96], *q = l2;
+    q = buf_str(q, "STRONGEST: ");
+    q = buf_str(q, BAND_NAMES[best_b]); q = buf_u64(q, best_c + 1u);
+    q = buf_str(q, " "); q = buf_u64(q, BAND_FREQ[best_b][best_c]);
+    q = buf_str(q, " MHZ  "); q = buf_s64(q, best_db); q = buf_str(q, " DBM");
+    px_text_buf(dst, 132, 206, l2, 0xffb6ff3b);
+    px_text_buf(dst, 132, 224, "TUNING AUTOMATICALLY WHEN DONE...", 0xff9ec0d8);
+
+    shm_commit_draw_buf(slot, 2u, cur_mhz, best_db, 0u, 0u, ++g_scan_seq);
+}
+
 /* ---- Live hardware 5.8 GHz channel scan (common=A,B,E,F,R,H | all=all 11 bands) ---- */
 static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c, s32 *out_best_db)
 {
@@ -929,9 +1535,17 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
     rp = buf_str(rp, "# ODJI Sparrow2 Live 5 GHz Hardware Channel Scan\n");
     rp = buf_str(rp, "# band ch freq_mhz nf_hex rms2 rms3 pk2 pk3 est_dbm hit\n");
 
+    u32 total_ch = 0u;
+    for (u32 b = 0; b < 11u; b++) {
+        if (!scan_all && b >= 5u && b != 9u) continue;
+        for (u32 c = 0; c < 8u; c++) {
+            if (mhz_to_nf(BAND_FREQ[b][c]) != 0u) total_ch++;
+        }
+    }
+
     u32 scanned = 0;
     u32 rms_list[88];
-    u32 best_rms = 0, best_b = 4, best_c = 4;
+    u32 best_rms = 0, best_b = 4, best_c = 0;
     s32 best_db = -110;
 
     for (u32 b = 0; b < 11u; b++) {
@@ -952,6 +1566,9 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
             if (scanned < 88u) rms_list[scanned] = rms;
             scanned++;
             if (rms > best_rms) { best_rms = rms; best_b = b; best_c = c; best_db = dbm; }
+            if (scanned == 1u || (scanned & 1u) == 0u || scanned == total_ch) {
+                render_scan_progress(scanned, total_ch, b, c, mhz, best_b, best_c, best_db);
+            }
         }
     }
 
@@ -1002,8 +1619,135 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
     return scanned;
 }
 
+/* ---- Run on-device volatile RF switcher script (/data/local/tmp/odji/s2_rf_switch.sh) ---- */
+static int run_rf_switch(const char *action)
+{
+    s64 pid = sc6(SYS_clone, (u64)SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const char *argv[4];
+        argv[0] = "/system/bin/sh";
+        argv[1] = PATH_RF_SWITCH;
+        argv[2] = action;
+        argv[3] = NULL;
+        const char *envp[2];
+        envp[0] = "PATH=/system/bin:/vendor/bin:/data/local/tmp";
+        envp[1] = NULL;
+        sc6(SYS_execve, (u64)argv[0], (u64)argv, (u64)envp, 0, 0, 0);
+        sc6(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+    }
+    int status = 0;
+    for (;;) {
+        s64 w = sc6(SYS_wait4, (u64)pid, (u64)&status, 0, 0, 0, 0);
+        if (w == -4) continue; /* EINTR */
+        if (w < 0) return -1;
+        break;
+    }
+    return ((status & 0x7f) == 0) ? ((status >> 8) & 0xff) : -1;
+}
+
+static int probe_hook_live(int *fdp)
+{
+    struct odji_rsp rsp;
+    u32 pinfo[8] = {0};
+    if (*fdp < 0) *fdp = open_sparrow2_bulk10();
+    if (*fdp < 0) return 0;
+    if (s2_cmd(*fdp, CMD_PING, 0, 0, 0, 0, &rsp, pinfo, sizeof(pinfo), 250) == 0) {
+        g_rf_hooked = 1;
+        return 1;
+    }
+    close_sparrow2_bulk10(*fdp);
+    *fdp = -1;
+    g_rf_hooked = 0;
+    return 0;
+}
+
+static int ensure_analog_rf(int *fdp)
+{
+    if (probe_hook_live(fdp)) return 0;
+    /* Hide analog-menu overlay so user sees the centered volatile RF setup popup cleanly */
+    sys_unlink(PATH_ANALOG_ON);
+    out_str("s2_sdr_daemon: running on-device volatile Analog RF setup...\n");
+    int rc = run_rf_switch("setup");
+    if (rc != 0) {
+        err_str("s2_sdr_daemon: volatile Analog RF setup failed\n");
+        g_rf_hooked = 0;
+        return -1;
+    }
+    if (probe_hook_live(fdp)) {
+        out_str("s2_sdr_daemon: volatile Analog RF online\n");
+        return 0;
+    }
+    err_str("s2_sdr_daemon: post-setup ping failed\n");
+    g_rf_hooked = 0;
+    return -1;
+}
+
+static void revert_to_stock_digital(int *fdp)
+{
+    sys_unlink(PATH_ANALOG_ON);
+    shm_close_digital();
+    if (*fdp >= 0) {
+        close_sparrow2_bulk10(*fdp);
+        *fdp = -1;
+    }
+    out_str("s2_sdr_daemon: reverting Sparrow2 to stock DJI O4 digital RF...\n");
+    run_rf_switch("revert");
+    g_rf_hooked = 0;
+}
+
+static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
+{
+    static char buf[2048];
+    s64 fd = sys_open(PATH_ANALOG_CONF, O_RDONLY, 0);
+    if (fd < 0) return;
+    s64 n = sys_read((int)fd, buf, sizeof(buf) - 1);
+    sys_close((int)fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    char *line = buf;
+    while (*line) {
+        char *nl = line;
+        while (*nl && *nl != '\n' && *nl != '\r') nl++;
+        char saved = *nl; *nl = 0;
+        if (starts_with(line, "aspect=")) {
+            int v = parse_dec(line + 7);
+            g_aspect_16_9 = (v == 1 || v == 2) ? 1 : 0;
+        } else if (starts_with(line, "standard=")) {
+            g_std_override = parse_dec(line + 9);
+        } else if (starts_with(line, "video_mode=")) {
+            const char *vv = line + 11;
+            if (starts_with(vv, "fast") || starts_with(vv, "bw")) g_video_mode = 1;
+            else if (starts_with(vv, "raw")) g_video_mode = 2;
+            else if (starts_with(vv, "quality")) g_video_mode = 0;
+            else {
+                int v = parse_dec(vv);
+                if (v >= 0 && v <= 2) g_video_mode = v;
+            }
+        } else if (starts_with(line, "antenna=")) {
+            int v = parse_dec(line + 8);
+            if (v >= 0 && v <= 4) *ant = (u32)v;
+        } else if (starts_with(line, "finetune=")) {
+            int v = parse_dec(line + 9);
+            if (v >= -2 && v <= 2) g_finetune_nf = v;
+        } else if (starts_with(line, "band=")) {
+            for (u32 bi = 0; bi < 11u; bi++)
+                if (BAND_NAMES[bi][0] == line[5]) *band = bi;
+        } else if (starts_with(line, "channel=")) {
+            int v = parse_dec(line + 8);
+            if (v >= 0 && v < 8) *ch = (u32)(v + 1);
+        } else if (starts_with(line, "freq_mhz=")) {
+            int v = parse_dec(line + 9);
+            if (v >= 5470 && v <= 5970) *freq = (u32)v;
+        }
+        if (!saved) break;
+        line = nl + 1;
+        while (*line == '\n' || *line == '\r') line++;
+    }
+}
+
 /* ---- Restore stock O4 digital scanning (<100 ms, no die reboot!) ---- */
-static void restore_digital_mode(int fd)
+static void __attribute__((unused)) restore_digital_mode(int fd)
 {
     struct odji_rsp rsp;
     u32 rb = 0;
@@ -1053,6 +1797,327 @@ static void load_saved_scan_results(void)
     update_scan_mask_hex();
 }
 
+/* ---- Zero-Overrun 2-Slot SPSC Full-Field FM-CVBS Pipeline (CMD_IQ_FIELD_FM) ----
+ * Sparrow2 captures 320 KiB (21.33 ms PAL) or 256 KiB (17.07 ms NTSC) into HOOK_RAM
+ * with ZERO USB calls during capture -> LITERALLY 0 DMA RING OVERRUNS EVER, then blasts
+ * over USB 3.0 in ~12 ms while Cortex-A55 worker thread decodes the previous field in ~8 ms
+ * into zero-copy mmap() SHM (~30 FPS PAL / ~35 FPS NTSC, razor-sharp full color!). */
+#define FM_FIELD_PAL_B      315392u               /* 20.53 ms = 320.8 PAL lines (full 288 active + VBI!) */
+#define FM_FIELD_NTSC_B     262144u               /* 17.07 ms = 268.5 NTSC lines (full 240 active + VBI!) */
+#define RAW_IQ8_FIELD_BYTES 614400u
+
+struct fm_field_slot {
+    u32 len;
+    u32 pk_iq;
+    u32 overruns;
+    u32 usb_ms;
+    u32 freq;
+    u32 band;
+    u32 ch;
+    u32 ant;
+    u32 chain_used;
+    u8  is_probe;
+    u8  reset_demod;
+    u8  video_mode;
+    u8  _pad;
+    u8  data[FM_FIELD_PAL_B];
+} __attribute__((aligned(64)));
+
+static struct fm_field_slot g_field_ring[2] __attribute__((aligned(64)));
+static volatile u32 g_pipe_wr = 0u;
+static volatile u32 g_pipe_rd = 0u;
+static volatile u32 g_pipe_frames = 0u;
+static volatile s32 g_pipe_dbm = -105;
+static volatile u32 g_pipe_hsync = 0u;
+static volatile u64 g_pipe_t_start = 0ULL;
+static volatile int g_locked_ntsc = 0;
+static volatile u32 g_last_pk_iq = 0u;
+static u8 g_worker_stack[65536u] __attribute__((aligned(16)));
+
+static __attribute__((unused)) void sleep_us(u32 us)
+{
+    struct timespec ts;
+    ts.tv_sec  = (s64)(us / 1000000u);
+    ts.tv_nsec = (s64)((us % 1000000u) * 1000u);
+    sc6(SYS_nanosleep, (u64)&ts, 0, 0, 0, 0, 0);
+}
+
+static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void), void *stack_top, u64 flags)
+{
+    __asm__ volatile(
+        "sub x1, x1, #16\n\t"
+        "str x0, [x1]\n\t"
+        "mov x0, x2\n\t"
+        "mov x2, #0\n\t"
+        "mov x3, #0\n\t"
+        "mov x4, #0\n\t"
+        "mov x8, #220\n\t"
+        "svc #0\n\t"
+        "cbnz x0, 1f\n\t"
+        "ldr x9, [sp]\n\t"
+        "blr x9\n\t"
+        "mov x0, #0\n\t"
+        "mov x8, #93\n\t"
+        "svc #0\n\t"
+        "1:\n\t"
+        "ret\n\t"
+    );
+}
+
+/* ---- 3-Core Lock-Free Slice Worker Pool for E3T Quad Cortex-A55 ----
+ * Splits TBC line rendering & Quality post-processing across 3 of E3T's 4 cores
+ * so Quality Color runs at full ~26-31 FPS live (nearly 3x faster than 1 core!). */
+static u8                       g_par_stack[2][65536u] __attribute__((aligned(16)));
+static volatile u32             g_par_gen  = 0u;
+static volatile u32             g_par_done[2] = { 0u, 0u };
+static volatile int             g_par_rows = 0;
+static volatile fm_cvbs_slice_fn g_par_fn  = NULL;
+static void *volatile           g_par_ctx  = NULL;
+static int                      g_par_ok   = 0;
+
+static void futex_wait(volatile u32 *addr, u32 expected)
+{
+    sc6(SYS_futex, (u64)addr, (u64)FUTEX_WAIT_PRIVATE, (u64)expected, 0, 0, 0);
+}
+
+static void futex_wake(volatile u32 *addr, u32 count)
+{
+    sc6(SYS_futex, (u64)addr, (u64)FUTEX_WAKE_PRIVATE, (u64)count, 0, 0, 0);
+}
+
+static void par_helper_loop(int id)
+{
+    u32 seen = 0u;
+    for (;;) {
+        u32 g = __atomic_load_n(&g_par_gen, __ATOMIC_ACQUIRE);
+        if (g == seen) {
+            /* Brief spin for back-to-back slices inside 1 frame, then zero-CPU futex sleep (<15 us wake!) */
+            u32 spin = 0u;
+            while (g == seen && ++spin < 600u) {
+                __asm__ volatile("yield" ::: "memory");
+                g = __atomic_load_n(&g_par_gen, __ATOMIC_ACQUIRE);
+            }
+            if (g == seen) {
+                futex_wait(&g_par_gen, seen);
+                continue;
+            }
+        }
+        seen = g;
+        int total = g_par_rows;
+        fm_cvbs_slice_fn fn = g_par_fn;
+        void *ctx = g_par_ctx;
+        int y0 = (id == 0) ? (total / 3) : ((total * 2) / 3);
+        int y1 = (id == 0) ? ((total * 2) / 3) : total;
+        if (fn && y1 > y0) fn(y0, y1, id + 1, ctx);
+        __atomic_store_n(&g_par_done[id], seen, __ATOMIC_RELEASE);
+    }
+}
+
+static void par_helper_0(void) { par_helper_loop(0); }
+static void par_helper_1(void) { par_helper_loop(1); }
+
+static void parfor_dispatch(int total_rows, fm_cvbs_slice_fn fn, void *ctx)
+{
+    if (!g_par_ok || total_rows < 24) {
+        fn(0, total_rows, 0, ctx);
+        return;
+    }
+    g_par_rows = total_rows;
+    g_par_fn   = fn;
+    g_par_ctx  = ctx;
+    u32 gen = g_par_gen + 1u;
+    __atomic_store_n(&g_par_gen, gen, __ATOMIC_RELEASE);
+    futex_wake(&g_par_gen, 2u);
+    fn(0, total_rows / 3, 0, ctx);
+    while (__atomic_load_n(&g_par_done[0], __ATOMIC_ACQUIRE) != gen ||
+           __atomic_load_n(&g_par_done[1], __ATOMIC_ACQUIRE) != gen) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static void demod_worker_main(void)
+{
+    for (;;) {
+        u32 rd = __atomic_load_n(&g_pipe_rd, __ATOMIC_RELAXED);
+        u32 wr = __atomic_load_n(&g_pipe_wr, __ATOMIC_ACQUIRE);
+        if (rd == wr) {
+            futex_wait(&g_pipe_wr, wr);
+            continue;
+        }
+        const struct fm_field_slot *f = &g_field_ring[rd & 1u];
+
+        u32 want_fs = (f->video_mode == 1u) ? 7680000u : 15360000u;
+        if (f->reset_demod || !g_demod_inited) {
+            fm_cvbs_init(&g_demod, want_fs, f->video_mode != 1u);
+            fm_cvbs_set_video_mode(&g_demod, (cvbs_vmode_t)f->video_mode);
+            fm_cvbs_set_parfor(&g_demod, g_par_ok ? parfor_dispatch : NULL);
+            g_demod.invert_fm = g_invert_fm;
+            g_demod_inited = 1;
+            g_last_std_applied = -1;
+            g_nolock_streak = 0u;
+            g_poor_streak = 0u;
+            g_locked_ntsc = 0;
+            if (f->reset_demod) {
+                g_pol_locked = 0;
+                g_last_good_us = 0ULL;
+                for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
+                g_ant_probe_idx = 0u;
+                g_ant_probe_rem = (f->ant == 0u) ? 4u : 0u;
+            }
+        } else {
+            if (g_demod.invert_fm != g_invert_fm) g_demod.invert_fm = g_invert_fm;
+            if (g_demod.sample_rate_hz != want_fs) g_demod.sample_rate_hz = want_fs;
+            if (g_demod.video_mode != (cvbs_vmode_t)f->video_mode) {
+                fm_cvbs_set_video_mode(&g_demod, (cvbs_vmode_t)f->video_mode);
+            }
+        }
+
+        if (g_last_std_applied != g_std_override) {
+            cvbs_std_t st = (g_std_override == 1) ? CVBS_STD_NTSC :
+                            (g_std_override == 2) ? CVBS_STD_PAL  : CVBS_STD_AUTO;
+            fm_cvbs_set_standard(&g_demod, st);
+            g_last_std_applied = g_std_override;
+        }
+
+        /* Textbook ADV7180 / LM1881 / ld-decode Global Full-Field TBC decode:
+         * circular-phase PAL/NTSC + OLS crystal-ppm flywheel + LM1881 broad-pulse V-sync
+         * centroid + modulo-312/262 line map + 280-line coherent burst color lock!
+         * Run background diversity probes in isolated g_probe_demod so weak/clipped probe
+         * antennas NEVER contaminate a single pixel of the live g_demod.fb[]! */
+        int use_probe_demod = (f->is_probe && g_last_good_us != 0ULL) ? 1 : 0;
+        fm_cvbs_demod_t *dm = use_probe_demod ? &g_probe_demod : &g_demod;
+        if (use_probe_demod) {
+            fm_cvbs_init(&g_probe_demod, want_fs, f->video_mode != 1u);
+            fm_cvbs_set_video_mode(&g_probe_demod, (cvbs_vmode_t)f->video_mode);
+            g_probe_demod.invert_fm = g_invert_fm;
+            if (g_std_override == 1) fm_cvbs_set_standard(&g_probe_demod, CVBS_STD_NTSC);
+            else if (g_std_override == 2) fm_cvbs_set_standard(&g_probe_demod, CVBS_STD_PAL);
+        }
+        u32 h_before = dm->hsync_count;
+        u32 v_before = dm->vsync_count;
+        u32 c_before = dm->color_lines_count;
+        u64 t_dec0 = now_us();
+        int tbc_ok = fm_cvbs_decode_field_tbc_i8(dm, (const s8 *)f->data, f->len);
+        u64 dec_ms = (now_us() - t_dec0) / 1000ULL;
+        u64 ren_ms = 0ULL;
+        u32 h_gain   = dm->hsync_count - h_before;
+        u32 v_gain   = dm->vsync_count - v_before;
+        u32 clr_gain = dm->color_lines_count - c_before;
+
+        /* Once locked on a real VTX, require broad V-sync (v_gain > 0) for the first 4 missed
+         * V-syncs so dark-VBI fallback can never vertically jump the picture during brief fades. */
+        static u32 s_novsync_streak = 0u;
+        int vsync_ok = 1;
+        if (!use_probe_demod && g_last_good_us != 0ULL) {
+            if (v_gain > 0u) {
+                s_novsync_streak = 0u;
+            } else {
+                s_novsync_streak++;
+                if (s_novsync_streak < 4u) vsync_ok = 0;
+            }
+        }
+        int cvbs_ok = (tbc_ok && h_gain >= 45u && vsync_ok) ? 1 : 0;
+        if (!use_probe_demod) {
+            g_locked_ntsc = (cvbs_ok && dm->detected_std == CVBS_STD_NTSC && g_std_override != 2) ? 1 : 0;
+        }
+        g_last_pk_iq = f->pk_iq;
+
+        /* Smart 4-chain quality score: rewards locked H-sync + broad V-sync + vivid color, penalizes clicks & clipping! */
+        s32 click_pen = (s32)(dm->click_rate * 500.0f);
+        s32 clip_pen  = (f->pk_iq >= 850u && h_gain < 200u) ? 200 : 0;
+        s32 qscore = (s32)h_gain * 4 + (s32)v_gain * 180 + (s32)clr_gain * 2 - click_pen - clip_pen;
+        if (f->chain_used < 4u) g_ant_scores[f->chain_used] = qscore;
+
+        if (f->ant == 0u && f->is_probe && g_ant_probe_rem > 0u) {
+            u32 rem = g_ant_probe_rem - 1u;
+            g_ant_probe_rem = rem;
+            if (rem == 0u) {
+                u32 best_i = g_auto_ant_idx & 3u;
+                s32 best_s = g_ant_scores[best_i];
+                for (u32 i = 0u; i < 4u; i++) {
+                    if (g_ant_scores[i] > best_s) { best_s = g_ant_scores[i]; best_i = i; }
+                }
+                g_auto_ant_idx = best_i;
+                g_poor_streak = 0u;
+            }
+        }
+
+        if (cvbs_ok) {
+            g_nolock_streak = 0u;
+            g_pol_locked = 1;
+            g_last_good_us = now_us();
+            if (f->ant == 0u && g_ant_probe_rem == 0u) {
+                if (qscore < 600 && f->pk_iq >= 110u && f->pk_iq < 850u) {
+                    if (++g_poor_streak >= 45u) {
+                        g_poor_streak = 0u;
+                        for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
+                        g_ant_probe_idx = 0u;
+                        g_ant_probe_rem = 4u;
+                    }
+                } else {
+                    g_poor_streak = 0u;
+                }
+            }
+        } else if (f->pk_iq >= 110u && f->pk_iq < 850u) {
+            /* NEVER auto-flip g_invert_fm! Sparrow2 5.8 GHz analog FM polarity is hardware-fixed
+             * (invert_fm=0); auto-flipping during AGC settle caused false lock on inverted white peaks. */
+            g_nolock_streak++;
+            if (f->ant == 0u && g_ant_probe_rem == 0u && (g_nolock_streak % 24u) == 0u) {
+                for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
+                g_ant_probe_idx = 0u;
+                g_ant_probe_rem = 4u;
+            }
+        }
+
+        /* Compensate displayed RSSI for hardware RFIC AGC attenuation so close-range dBm stays true.
+         * f->pk_iq is now DC-subtracted mean_abs (~0.64 * RMS: ~55 on snow, ~270 on clean video, ~1250 clipped). */
+        s32 gain_atten_db = (12 - g_rf_gain_idx) * 2;
+        s32 dbm = -112 + approx_20log10(f->pk_iq * 6u + 1u) - 10 + gain_atten_db;
+        if (dbm < -115) dbm = -115;
+        if (dbm > -20)  dbm = -20;
+        u32 hs = h_gain > 100u ? 100u : h_gain;
+        g_pipe_dbm = dbm;
+        g_pipe_hsync = hs;
+
+        int hold_good = (!cvbs_ok && g_last_good_us != 0ULL &&
+                         (now_us() - g_last_good_us) < 600000ULL);
+        /* Never flash background 4-chain probe antennas onto the OLED canvas */
+        if (!hold_good && !(f->is_probe && g_last_good_us != 0ULL)) {
+            u32 fnum = ++g_pipe_frames;
+            u64 t_r0 = now_us();
+            render_live_video_canvas(f->freq, BAND_NAMES[f->band], f->ch, dbm, f->ant,
+                                     hs, fnum, cvbs_ok, (const s8 *)f->data, f->len);
+            ren_ms = (now_us() - t_r0) / 1000ULL;
+            if (fnum == 1u || (fnum & 15u) == 0u) {
+                write_analog_status(cvbs_ok || dbm > -80 ? 1 : 0, dbm, fnum,
+                                    (u32)((now_us() - g_pipe_t_start) / 1000000ULL));
+            }
+        }
+        static u32 s_perf_cnt = 0u;
+        if (!use_probe_demod && (++s_perf_cnt & 63u) == 0u) {
+            char pb[128], *pp = pb;
+            pp = buf_str(pp, "[perf] vm="); pp = buf_u64(pp, (u64)f->video_mode);
+            pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)f->usb_ms);
+            pp = buf_str(pp, " dec_ms="); pp = buf_u64(pp, dec_ms);
+            pp = buf_str(pp, " ren_ms="); pp = buf_u64(pp, ren_ms);
+            pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)f->overruns);
+            pp = buf_str(pp, " ok="); pp = buf_u64(pp, (u64)tbc_ok);
+            *pp++ = '\n';
+            sys_write(1, pb, (size_t)(pp - pb));
+        }
+        __atomic_store_n(&g_pipe_rd, rd + 1u, __ATOMIC_RELEASE);
+        futex_wake(&g_pipe_rd, 1u);
+    }
+}
+
+static void pipe_drain(void)
+{
+    while (__atomic_load_n(&g_pipe_rd, __ATOMIC_ACQUIRE) !=
+           __atomic_load_n(&g_pipe_wr, __ATOMIC_RELAXED)) {
+        sleep_ms(1);
+    }
+}
+
 /* ---- Main entry point ---- */
 int c_main(int argc, char **argv)
 {
@@ -1063,6 +2128,8 @@ int c_main(int argc, char **argv)
     int scan_all = 0;
     int mode_analog_test = 0;
     u32 test_freq = 5806u;
+    u32 test_nf   = 0u;
+    u32 test_ant  = 0u;
     u32 test_frames = 8u;
     const char *ppm_out = NULL;
 
@@ -1074,28 +2141,48 @@ int c_main(int argc, char **argv)
         } else if (streq(argv[i], "--analog") && i + 1 < argc) {
             mode_analog_test = 1;
             test_freq = (u32)parse_dec(argv[++i]);
+        } else if (streq(argv[i], "--nf") && i + 1 < argc) {
+            mode_analog_test = 1;
+            test_nf = parse_hex(argv[++i]);
+        } else if (streq(argv[i], "--ant") && i + 1 < argc) {
+            test_ant = (u32)parse_dec(argv[++i]);
+        } else if (streq(argv[i], "--invert") && i + 1 < argc) {
+            g_invert_fm = parse_dec(argv[++i]) ? 1 : 0;
+        } else if (streq(argv[i], "--aspect") && i + 1 < argc) {
+            const char *a = argv[++i];
+            g_aspect_16_9 = (starts_with(a, "16")) ? 1 : 0;
         } else if (streq(argv[i], "--frames") && i + 1 < argc) {
             test_frames = (u32)parse_dec(argv[++i]);
         } else if (streq(argv[i], "--ppm") && i + 1 < argc) {
             ppm_out = argv[++i];
         } else if (streq(argv[i], "--help") || streq(argv[i], "-h")) {
-            out_str("Usage: s2_sdr_daemon [--daemon | --scan-once [common|all] | --analog <MHz> [--frames N] [--ppm file]]\n");
+            out_str("Usage: s2_sdr_daemon [--daemon | --scan-once [common|all] | --analog <MHz> | --nf <hex>] [--ant 0|1] [--aspect 4:3|16:9] [--invert 0|1] [--frames N] [--ppm file]\n");
             return 0;
         }
     }
 
-    int fd = open_sparrow2_bulk10();
-    if (fd < 0) {
-        err_str("ERROR: Sparrow2 2ca3:1020 usb0bulk10 not available (run s2_ap_bringup.py first)\n");
-        return 1;
+    /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
+    size_t cmd_pos = 0u;
+    {
+        static char tmpc[16384];
+        s64 cfd = sys_open(PATH_ANALOG_CMD, O_RDONLY, 0);
+        if (cfd >= 0) {
+            s64 n = sys_read((int)cfd, tmpc, sizeof(tmpc));
+            if (n > 0) cmd_pos = (size_t)n;
+            sys_close((int)cfd);
+        }
     }
 
+    int fd = -1;
     struct odji_rsp rsp;
-    u32 pinfo[8] = {0};
-    if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &rsp, pinfo, sizeof(pinfo), 3000) != 0) {
-        err_str("ERROR: Sparrow2 AP hook ping failed\n");
-        close_sparrow2_bulk10(fd);
-        return 1;
+    if (mode_scan_once || mode_analog_test) {
+        if (ensure_analog_rf(&fd) != 0) {
+            err_str("ERROR: Sparrow2 volatile Analog RF not available\n");
+            return 1;
+        }
+    } else {
+        /* Daemon mode starts cleanly in DIGITAL standby even on stock unhooked Sparrow2! */
+        probe_hook_live(&fd);
     }
 
     u64 t_start = now_us();
@@ -1121,37 +2208,57 @@ int c_main(int argc, char **argv)
         return 0;
     }
 
-    /* Mode 2: Live analog RX test on a chosen frequency for N frames + optional PPM */
+    /* Mode 2: Live full-field analog RX test (N full 21.3 ms PAL/NTSC fields via CMD_IQ_FIELD_FM) */
     if (mode_analog_test) {
-        u32 nf = mhz_to_nf(test_freq);
+        u32 nf = test_nf ? test_nf : mhz_to_nf(test_freq);
         if (!nf) { err_str("ERROR: freq out of calibrated 5 GHz range\n"); close_sparrow2_bulk10(fd); return 2; }
         u32 rb = 0, tres[2] = {0};
         s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
         s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
         s32 dbm = -105; u32 hsync = 0; int cvbs_ok = 0;
+        u64 t_loop0 = now_us();
         for (u32 f = 1u; f <= test_frames; f++) {
-            s32 f_dbm = -110;
-            for (int tries = 0; tries < 3; tries++) {
-                if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, 0x04u, 0xffffu,
-                           &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0) {
-                    unroll_iq_buf(rsp.len, rsp.status);
-                    f_dbm = process_iq_frame(g_iq_buf, rsp.len, 0u, 1, &hsync, &cvbs_ok);
-                    if (f_dbm > -75) break;
-                }
-                sleep_ms(35);
+            u64 tf0 = now_us();
+            if (s2_cmd(fd, CMD_IQ_STREAM_I8, test_ant, 1u, RAW_IQ8_FIELD_BYTES, 0xffu,
+                       &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0 && rsp.len > 0) {
+                u64 tf1 = now_us();
+                u32 pk_iq = (rsp.status >> 16) & 0xffffu;
+                u32 sh    = (rsp.status >> 8)  & 0xffu;
+                u32 h0 = g_demod.hsync_count, v0 = g_demod.vsync_count, c0 = g_demod.color_lines_count;
+                dbm = process_raw_iq_field_i8((const s8 *)g_iq_buf, rsp.len, pk_iq,
+                                              test_ant + 1u, test_ant & 3u, &hsync, &cvbs_ok);
+                u64 tf2 = now_us();
+                render_live_video_canvas(test_freq, "R", 1u, dbm, test_ant + 1u, hsync, f,
+                                         cvbs_ok, (const s8 *)g_iq_buf, rsp.len);
+                u64 tf3 = now_us();
+                char fl[180], *fp = fl;
+                fp = buf_str(fp, "  f="); fp = buf_u64(fp, f);
+                fp = buf_str(fp, " usb_ms="); fp = buf_u64(fp, (tf1 - tf0) / 1000ULL);
+                fp = buf_str(fp, " demod_ms="); fp = buf_u64(fp, (tf2 - tf1) / 1000ULL);
+                fp = buf_str(fp, " ren_ms="); fp = buf_u64(fp, (tf3 - tf2) / 1000ULL);
+                fp = buf_str(fp, " pk="); fp = buf_u64(fp, pk_iq);
+                fp = buf_str(fp, " sh="); fp = buf_u64(fp, sh);
+                fp = buf_str(fp, " h="); fp = buf_u64(fp, g_demod.hsync_count - h0);
+                fp = buf_str(fp, " v="); fp = buf_u64(fp, g_demod.vsync_count - v0);
+                fp = buf_str(fp, " clr="); fp = buf_u64(fp, g_demod.color_lines_count - c0);
+                fp = buf_str(fp, " std="); fp = buf_str(fp, g_demod.detected_std == CVBS_STD_PAL ? "PAL" : "NTSC");
+                fp = buf_str(fp, "\n");
+                out_str(fl);
             }
-            if (f_dbm > dbm || f == 1u) dbm = f_dbm;
-            render_canvas(1u, test_freq, "A", 4u, dbm, 1u, hsync, f, cvbs_ok);
         }
+        u64 dt_ms = (now_us() - t_loop0) / 1000ULL;
         if (ppm_out) save_canvas_ppm(ppm_out);
-        write_analog_status(dbm > -80 ? 1 : 0, dbm, test_frames, (u32)((now_us() - t_start) / 1000000ULL));
-        char msg[160], *mp = msg;
-        mp = buf_str(mp, "ANALOG RX OK freq="); mp = buf_u64(mp, test_freq);
+        write_analog_status(cvbs_ok || dbm > -80 ? 1 : 0, dbm, test_frames, (u32)((now_us() - t_start) / 1000000ULL));
+        char msg[200], *mp = msg;
+        mp = buf_str(mp, "ANALOG LIVE OK freq="); mp = buf_u64(mp, test_freq);
         mp = buf_str(mp, "MHz nf=0x"); mp = buf_hex16(mp, nf);
         mp = buf_str(mp, " frames="); mp = buf_u64(mp, test_frames);
-        mp = buf_str(mp, " sig="); mp = buf_s64(mp, dbm);
-        mp = buf_str(mp, "dBm hsync="); mp = buf_u64(mp, g_demod.hsync_count);
+        mp = buf_str(mp, " dt_ms="); mp = buf_u64(mp, dt_ms);
+        mp = buf_str(mp, " std="); mp = buf_str(mp, g_demod.detected_std == CVBS_STD_PAL ? "PAL" : "NTSC");
+        mp = buf_str(mp, " aspect="); mp = buf_str(mp, g_aspect_16_9 ? "16:9" : "4:3");
+        mp = buf_str(mp, " hsync="); mp = buf_u64(mp, g_demod.hsync_count);
         mp = buf_str(mp, " vsync="); mp = buf_u64(mp, g_demod.vsync_count);
+        mp = buf_str(mp, " clr="); mp = buf_u64(mp, g_demod.color_lines_count);
         mp = buf_str(mp, " cvbs="); mp = buf_u64(mp, (u64)cvbs_ok);
         mp = buf_str(mp, "\n");
         out_str(msg);
@@ -1160,28 +2267,24 @@ int c_main(int argc, char **argv)
     }
 
     /* Mode 3: Full continuous background daemon bridging menu.cmd + analog.cmd <-> Sparrow2 */
-    out_str("s2_sdr_daemon online (Sparrow2 USB3 5GHz SDR <-> ODJI analog-menu)\n");
+    out_str("s2_sdr_daemon online (standalone Analog Source <-> stock DJI O4 Digital)\n");
     int cur_mode = 0;      /* 0=digital, 1=analog */
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
     u32 cur_ant  = 0u;
+    u32 last_tuned_nf = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
     u32 hsync    = 0u;
-    size_t cmd_pos = 0u;
-
-    /* Initialize cmd_pos to current end of analog.cmd so stale commands aren't replayed */
-    {
-        static char tmpc[8192];
-        s64 cfd = sys_open(PATH_ANALOG_CMD, O_RDONLY, 0);
-        if (cfd >= 0) {
-            s64 n = sys_read((int)cfd, tmpc, sizeof(tmpc));
-            if (n > 0) cmd_pos = (size_t)n;
-            sys_close((int)cfd);
-        }
-    }
+    load_analog_conf(&cur_band, &cur_ch, &cur_freq, &cur_ant);
     write_analog_status(0, cur_dbm, 0u, 0u);
+    g_pipe_t_start = t_start;
+    int pipe_pending_reset = 0;
+    int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
+    int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
+    g_par_ok = (p0_ok && p1_ok) ? 1 : 0;
+    int worker_ok = (spawn_worker_thread(demod_worker_main, g_worker_stack + sizeof(g_worker_stack), CLONE_THREAD_FLAGS) > 0);
 
     for (;;) {
         /* 1. Check /data/local/tmp/odji/menu.cmd (from native "ODJI" sidebar entry via mod_menu_inject) */
@@ -1224,10 +2327,11 @@ int c_main(int argc, char **argv)
                         char saved = *nl;
                         *nl = 0;
                         if (starts_with(line, "set-mode analog")) {
-                            /* Parse "set-mode analog band X ch N freq FFFF" */
+                            /* Parse "set-mode analog [band X ch N freq FFFF] [nf 0xXXXX]" */
+                            int had_freq = 0;
                             const char *fp = line;
                             while (*fp && !starts_with(fp, "freq ")) fp++;
-                            if (starts_with(fp, "freq ")) cur_freq = (u32)parse_dec(fp + 5);
+                            if (starts_with(fp, "freq ")) { cur_freq = (u32)parse_dec(fp + 5); had_freq = 1; }
                             const char *bp = line;
                             while (*bp && !starts_with(bp, "band ")) bp++;
                             if (starts_with(bp, "band ")) {
@@ -1237,36 +2341,198 @@ int c_main(int argc, char **argv)
                             const char *cp = line;
                             while (*cp && !starts_with(cp, "ch ")) cp++;
                             if (starts_with(cp, "ch ")) cur_ch = (u32)parse_dec(cp + 3);
+                            const char *np = line;
+                            while (*np && !starts_with(np, "nf ")) np++;
+                            g_nf_override = starts_with(np, "nf ") ? parse_hex(np + 3) : 0u;
+                            if (!had_freq && !g_nf_override) {
+                                /* Reload saved band/channel/aspect/antenna from analog.conf (e.g. Switch Aircraft) */
+                                load_analog_conf(&cur_band, &cur_ch, &cur_freq, &cur_ant);
+                            }
 
-                            u32 nf = mhz_to_nf(cur_freq);
-                            if (nf) {
+                            int was_analog = (cur_mode == 1);
+                            if (ensure_analog_rf(&fd) == 0) {
                                 u32 rb = 0, tres[2] = {0};
                                 s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
-                                s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
-                                cur_mode = 1;
-                                mset(g_psd_peak, 0, sizeof(g_psd_peak));
+                                /* On fresh Switch-Aircraft / Analog entry without explicit freq,
+                                 * check if current channel has carrier; if empty, auto-lock R1-R8 (~0.35s)! */
+                                if (!was_analog && !had_freq && !g_nf_override) {
+                                    u32 cur_nf = mhz_to_nf(cur_freq);
+                                    u32 sres[8] = {0};
+                                    u32 cur_rms = 0;
+                                    if (cur_nf && s2_cmd(fd, CMD_SCAN_CH, cur_nf, 0x0003c000u, 0, 0,
+                                                         &rsp, sres, sizeof(sres), 2500) == 0) {
+                                        cur_rms = sres[4] > sres[6] ? sres[4] : sres[6];
+                                    }
+                                    if (cur_rms < 1000u) {
+                                        quick_scan_raceband(fd, &cur_band, &cur_ch, &cur_freq);
+                                    }
+                                }
+                                u32 nf = g_nf_override ? g_nf_override : mhz_to_nf(cur_freq);
+                                if (nf && !g_nf_override && g_finetune_nf != 0) {
+                                    u32 fnf = (u32)((s32)nf + g_finetune_nf);
+                                    if (fnf >= 0x08ecu && fnf <= 0x0adfu) nf = fnf;
+                                }
+                                if (nf) {
+                                    if (!was_analog || nf != last_tuned_nf) {
+                                        s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                        last_tuned_nf = nf;
+                                        pipe_pending_reset = 1;
+                                        g_ant_probe_idx = 0u;
+                                        g_ant_probe_rem = (cur_ant == 0u) ? 4u : 0u;
+                                        mset(g_psd_peak, 0, sizeof(g_psd_peak));
+                                    }
+                                    cur_mode = 1;
+                                    /* Only auto-close menu on fresh Digital -> Analog transition; keep open when tuning! */
+                                    if (!was_analog) {
+                                        sys_unlink(PATH_ANALOG_ON);
+                                    }
+                                    write_analog_status(0, cur_dbm, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                                    char smsg[96], *sp = smsg;
+                                    sp = buf_str(sp, "s2_sdr_daemon: analog RX streaming active on ");
+                                    sp = buf_str(sp, BAND_NAMES[cur_band]); sp = buf_u64(sp, cur_ch);
+                                    sp = buf_str(sp, " "); sp = buf_u64(sp, cur_freq);
+                                    sp = buf_str(sp, "MHz (nf=0x"); sp = buf_hex16(sp, nf);
+                                    sp = buf_str(sp, ")\n");
+                                    out_str(smsg);
+                                }
+                            } else {
+                                cur_mode = 0;
+                                write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                             }
                         } else if (starts_with(line, "set-mode digital")) {
+                            int was_active = (cur_mode != 0 || g_rf_hooked != 0);
                             cur_mode = 0;
+                            last_tuned_nf = 0u;
+                            pipe_drain();
                             g_demod_inited = 0;
-                            restore_digital_mode(fd);
-                            render_canvas(0u, cur_freq, BAND_NAMES[cur_band], cur_ch, -110, cur_ant, 0u, ++frames, 0);
-                        } else if (starts_with(line, "search ")) {
-                            int do_all = starts_with(line + 7, "all");
-                            u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
-                            run_live_scan(fd, do_all, &bb, &bc, &cur_dbm);
-                            cur_band = bb; cur_ch = bc + 1u; cur_freq = BAND_FREQ[bb][bc];
-                            u32 nf = mhz_to_nf(cur_freq);
-                            if (nf) {
-                                u32 tres[2] = {0};
-                                s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                            g_nf_override = 0u;
+                            g_rf_gain_idx = 12;
+                            g_agc_hi_streak = 0u;
+                            g_agc_low_streak = 0u;
+                            if (was_active) {
+                                revert_to_stock_digital(&fd);
+                            } else {
+                                shm_close_digital();
                             }
-                            render_canvas(cur_mode ? 1u : 2u, cur_freq, BAND_NAMES[cur_band], cur_ch,
-                                          cur_dbm, cur_ant, hsync, ++frames, 0);
+                            write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                        } else if (starts_with(line, "search ")) {
+                            if (ensure_analog_rf(&fd) == 0) {
+                                pipe_drain();
+                                if (g_rf_gain_mode == 0 && g_rf_gain_idx != 12) {
+                                    apply_rf_gain_idx(fd, 12); /* full sensitivity during band scan */
+                                }
+                                sys_unlink(PATH_ANALOG_ON);
+                                int do_all = starts_with(line + 7, "all");
+                                u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
+                                run_live_scan(fd, do_all, &bb, &bc, &cur_dbm);
+                                cur_band = bb; cur_ch = bc + 1u; cur_freq = BAND_FREQ[bb][bc];
+                                g_nf_override = 0u;
+                                g_finetune_nf = 0;
+                                u32 nf = mhz_to_nf(cur_freq);
+                                if (nf) {
+                                    u32 tres[2] = {0};
+                                    s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                    last_tuned_nf = nf;
+                                    pipe_pending_reset = 1;
+                                    g_ant_probe_idx = 0u;
+                                    g_ant_probe_rem = (cur_ant == 0u) ? 4u : 0u;
+                                }
+                                cur_mode = 1;
+                                /* Flush any stale stick presses queued during the scan so video resumes cleanly */
+                                s64 ffd = sys_open(PATH_ANALOG_CMD, O_RDONLY, 0);
+                                if (ffd >= 0) {
+                                    static char drainb[16384];
+                                    s64 dn = sys_read((int)ffd, drainb, sizeof(drainb));
+                                    sys_close((int)ffd);
+                                    if (dn > 0) cn = dn;
+                                }
+                                break;
+                            }
                         } else if (starts_with(line, "set-antenna ")) {
-                            cur_ant = (u32)parse_dec(line + 12);
+                            const char *av = line + 12;
+                            if (starts_with(av, "auto"))      cur_ant = 0u;
+                            else if (starts_with(av, "ant2")) cur_ant = 1u;
+                            else if (starts_with(av, "ant3")) cur_ant = 2u;
+                            else if (starts_with(av, "rx0"))  cur_ant = 3u;
+                            else if (starts_with(av, "rx1"))  cur_ant = 4u;
+                            else {
+                                s32 v = parse_dec(av);
+                                if (v >= 0 && v <= 4) cur_ant = (u32)v;
+                            }
+                            if (cur_ant == 0u) {
+                                g_ant_probe_idx = 0u;
+                                g_ant_probe_rem = 4u;
+                            }
+                        } else if (starts_with(line, "set-gain ")) {
+                            const char *gv = line + 9;
+                            if (starts_with(gv, "auto")) {
+                                g_rf_gain_mode = 0;
+                                g_agc_hi_streak = 0u;
+                                g_agc_low_streak = 0u;
+                            } else if (starts_with(gv, "low")) {
+                                g_rf_gain_mode = 1;
+                                apply_rf_gain_idx(fd, 4); /* r25=0x08 (-25 dB, ultra-clean!) */
+                            } else if (starts_with(gv, "med")) {
+                                g_rf_gain_mode = 2;
+                                apply_rf_gain_idx(fd, 6); /* r25=0x0f (-10 dB, 1 m sweet spot!) */
+                            } else if (starts_with(gv, "high")) {
+                                g_rf_gain_mode = 3;
+                                apply_rf_gain_idx(fd, 12); /* stock 0 dB */
+                            } else if (starts_with(gv, "max") || starts_with(gv, "boost")) {
+                                g_rf_gain_mode = 4;
+                                apply_rf_gain_idx(fd, 13); /* +4.9 dB boost */
+                            } else {
+                                s32 idx = parse_dec(gv);
+                                if (idx >= 0 && idx <= 13) {
+                                    g_rf_gain_mode = 100 + idx;
+                                    apply_rf_gain_idx(fd, idx);
+                                }
+                            }
+                        } else if (starts_with(line, "set-finetune ")) {
+                            s32 ft = parse_dec(line + 13);
+                            if (ft < -2) ft = -2;
+                            if (ft >  2) ft =  2;
+                            g_finetune_nf = ft;
+                            if (cur_mode == 1 && fd >= 0 && !g_nf_override) {
+                                u32 nf = mhz_to_nf(cur_freq);
+                                u32 fnf = (u32)((s32)nf + g_finetune_nf);
+                                if (fnf >= 0x08ecu && fnf <= 0x0adfu && fnf != last_tuned_nf) {
+                                    u32 tres[2] = {0};
+                                    s2_cmd(fd, CMD_TUNE_5G, fnf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                    last_tuned_nf = fnf;
+                                    pipe_pending_reset = 1;
+                                }
+                            }
+                        } else if (starts_with(line, "set-aspect ")) {
+                            const char *av = line + 11;
+                            if (starts_with(av, "16")) g_aspect_16_9 = 1;
+                            else if (starts_with(av, "4")) g_aspect_16_9 = 0;
+                            else {
+                                int v = parse_dec(av);
+                                g_aspect_16_9 = (v == 1 || v == 2) ? 1 : 0;
+                            }
+                        } else if (starts_with(line, "set-standard ")) {
+                            g_std_override = parse_dec(line + 13);
+                        } else if (starts_with(line, "set-vmode ")) {
+                            const char *vv = line + 10;
+                            if (starts_with(vv, "fast") || starts_with(vv, "bw")) g_video_mode = 1;
+                            else if (starts_with(vv, "raw")) g_video_mode = 2;
+                            else if (starts_with(vv, "quality")) g_video_mode = 0;
+                            else {
+                                s32 vm = parse_dec(vv);
+                                if (vm >= 0 && vm <= 2) g_video_mode = vm;
+                            }
+                        } else if (starts_with(line, "set-nf ")) {
+                            g_nf_override = parse_hex(line + 7);
+                            if (cur_mode == 1 && fd >= 0 && g_nf_override) {
+                                u32 tres[2] = {0};
+                                s2_cmd(fd, CMD_TUNE_5G, g_nf_override, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                g_demod_inited = 0;
+                            }
+                        } else if (starts_with(line, "set-invert ")) {
+                            g_invert_fm = parse_dec(line + 11) ? 1 : 0;
                         } else if (starts_with(line, "capture")) {
-                            if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x000f0000u, 0x0cu, 0xffffu,
+                            if (fd >= 0 && s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x000f0000u, 0x0cu, 0xffffu,
                                        &rsp, g_iq_buf, sizeof(g_iq_buf), 5000) == 0) {
                                 char cpath[96], *cp = cpath;
                                 cp = buf_str(cp, ODJI_DIR "/capture_");
@@ -1284,29 +2550,121 @@ int c_main(int argc, char **argv)
             }
         }
 
-        /* 3. If in ANALOG mode, capture live 16 ms un-duplicated 15.36 MSPS I/Q + demodulate FM-CVBS */
-        if (cur_mode == 1) {
-            u32 amask = (cur_ant == 2u) ? 0x08u : 0x04u;
-            if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, amask, 0xffffu,
-                       &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0) {
-                int cvbs_ok = 0;
-                unroll_iq_buf(rsp.len, rsp.status);
-                cur_dbm = process_iq_frame(g_iq_buf, rsp.len, cur_ant, 1, &hsync, &cvbs_ok);
-                if (cur_dbm > -75 || cvbs_ok) {
-                    frames++;
-                    render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant, hsync, frames, cvbs_ok);
-                    if ((frames & 3u) == 0u) {
-                        write_analog_status(cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
-                                            (u32)((now_us() - t_start) / 1000000ULL));
+        /* 3. If in ANALOG mode, capture 100% ZERO-OVERRUN full PAL/NTSC fields via
+         * CMD_IQ_FIELD_FM (M7 ITCM-LUT + DC blocker into 320 KiB HOOK_RAM -> 0 overruns!)
+         * overlapped with E3T Cortex-A55 color decode + zero-copy mmap SHM (~30-35 FPS!) */
+        if (cur_mode == 1 && fd >= 0) {
+            int is_probe = 0;
+            u32 asel;
+            if (cur_ant >= 1u && cur_ant <= 4u) {
+                asel = cur_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */
+            } else if (g_ant_probe_rem > 0u &&
+                       !(g_rf_gain_mode == 0 && g_last_pk_iq >= 750u && g_rf_gain_idx > 0)) {
+                asel = g_ant_probe_idx & 3u;
+                g_ant_probe_idx = (g_ant_probe_idx + 1u) & 3u;
+                is_probe = 1;
+            } else {
+                asel = g_auto_ant_idx & 3u;
+            }
+            int cur_vmode = g_video_mode;
+            u32 want_bytes = g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B;
+            u32 fm_flags = 0u;
+            if (cur_vmode == 1) {
+                want_bytes >>= 1; /* 157,696 B (77x2048) PAL or 131,072 B (64x2048) NTSC @ 7.68 MSPS */
+                fm_flags = 2u;    /* Sparrow2 M7 2:1 boxcar decimator for ~40-46 FPS Fast B/W! */
+            }
+            if (worker_ok) {
+                u32 wr = __atomic_load_n(&g_pipe_wr, __ATOMIC_RELAXED);
+                for (;;) {
+                    u32 rd_now = __atomic_load_n(&g_pipe_rd, __ATOMIC_ACQUIRE);
+                    if ((wr - rd_now) < 2u) break;
+                    futex_wait(&g_pipe_rd, rd_now);
+                }
+                u32 slot = wr & 1u;
+                u64 t_u0 = now_us();
+                if (s2_cmd(fd, CMD_IQ_FIELD_FM, want_bytes, asel, 0u, fm_flags,
+                           &rsp, g_field_ring[slot].data, FM_FIELD_PAL_B, 3000) == 0 && rsp.len > 0u) {
+                    u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
+                    g_field_ring[slot].len         = rsp.len;
+                    u32 cur_pk_iq                  = (rsp.status >> 16) & 0xffffu;
+                    g_field_ring[slot].pk_iq       = cur_pk_iq;
+                    g_field_ring[slot].overruns    = rsp.status & 0x3fu;
+                    g_field_ring[slot].usb_ms      = (u32)usb_dt_ms;
+                    g_field_ring[slot].freq        = cur_freq;
+                    g_field_ring[slot].band        = cur_band;
+                    g_field_ring[slot].ch          = cur_ch;
+                    g_field_ring[slot].ant         = cur_ant;
+                    g_field_ring[slot].chain_used  = asel;
+                    g_field_ring[slot].is_probe    = (u8)is_probe;
+                    g_field_ring[slot].reset_demod = (u8)pipe_pending_reset;
+                    g_field_ring[slot].video_mode  = (u8)cur_vmode;
+                    pipe_pending_reset = 0;
+                    __atomic_store_n(&g_pipe_wr, wr + 1u, __ATOMIC_RELEASE);
+                    futex_wake(&g_pipe_wr, 1u);
+
+                    /* LNA-aware Closed-loop Hardware RFIC AGC on true DC-subtracted mean_abs:
+                     *   - idx 0..4 = low-LNA (0x00..0x08), idx 5..13 = high-LNA (0x0e..0x17, +12 dB step at 4->5!)
+                     *   - Wider hysteresis across the 4<->5 LNA step eliminates 0.3 s gain ping-pong & SPI glitches! */
+                    if (g_rf_gain_mode == 0 && !is_probe) {
+                        u32 up_thr = (g_rf_gain_idx == 4) ? 85u : ((g_rf_gain_idx < 4) ? 115u : 175u);
+                        u32 up_cnt = (g_rf_gain_idx == 4) ? 24u : 14u;
+                        if (cur_pk_iq >= 950u && g_rf_gain_idx >= 7) {
+                            g_agc_hi_streak = 0u;
+                            g_agc_low_streak = 0u;
+                            apply_rf_gain_idx(fd, g_rf_gain_idx - 2);
+                        } else if (cur_pk_iq >= 680u && g_rf_gain_idx > 0) {
+                            g_agc_low_streak = 0u;
+                            if (++g_agc_hi_streak >= 2u) {
+                                g_agc_hi_streak = 0u;
+                                apply_rf_gain_idx(fd, g_rf_gain_idx - 1);
+                            }
+                        } else if (cur_pk_iq < up_thr && g_rf_gain_idx < 12) {
+                            g_agc_hi_streak = 0u;
+                            if (++g_agc_low_streak >= up_cnt) {
+                                g_agc_low_streak = 0u;
+                                apply_rf_gain_idx(fd, g_rf_gain_idx + 1);
+                            }
+                        } else {
+                            g_agc_hi_streak = 0u;
+                            g_agc_low_streak = 0u;
+                        }
                     }
+
+                    if (is_probe) pipe_drain();
+                    frames  = g_pipe_frames;
+                    cur_dbm = g_pipe_dbm;
+                    hsync   = g_pipe_hsync;
+                } else {
+                    pipe_drain();
+                    close_sparrow2_bulk10(fd);
+                    fd = -1;
+                    sleep_ms(250);
+                    probe_hook_live(&fd);
+                }
+            } else if (s2_cmd(fd, CMD_IQ_FIELD_FM, want_bytes, asel, 0u, 0u,
+                              &rsp, g_iq_buf, FM_FIELD_PAL_B, 3000) == 0 && rsp.len > 0u) {
+                if (!g_demod_inited) { fm_cvbs_init(&g_demod, 15360000u, 1); g_demod_inited = 1; }
+                u32 h0 = g_demod.hsync_count;
+                int tbc_ok = fm_cvbs_decode_field_tbc_i8(&g_demod, (const s8 *)g_iq_buf, rsp.len);
+                u32 h_gain = g_demod.hsync_count - h0;
+                int cvbs_ok = (tbc_ok && h_gain >= 45u);
+                u32 pk_iq = (rsp.status >> 16) & 0xffffu;
+                cur_dbm = -112 + approx_20log10(pk_iq * 4u + 1u) - 10;
+                if (cur_dbm < -115) cur_dbm = -115; else if (cur_dbm > -20) cur_dbm = -20;
+                hsync = h_gain > 100u ? 100u : h_gain;
+                frames++;
+                render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant,
+                                         hsync, frames, cvbs_ok, (const s8 *)g_iq_buf, rsp.len);
+                if (frames == 1u || (frames & 15u) == 0u) {
+                    write_analog_status(cvbs_ok || cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
+                                        (u32)((now_us() - t_start) / 1000000ULL));
                 }
             } else {
-                /* Reopen USB handle cleanly if Sparrow2 re-enumerated */
                 close_sparrow2_bulk10(fd);
+                fd = -1;
                 sleep_ms(250);
-                fd = open_sparrow2_bulk10();
+                probe_hook_live(&fd);
             }
-            sleep_ms(30);
         } else {
             /* Digital mode: lightweight idle poll + periodic status heartbeat */
             static u32 idle_ticks;

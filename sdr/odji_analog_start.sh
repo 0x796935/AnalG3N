@@ -15,6 +15,9 @@
 # Optional env:
 #   ADB="adb -t <id>"   Select specific ADB transport
 #   SKIP_SCAN=1         Do not run initial 47-channel scan on start
+#   ODJI_ROUTE=host16   host16 | host8 | ap8 | raw
+#   ODJI_ANT=auto       auto | ant2 | ant3 | rx0 | rx1 | mimo | div
+#   ODJI_TARGET=n3      n3 | g3 (auto-detected from ro.product.device if unset)
 
 set -euo pipefail
 
@@ -121,7 +124,8 @@ for f in libodji_loader.so; do
         $ADB push "$REPO_ROOT/mods/build/$f" "/data/local/tmp/odji/$f" >/dev/null
     fi
 done
-for mod in mod_display_hook.so mod_menu_inject.so mod_analog_menu.so mod_sdr_view.so; do
+for mod in mod_display_hook.so mod_menu_inject.so mod_analog_menu.so mod_sdr_view.so \
+           mod_sounds.so mod_background.so mod_input_guard.so; do
     if [ -f "$REPO_ROOT/mods/build/$mod" ]; then
         $ADB push "$REPO_ROOT/mods/build/$mod" "/data/local/tmp/odji/mods/$mod" >/dev/null
     else
@@ -136,14 +140,21 @@ fi
 # Enable native "ODJI" sidebar entry in mod_menu_inject.so
 adb_sh "touch /data/local/tmp/odji/menu-inject-on"
 
-echo "[5/5] Starting s2_sdr_daemon on N3..."
-adb_sh '
-    pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true
-    sleep 0.2
-    nohup /data/local/tmp/s2_sdr_daemon --daemon >/data/local/tmp/odji/sdr-daemon.log 2>&1 </dev/null &
-    sleep 1
-    cat /data/local/tmp/odji/sdr-daemon.log
-'
+echo "[5/5] Starting s2_sdr_daemon..."
+TARGET="${ODJI_TARGET:-}"
+if [ -z "$TARGET" ]; then
+    if adb_sh 'getprop ro.product.device 2>/dev/null' | grep -qi 'zv902'; then
+        TARGET=g3
+    else
+        TARGET=n3
+    fi
+fi
+ROUTE="${ODJI_ROUTE:-host16}"
+ANT="${ODJI_ANT:-auto}"
+echo "       target=$TARGET route=$ROUTE antenna=$ANT"
+adb_sh 'pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true; sleep 0.2'
+adb_sh "nohup /data/local/tmp/s2_sdr_daemon --daemon --route $ROUTE --ant $ANT --target $TARGET >/data/local/tmp/odji/sdr-daemon.log 2>&1 </dev/null &"
+adb_sh 'sleep 1; cat /data/local/tmp/odji/sdr-daemon.log'
 
 if [ "${SKIP_SCAN:-0}" -eq 0 ]; then
     echo "Triggering initial 47-channel 5.8 GHz hardware scan..."
@@ -152,7 +163,13 @@ if [ "${SKIP_SCAN:-0}" -eq 0 ]; then
     adb_sh 'grep -E "^(scan_mask|temp_c|die|air_)" /data/local/tmp/odji/analog.status || true'
 fi
 
-cat <<'EOF'
+UI_PRELOAD="/data/local/tmp/odji/libodji_loader.so"
+for mod in mod_display_hook.so mod_sounds.so mod_background.so mod_input_guard.so; do
+    [ -f "$REPO_ROOT/mods/build/$mod" ] && \
+        UI_PRELOAD="$UI_PRELOAD:/data/local/tmp/odji/mods/$mod"
+done
+
+cat <<EOF
 
 === ODJI Internal Sparrow2 SDR Ready ===
 Active IPC files on N3 (/data/local/tmp/odji/):
@@ -165,7 +182,7 @@ Active IPC files on N3 (/data/local/tmp/odji/):
 
 To load the UI mods inside dji_glasses (requires dji_services context, see
 findings/mods-and-ui/display-compositor-and-ui.md):
-  LD_PRELOAD=/data/local/tmp/odji/libodji_loader.so \
+  LD_PRELOAD=$UI_PRELOAD \
   ODJI_MODS_DIR=/data/local/tmp/odji/mods \
     setsid /system/bin/dji_glasses -g -f >/data/local/tmp/odji/ui.log 2>&1 &
 

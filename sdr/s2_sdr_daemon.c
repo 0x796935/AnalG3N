@@ -32,6 +32,7 @@ typedef unsigned long      size_t;
 #define NULL ((void *)0)
 
 #include "fm_cvbs_demod.h"
+#include "analog_routes.h"
 
 /* ---- Linux aarch64 syscall numbers ---- */
 #define SYS_unlinkat      35
@@ -104,6 +105,7 @@ struct linux_dirent64 {
 #define CMD_IQ_STREAM_I8     12u
 #define CMD_IQ_STREAM_RAW    13u
 #define CMD_RESTORE_DIGITAL  14u
+#define CMD_IQ_DEMOD_S8      15u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -528,6 +530,21 @@ static struct {
     u32 pixels[CANVAS_W * CANVAS_H];
 } g_canvas;
 
+/* Analog route / antenna selection (toggles exposed via analog.cmd, CLI and menu). */
+static int             g_target_g3 = 0;
+static odji_route_t    g_route = ODJI_ROUTE_HOST_I16;
+static odji_ant_mode_t g_ant_mode = ODJI_ANT_AUTO;
+static u32             g_ant_mask = 0x0cu;   /* effective hardware mask */
+static u32             g_ant_word = 0u;      /* effective lane for single-chain routes */
+static u32             g_ant_auto_mask = 0x04u;
+static u32             g_ant_auto_word = 0u;
+static u32             g_ant_scan_rms[8];    /* last AUTO scan, per probed mask */
+static u32             g_ant_scan_mask[8];   /* mask for each g_ant_scan_rms entry */
+static u32             g_ant_scan_n = 0u;
+static u32             g_demod_rate = 15360000u;
+static u32             g_last_hsync = 0u;
+static u32             g_last_cvbs = 0u;
+
 /* Tiny 5x7 ASCII bitmap font (uppercase + digits + symbols) for canvas HUD */
 static u8 font5x7_row(char c, int r)
 {
@@ -645,7 +662,8 @@ static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_n
     p = buf_str(p, band_lbl); p = buf_u64(p, ch_num);
     p = buf_str(p, " "); p = buf_u64(p, freq_mhz); p = buf_str(p, " MHZ | ");
     p = buf_s64(p, sig_db); p = buf_str(p, " DBM | ");
-    p = buf_str(p, ant_sel == 2 ? "ANT3" : (ant_sel == 1 ? "ANT2" : "AUTO"));
+    p = buf_str(p, odji_ant_label(g_ant_mode));
+    p = buf_str(p, " "); p = buf_str(p, odji_route_label(g_route));
     p = buf_str(p, " | SYNC "); p = buf_u64(p, hsync_score);
     px_text(8, 8, hud, 0xffe8f7ff);
 
@@ -761,6 +779,25 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "die=Sparrow2-USB3-5G\n");
+    p = buf_str(p, "route=");     p = buf_str(p, odji_route_name(g_route)); p = buf_str(p, "\n");
+    p = buf_str(p, "ant_mode=");  p = buf_str(p, odji_ant_name(g_ant_mode)); p = buf_str(p, "\n");
+    p = buf_str(p, "ant_mask=0x"); p = buf_hex16(p, g_ant_mask); p = buf_str(p, "\n");
+    p = buf_str(p, "ant_word=");  p = buf_u64(p, g_ant_word); p = buf_str(p, "\n");
+    p = buf_str(p, "ant_rms=");
+    for (u32 i = 0; i < g_ant_scan_n; i++) {
+        p = buf_u64(p, g_ant_scan_rms[i]);
+        if (i + 1u < g_ant_scan_n) p = buf_str(p, ";");
+    }
+    p = buf_str(p, "\n");
+    p = buf_str(p, "ant_scan=");
+    for (u32 i = 0; i < g_ant_scan_n; i++) {
+        p = buf_str(p, "0x"); p = buf_hex16(p, g_ant_scan_mask[i]);
+        p = buf_str(p, ":"); p = buf_u64(p, g_ant_scan_rms[i]);
+        if (i + 1u < g_ant_scan_n) p = buf_str(p, ";");
+    }
+    p = buf_str(p, "\n");
+    p = buf_str(p, "hsync="); p = buf_u64(p, g_last_hsync); p = buf_str(p, "\n");
+    p = buf_str(p, "cvbs="); p = buf_u64(p, g_last_cvbs); p = buf_str(p, "\n");
     p = buf_str(p, "air_model=Sparrow2-Internal-SDR\n");
     p = buf_str(p, "air_sw=s2-ap-hook-b4\n");
     p = buf_str(p, "air_hw=Sparrow2-RXDFE\n");
@@ -785,9 +822,156 @@ static void unroll_iq_buf(u32 nbytes, u32 st_reg)
     for (u32 i = 0; i < nbytes; i++) g_iq_buf[i] = rot_tmp[i];
 }
 
+/* ---- Antenna scan, route helpers and alternative demod front-ends ---- */
+
+/* RMS x10 of one lane in a 2x2 int16 capture (8 bytes per sample pair). */
+static u32 chain_rms_x10(const u8 *raw, u32 nbytes, u32 word)
+{
+    u32 npairs = nbytes / 8u;
+    if (npairs < 64u) return 0u;
+    u32 n = npairs > 8192u ? 8192u : npairs;
+    const s16 *s = (const s16 *)raw;
+    s64 si = 0, sq = 0;
+    for (u32 k = 0; k < n; k++) {
+        si += s[4u * k + word * 2u + 0u];
+        sq += s[4u * k + word * 2u + 1u];
+    }
+    s32 mi = (s32)(si / (s64)n), mq = (s32)(sq / (s64)n);
+    u64 e = 0;
+    for (u32 k = 0; k < n; k++) {
+        s32 di = (s32)s[4u * k + word * 2u + 0u] - mi;
+        s32 dq = (s32)s[4u * k + word * 2u + 1u] - mq;
+        e += (u64)(di * di + dq * dq);
+    }
+    return isqrt32((u32)((e * 100ULL) / n));
+}
+
+/* Probe each available RXDFE chain at the current frequency and return the
+ * strongest single-chain mask.  The caller then uses it as the AUTO choice. */
+static u32 ant_scan(int fd, u32 *out_word, u32 *out_rms)
+{
+    struct odji_rsp rsp;
+    u32 masks[8];
+    int n = odji_ant_scan_masks(g_target_g3, masks, 8);
+    u32 best_mask = 0u, best_rms = 0u;
+
+    u32 bw = 0u;
+    s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &bw, 4u, 3000);
+
+    g_ant_scan_n = 0u;
+    for (int i = 0; i < n; i++) {
+        if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, masks[i], 0xffffu,
+                   &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) != 0) {
+            continue;
+        }
+        u32 rms = chain_rms_x10(g_iq_buf, rsp.len, 0u);
+        u32 rms1 = chain_rms_x10(g_iq_buf, rsp.len, 1u);
+        if (rms1 > rms) rms = rms1;
+        if (g_ant_scan_n < 8u) {
+            g_ant_scan_mask[g_ant_scan_n] = masks[i];
+            g_ant_scan_rms[g_ant_scan_n++] = rms;
+        }
+        if (rms > best_rms) { best_rms = rms; best_mask = masks[i]; }
+    }
+    if (best_mask == 0u) best_mask = g_target_g3 ? 0x04u : 0x04u;
+    if (out_word) *out_word = 0u;
+    if (out_rms)  *out_rms  = best_rms;
+    return best_mask;
+}
+
+static void resolve_ant(void)
+{
+    if (g_ant_mode == ODJI_ANT_AUTO) {
+        g_ant_mask = g_ant_auto_mask;
+        g_ant_word = g_ant_auto_word;
+    } else if (g_ant_mode == ODJI_ANT_DIV) {
+        g_ant_mask = odji_ant_mask_for(ODJI_ANT_DIV, g_target_g3);
+        g_ant_word = 0u; /* per-frame selection */
+    } else {
+        g_ant_mask = odji_ant_mask_for(g_ant_mode, g_target_g3);
+        g_ant_word = odji_ant_word_for(g_ant_mode);
+    }
+}
+
+static s32 phase_rms_to_dbm(u32 rms_x10)
+{
+    s32 dbm = -112 + approx_20log10(rms_x10 + 1u) - 10;
+    if (dbm < -115) dbm = -115;
+    if (dbm > -20)  dbm = -20;
+    return dbm;
+}
+
+/* HOST8 route: int8 I/Q from CMD_IQ_STREAM_I8, demodulated on the E3T. */
+static s32 process_i8_frame(const u8 *raw, u32 nbytes, u32 *out_hsync, int *out_cvbs_ok)
+{
+    u32 npairs = nbytes / 2u;
+    if (npairs < 512u) {
+        if (out_hsync) *out_hsync = 0u;
+        if (out_cvbs_ok) *out_cvbs_ok = 0;
+        return -110;
+    }
+    const s8 *s = (const s8 *)raw;
+    u32 n = npairs > 8192u ? 8192u : npairs;
+    s32 si = 0, sq = 0;
+    for (u32 k = 0; k < n; k++) { si += s[2u * k]; sq += s[2u * k + 1u]; }
+    s32 mi = si / (s32)n, mq = sq / (s32)n;
+    u64 e = 0;
+    for (u32 k = 0; k < n; k++) {
+        s32 di = (s32)s[2u * k] - mi;
+        s32 dq = (s32)s[2u * k + 1u] - mq;
+        e += (u64)(di * di + dq * dq);
+    }
+    u32 rms_x10 = isqrt32((u32)((e * 100ULL) / n));
+
+    if (!g_demod_inited || g_demod_rate != 7680000u) {
+        fm_cvbs_init(&g_demod, 7680000u, 1);
+        g_demod_inited = 1;
+        g_demod_rate = 7680000u;
+    }
+    u32 h_before = g_demod.hsync_count;
+    fm_cvbs_process_i8(&g_demod, s, npairs);
+    u32 h_gain = g_demod.hsync_count - h_before;
+    int cvbs_ok = (h_gain >= 20u || (g_demod.hsync_locked && g_demod.hsync_count >= 50u));
+    if (out_cvbs_ok) *out_cvbs_ok = cvbs_ok;
+    if (out_hsync) *out_hsync = g_demod.hsync_count > 100u ? 100u : g_demod.hsync_count;
+    for (u32 k = 0; k < 512u && 8u * k < nbytes; k++) g_fm_scope[k] = s[8u * k];
+    return phase_rms_to_dbm(rms_x10);
+}
+
+/* AP8 route: phase-difference bytes from CMD_IQ_DEMOD_S8, baseband on the E3T. */
+static s32 process_phase_frame(const u8 *raw, u32 nbytes, u32 *out_hsync, int *out_cvbs_ok)
+{
+    if (nbytes < 512u) {
+        if (out_hsync) *out_hsync = 0u;
+        if (out_cvbs_ok) *out_cvbs_ok = 0;
+        return -110;
+    }
+    const s8 *ph = (const s8 *)raw;
+    u32 n = nbytes > 8192u ? 8192u : nbytes;
+    u64 e = 0;
+    for (u32 k = 0; k < n; k++) e += (u64)((s32)ph[k] * (s32)ph[k]);
+    u32 rms_x10 = isqrt32((u32)((e * 100ULL) / n));
+
+    if (!g_demod_inited || g_demod_rate != 15360000u) {
+        fm_cvbs_init(&g_demod, 15360000u, 1);
+        g_demod_inited = 1;
+        g_demod_rate = 15360000u;
+    }
+    u32 h_before = g_demod.hsync_count;
+    fm_cvbs_process_phase_i8(&g_demod, ph, nbytes);
+    u32 h_gain = g_demod.hsync_count - h_before;
+    int cvbs_ok = (h_gain >= 20u || (g_demod.hsync_locked && g_demod.hsync_count >= 50u));
+    if (out_cvbs_ok) *out_cvbs_ok = cvbs_ok;
+    if (out_hsync) *out_hsync = g_demod.hsync_count > 100u ? 100u : g_demod.hsync_count;
+
+    /* FM baseband scope from the phase stream. */
+    for (u32 k = 0; k < 512u && (4u * k) < nbytes; k++) g_fm_scope[k] = ph[4u * k];
+    return phase_rms_to_dbm(rms_x10);
+}
+
 /* ---- Process live I/Q buffer: FFT + Waterfall + FM Discriminator + FM-CVBS Video + RSSI ---- */
-static s32 process_iq_frame(const u8 *raw, u32 nbytes, u32 ant_sel, int single_ant,
-                            u32 *out_hsync, int *out_cvbs_ok)
+static s32 process_iq_frame(const u8 *raw, u32 nbytes, int pair_capture, int force_chain,
+                            int combine, u32 *out_hsync, int *out_cvbs_ok)
 {
     u32 npairs = nbytes / 8u;
     if (npairs < 512u) {
@@ -815,32 +999,40 @@ static s32 process_iq_frame(const u8 *raw, u32 nbytes, u32 ant_sel, int single_a
     }
     u32 rms2 = isqrt32((u32)((e2 * 100ULL) / n_meas)); /* x10 */
     u32 rms3 = isqrt32((u32)((e3 * 100ULL) / n_meas));
-    u32 use_a3 = single_ant ? 0u : ((ant_sel == 2u) || (ant_sel == 0u && rms3 > rms2));
-    u32 off = use_a3 ? 2u : 0u;
+    u32 use_a3 = pair_capture ? ((force_chain == 1) || (force_chain < 0 && rms3 > rms2)) : 0u;
+    u32 off = (combine && pair_capture) ? 0u : (use_a3 ? 2u : 0u);
     s32 mi = use_a3 ? mi3 : mi2, mq = use_a3 ? mq3 : mq2;
-    u32 rms_x10 = use_a3 ? rms3 : rms2;
+    u32 rms_x10 = (combine && pair_capture) ? (rms2 > rms3 ? rms2 : rms3)
+                                            : (use_a3 ? rms3 : rms2);
 
     /* Run real-time FM-CVBS demodulator on single-antenna un-duplicated 15.36 MSPS stream */
     int cvbs_ok = 0;
-    if (single_ant && npairs <= 245760u && rms_x10 >= 800u) {
+    if (npairs <= 245760u && rms_x10 >= 800u) {
         if (!g_demod_inited) {
             fm_cvbs_init(&g_demod, 15360000u, 1);
             g_demod_inited = 1;
         }
-        s64 full_si = 0, full_sq = 0;
-        for (u32 k = 0; k < npairs; k++) {
-            full_si += s[4u * k + 0u];
-            full_sq += s[4u * k + 1u];
-        }
-        s32 fmi = (s32)(full_si / (s64)npairs);
-        s32 fmq = (s32)(full_sq / (s64)npairs);
-        for (u32 k = 0; k < npairs; k++) {
-            s32 vi = (s32)s[4u * k + 0u] - fmi;
-            s32 vq = (s32)s[4u * k + 1u] - fmq;
-            if (vi >  32767) vi =  32767; else if (vi < -32768) vi = -32768;
-            if (vq >  32767) vq =  32767; else if (vq < -32768) vq = -32768;
-            g_demod_iq[2u * k + 0u] = (s16)vi;
-            g_demod_iq[2u * k + 1u] = (s16)vq;
+        if (combine && pair_capture) {
+            int32_t dot = 0;
+            int sign = odji_combine_sign((const int16_t *)raw,
+                                         npairs > 8192u ? 8192u : npairs, &dot);
+            odji_combine_i16((const int16_t *)raw, npairs, sign, g_demod_iq);
+        } else {
+            s64 full_si = 0, full_sq = 0;
+            for (u32 k = 0; k < npairs; k++) {
+                full_si += s[4u * k + 0u];
+                full_sq += s[4u * k + 1u];
+            }
+            s32 fmi = (s32)(full_si / (s64)npairs);
+            s32 fmq = (s32)(full_sq / (s64)npairs);
+            for (u32 k = 0; k < npairs; k++) {
+                s32 vi = (s32)s[4u * k + 0u] - fmi;
+                s32 vq = (s32)s[4u * k + 1u] - fmq;
+                if (vi >  32767) vi =  32767; else if (vi < -32768) vi = -32768;
+                if (vq >  32767) vq =  32767; else if (vq < -32768) vq = -32768;
+                g_demod_iq[2u * k + 0u] = (s16)vi;
+                g_demod_iq[2u * k + 1u] = (s16)vq;
+            }
         }
         u32 h_before = g_demod.hsync_count;
         fm_cvbs_process_i16(&g_demod, g_demod_iq, npairs);
@@ -1078,11 +1270,23 @@ int c_main(int argc, char **argv)
             test_frames = (u32)parse_dec(argv[++i]);
         } else if (streq(argv[i], "--ppm") && i + 1 < argc) {
             ppm_out = argv[++i];
+        } else if (streq(argv[i], "--route") && i + 1 < argc) {
+            odji_route_t r = odji_route_parse(argv[++i]);
+            if (r < ODJI_ROUTE_COUNT) g_route = r;
+        } else if (streq(argv[i], "--ant") && i + 1 < argc) {
+            odji_ant_mode_t a = odji_ant_parse(argv[++i]);
+            if (a < ODJI_ANT_COUNT) g_ant_mode = a;
+        } else if (streq(argv[i], "--target") && i + 1 < argc) {
+            const char *t = argv[++i];
+            g_target_g3 = (t[0] == 'g' || t[0] == 'G') ? 1 : 0;
         } else if (streq(argv[i], "--help") || streq(argv[i], "-h")) {
-            out_str("Usage: s2_sdr_daemon [--daemon | --scan-once [common|all] | --analog <MHz> [--frames N] [--ppm file]]\n");
+            out_str("Usage: s2_sdr_daemon [--daemon | --scan-once [common|all] | --analog <MHz> [--frames N] [--ppm file]]\n"
+                    "       [--route host16|host8|ap8|raw] [--ant auto|ant2|ant3|rx0|rx1|mimo|div] [--target n3|g3]\n");
             return 0;
         }
     }
+
+    resolve_ant();
 
     int fd = open_sparrow2_bulk10();
     if (fd < 0) {
@@ -1112,7 +1316,8 @@ int c_main(int argc, char **argv)
         int cvbs_ok = 0;
         if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, 0x0cu, 0xffffu,
                    &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0) {
-            bdb = process_iq_frame(g_iq_buf, rsp.len, 0u, 0, &hsync, &cvbs_ok);
+            bdb = process_iq_frame(g_iq_buf, rsp.len, 1, -1, 0, &hsync, &cvbs_ok);
+            g_last_hsync = hsync; g_last_cvbs = (u32)cvbs_ok;
         }
         render_canvas(1u, BAND_FREQ[bb][bc], BAND_NAMES[bb], bc + 1u, bdb, 0u, hsync, 1u, cvbs_ok);
         if (ppm_out) save_canvas_ppm(ppm_out);
@@ -1128,20 +1333,29 @@ int c_main(int argc, char **argv)
         u32 rb = 0, tres[2] = {0};
         s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
         s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+        if (g_ant_mode == ODJI_ANT_AUTO) {
+            u32 aw = 0u, ar = 0u;
+            g_ant_auto_mask = ant_scan(fd, &aw, &ar);
+            g_ant_auto_word = aw;
+            resolve_ant();
+        }
+        int pair = odji_ant_is_pair(g_ant_mode) ? 1 : 0;
+        int force = (g_ant_mode == ODJI_ANT_DIV) ? -1 : 0;
         s32 dbm = -105; u32 hsync = 0; int cvbs_ok = 0;
         for (u32 f = 1u; f <= test_frames; f++) {
             s32 f_dbm = -110;
             for (int tries = 0; tries < 3; tries++) {
-                if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, 0x04u, 0xffffu,
+                if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, g_ant_mask, 0xffffu,
                            &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0) {
                     unroll_iq_buf(rsp.len, rsp.status);
-                    f_dbm = process_iq_frame(g_iq_buf, rsp.len, 0u, 1, &hsync, &cvbs_ok);
+                    f_dbm = process_iq_frame(g_iq_buf, rsp.len, pair, force, (g_ant_mode == ODJI_ANT_COMBINE), &hsync, &cvbs_ok);
                     if (f_dbm > -75) break;
                 }
                 sleep_ms(35);
             }
             if (f_dbm > dbm || f == 1u) dbm = f_dbm;
-            render_canvas(1u, test_freq, "A", 4u, dbm, 1u, hsync, f, cvbs_ok);
+            g_last_hsync = hsync; g_last_cvbs = (u32)cvbs_ok;
+            render_canvas(1u, test_freq, "A", 4u, dbm, (u32)g_ant_mode, hsync, f, cvbs_ok);
         }
         if (ppm_out) save_canvas_ppm(ppm_out);
         write_analog_status(dbm > -80 ? 1 : 0, dbm, test_frames, (u32)((now_us() - t_start) / 1000000ULL));
@@ -1165,10 +1379,11 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 0u;
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
     u32 hsync    = 0u;
+    u32 auto_tick = 0u;
+    u32 status_tick = 0u;
     size_t cmd_pos = 0u;
 
     /* Initialize cmd_pos to current end of analog.cmd so stale commands aren't replayed */
@@ -1240,17 +1455,26 @@ int c_main(int argc, char **argv)
 
                             u32 nf = mhz_to_nf(cur_freq);
                             if (nf) {
-                                u32 rb = 0, tres[2] = {0};
+                                u32 rb = 0;
+                                u32 tres[2] = {0};
                                 s2_cmd(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, &rb, 4u, 3000);
                                 s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                                 cur_mode = 1;
                                 mset(g_psd_peak, 0, sizeof(g_psd_peak));
+                                g_demod_inited = 0;
+                                resolve_ant();
+                                if (g_ant_mode == ODJI_ANT_AUTO) {
+                                    u32 aw = 0u, ar = 0u;
+                                    g_ant_auto_mask = ant_scan(fd, &aw, &ar);
+                                    g_ant_auto_word = aw;
+                                    resolve_ant();
+                                }
                             }
                         } else if (starts_with(line, "set-mode digital")) {
                             cur_mode = 0;
                             g_demod_inited = 0;
                             restore_digital_mode(fd);
-                            render_canvas(0u, cur_freq, BAND_NAMES[cur_band], cur_ch, -110, cur_ant, 0u, ++frames, 0);
+                            render_canvas(0u, cur_freq, BAND_NAMES[cur_band], cur_ch, -110, (u32)g_ant_mode, 0u, ++frames, 0);
                         } else if (starts_with(line, "search ")) {
                             int do_all = starts_with(line + 7, "all");
                             u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
@@ -1261,10 +1485,49 @@ int c_main(int argc, char **argv)
                                 u32 tres[2] = {0};
                                 s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                             }
+                            if (g_ant_mode == ODJI_ANT_AUTO && cur_mode == 1) {
+                                u32 aw = 0u, ar = 0u;
+                                g_ant_auto_mask = ant_scan(fd, &aw, &ar);
+                                g_ant_auto_word = aw;
+                                resolve_ant();
+                            }
                             render_canvas(cur_mode ? 1u : 2u, cur_freq, BAND_NAMES[cur_band], cur_ch,
-                                          cur_dbm, cur_ant, hsync, ++frames, 0);
+                                          cur_dbm, (u32)g_ant_mode, hsync, ++frames, 0);
                         } else if (starts_with(line, "set-antenna ")) {
-                            cur_ant = (u32)parse_dec(line + 12);
+                            odji_ant_mode_t am = odji_ant_parse(line + 12);
+                            if (am < ODJI_ANT_COUNT) {
+                                g_ant_mode = am;
+                                g_demod_inited = 0;
+                                resolve_ant();
+                                if (am == ODJI_ANT_AUTO && cur_mode == 1) {
+                                    u32 aw = 0u, ar = 0u;
+                                    g_ant_auto_mask = ant_scan(fd, &aw, &ar);
+                                    g_ant_auto_word = aw;
+                                    resolve_ant();
+                                }
+                                render_canvas(cur_mode ? 1u : 2u, cur_freq, BAND_NAMES[cur_band], cur_ch,
+                                              cur_dbm, (u32)g_ant_mode, hsync, ++frames, 0);
+                                write_analog_status(cur_mode && cur_dbm > -80, cur_dbm, frames,
+                                                    (u32)((now_us() - t_start) / 1000000ULL));
+                            }
+                        } else if (starts_with(line, "set-route ")) {
+                            odji_route_t rr = odji_route_parse(line + 10);
+                            if (rr < ODJI_ROUTE_COUNT) {
+                                g_route = rr;
+                                g_demod_inited = 0;
+                                write_analog_status(cur_mode && cur_dbm > -80, cur_dbm, frames,
+                                                    (u32)((now_us() - t_start) / 1000000ULL));
+                            }
+                        } else if (starts_with(line, "ant-scan")) {
+                            u32 aw = 0u, ar = 0u;
+                            g_ant_auto_mask = ant_scan(fd, &aw, &ar);
+                            g_ant_auto_word = aw;
+                            resolve_ant();
+                            cur_dbm = phase_rms_to_dbm(ar);
+                            render_canvas(cur_mode ? 1u : 2u, cur_freq, BAND_NAMES[cur_band], cur_ch,
+                                          cur_dbm, (u32)g_ant_mode, hsync, ++frames, 0);
+                            write_analog_status(cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
+                                                (u32)((now_us() - t_start) / 1000000ULL));
                         } else if (starts_with(line, "capture")) {
                             if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x000f0000u, 0x0cu, 0xffffu,
                                        &rsp, g_iq_buf, sizeof(g_iq_buf), 5000) == 0) {
@@ -1284,27 +1547,96 @@ int c_main(int argc, char **argv)
             }
         }
 
-        /* 3. If in ANALOG mode, capture live 16 ms un-duplicated 15.36 MSPS I/Q + demodulate FM-CVBS */
+        /* 3. If in ANALOG mode, run the selected route + antenna mode. */
         if (cur_mode == 1) {
-            u32 amask = (cur_ant == 2u) ? 0x08u : 0x04u;
-            if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, amask, 0xffffu,
-                       &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0) {
-                int cvbs_ok = 0;
-                unroll_iq_buf(rsp.len, rsp.status);
-                cur_dbm = process_iq_frame(g_iq_buf, rsp.len, cur_ant, 1, &hsync, &cvbs_ok);
+            int ok = 0, cvbs_ok = 0;
+            if (g_route == ODJI_ROUTE_HOST_I16) {
+                int pair  = odji_ant_is_pair(g_ant_mode) ? 1 : 0;
+                int force = (g_ant_mode == ODJI_ANT_DIV) ? -1 : 0;
+                if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, g_ant_mask, 0xffffu,
+                           &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0) {
+                    unroll_iq_buf(rsp.len, rsp.status);
+                    cur_dbm = process_iq_frame(g_iq_buf, rsp.len, pair, force, (g_ant_mode == ODJI_ANT_COMBINE), &hsync, &cvbs_ok);
+                    ok = 1;
+                }
+            } else if (g_route == ODJI_ROUTE_HOST_I16_RAW) {
+                int pair  = odji_ant_is_pair(g_ant_mode) ? 1 : 0;
+                int force = (g_ant_mode == ODJI_ANT_DIV) ? -1 : 0;
+                if (s2_cmd(fd, CMD_IQ_STREAM_RAW, ANALOG_IQ_BYTES, g_ant_mask, 0u, 1u,
+                           &rsp, g_iq_buf, sizeof(g_iq_buf), 6000) == 0) {
+                    cur_dbm = process_iq_frame(g_iq_buf, rsp.len, pair, force,
+                                               (g_ant_mode == ODJI_ANT_COMBINE), &hsync, &cvbs_ok);
+                    ok = 1;
+                }
+            } else if (g_route == ODJI_ROUTE_HOST_I8) {
+                u32 word = g_ant_word;
+                if (g_ant_mode == ODJI_ANT_DIV || g_ant_mode == ODJI_ANT_COMBINE) {
+                    if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, g_ant_mask, 0xffffu,
+                               &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0) {
+                        uint64_t p0 = 0, p1 = 0;
+                        word = (u32)odji_div_choose((const int16_t *)g_iq_buf, rsp.len / 8u, &p0, &p1);
+                    }
+                }
+                u32 ant_sel = (g_ant_mask & 0xffu) | ((word & 1u) << 8);
+                if (s2_cmd(fd, CMD_IQ_STREAM_I8, ant_sel, 2u, ANALOG_IQ_BYTES, 0u,
+                           &rsp, g_iq_buf, sizeof(g_iq_buf), 6000) == 0) {
+                    cur_dbm = process_i8_frame(g_iq_buf, rsp.len, &hsync, &cvbs_ok);
+                    ok = 1;
+                }
+            } else if (g_route == ODJI_ROUTE_AP_S8) {
+                u32 word = g_ant_word;
+                if (g_ant_mode == ODJI_ANT_DIV || g_ant_mode == ODJI_ANT_COMBINE) {
+                    if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, g_ant_mask, 0xffffu,
+                               &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0) {
+                        uint64_t p0 = 0, p1 = 0;
+                        word = (u32)odji_div_choose((const int16_t *)g_iq_buf, rsp.len / 8u, &p0, &p1);
+                    }
+                }
+                u32 flags = (word & 1u); /* bit8=0 -> post-filter */
+                if (s2_cmd(fd, CMD_IQ_DEMOD_S8, 0x00040000u, g_ant_mask, 4u, flags,
+                           &rsp, g_iq_buf, sizeof(g_iq_buf), 4000) == 0) {
+                    cur_dbm = process_phase_frame(g_iq_buf, rsp.len, &hsync, &cvbs_ok);
+                    ok = 1;
+                }
+            } else { /* ODJI_ROUTE_RAW: capture only, no live demod */
+                if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x000f0000u, g_ant_mask, 0xffffu,
+                           &rsp, g_iq_buf, sizeof(g_iq_buf), 5000) == 0) {
+                    char cpath[96], *cp = cpath;
+                    cp = buf_str(cp, ODJI_DIR "/capture_");
+                    cp = buf_u64(cp, cur_freq);
+                    cp = buf_str(cp, "MHz.iq");
+                    write_file_atomic(ODJI_DIR "/capture.tmp", cpath, g_iq_buf, rsp.len);
+                    cur_dbm = phase_rms_to_dbm(chain_rms_x10(g_iq_buf, rsp.len, g_ant_word));
+                    hsync = 0;
+                    cvbs_ok = 0;
+                    ok = 1;
+                }
+            }
+            if (ok) {
                 if (cur_dbm > -75 || cvbs_ok) {
                     frames++;
-                    render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm, cur_ant, hsync, frames, cvbs_ok);
-                    if ((frames & 3u) == 0u) {
-                        write_analog_status(cur_dbm > -80 ? 1 : 0, cur_dbm, frames,
-                                            (u32)((now_us() - t_start) / 1000000ULL));
-                    }
+                    render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm,
+                                  (u32)g_ant_mode, hsync, frames, cvbs_ok);
                 }
             } else {
                 /* Reopen USB handle cleanly if Sparrow2 re-enumerated */
                 close_sparrow2_bulk10(fd);
                 sleep_ms(250);
                 fd = open_sparrow2_bulk10();
+            }
+            g_last_hsync = hsync;
+            g_last_cvbs = (u32)cvbs_ok;
+            /* Status must reflect route/antenna even when the channel is quiet. */
+            if ((++status_tick & 3u) == 0u) {
+                write_analog_status(cur_mode && cur_dbm > -80, cur_dbm, frames,
+                                    (u32)((now_us() - t_start) / 1000000ULL));
+            }
+            /* AUTO antenna: re-probe periodically so a fading chain is abandoned. */
+            if (g_ant_mode == ODJI_ANT_AUTO && (++auto_tick % 90u) == 0u) {
+                u32 aw = 0u, ar = 0u;
+                g_ant_auto_mask = ant_scan(fd, &aw, &ar);
+                g_ant_auto_word = aw;
+                resolve_ant();
             }
             sleep_ms(30);
         } else {

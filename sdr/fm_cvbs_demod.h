@@ -97,6 +97,11 @@ int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
  * Returns number of complete video fields finished during this call. */
 int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
 
+/* Process already-demodulated FM-S8 phase bytes (count = number of samples).
+ * 127 codes == pi radians (the AP FM-S8 contract).  Skips the discriminator
+ * and feeds the same baseband/sync/colour pipeline. */
+int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count);
+
 /* Convenience helper: scale active field (640 x out_h) into a target 640x360 ARGB canvas. */
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px);
 

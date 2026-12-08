@@ -29,7 +29,7 @@ if command -v clang >/dev/null 2>&1; then
         echo "Built s2_usb3_ctl ($(stat -c%s s2_usb3_ctl) bytes)"
     fi
     if [ -f s2_sdr_daemon.c ]; then
-        clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c
+        clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
         echo "Built s2_sdr_daemon ($(stat -c%s s2_sdr_daemon) bytes)"
     fi
     if [ -f fm_cvbs_demod.c ]; then
@@ -43,6 +43,34 @@ if [ -f fm_cvbs_demod.c ] && [ -f test_fm_cvbs.c ] && command -v gcc >/dev/null 
     gcc -O3 -Wall -Wextra fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/test_fm_cvbs_build
     /tmp/test_fm_cvbs_build
     rm -f /tmp/test_fm_cvbs_build
+fi
+
+if [ -f analog_routes.c ] && [ -f test_analog_routes.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra analog_routes.c test_analog_routes.c -o /tmp/test_analog_routes_build
+    /tmp/test_analog_routes_build
+    rm -f /tmp/test_analog_routes_build
+fi
+
+if [ -f fm_s8_ap.h ] && [ -f test_fm_s8_ap.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra test_fm_s8_ap.c -lm -o /tmp/test_fm_s8_ap_build
+    /tmp/test_fm_s8_ap_build
+    rm -f /tmp/test_fm_s8_ap_build
+fi
+
+if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra analog_offline.c fm_cvbs_demod.c analog_routes.c -lm -o /tmp/analog_offline_build
+    gcc -O3 -Wall -Wextra fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/test_fm_cvbs_dump
+    ODJI_DUMP_PHASE=/tmp/odji_phase.bin /tmp/test_fm_cvbs_dump >/dev/null
+    /tmp/analog_offline_build ap8 /tmp/odji_phase.bin /tmp/odji_phase.ppm >/dev/null
+    ODJI_DUMP_IQ16=/tmp/odji_iq16.bin /tmp/test_fm_cvbs_dump >/dev/null
+    /tmp/analog_offline_build host16 /tmp/odji_iq16.bin /tmp/odji_iq16.ppm 15360000 0 >/dev/null
+    if [ -s /tmp/odji_phase.ppm ] && [ -s /tmp/odji_iq16.ppm ]; then
+        echo "analog_offline ap8/host16 smoke: OK ($(stat -c%s /tmp/odji_phase.ppm) / $(stat -c%s /tmp/odji_iq16.ppm) B PPM)"
+    else
+        echo "analog_offline smoke: FAIL" >&2
+        exit 1
+    fi
+    rm -f /tmp/test_fm_cvbs_dump /tmp/odji_phase.bin /tmp/odji_phase.ppm /tmp/odji_iq16.bin /tmp/odji_iq16.ppm
 fi
 
 if [ -f die-usb/build.sh ] && command -v clang >/dev/null 2>&1; then

@@ -11,8 +11,10 @@
  *   s2_usb3_ctl read <hex_addr> <hex_len> <outfile>
  *   s2_usb3_ctl iq <outfile> [hex_len] [hex_cfg] [hex_mux0] [hex_mux1]
  *   s2_usb3_ctl iqarm [hex_cfg] [hex_len] [hex_mux0] [hex_mux1]
- *   s2_usb3_ctl stream [hex_total] [decim] [ant] [shift] [outfile|-]
+ *   s2_usb3_ctl stream [hex_total] [decim] [ant|mask|word<<8] [shift] [outfile|-]
  *   s2_usb3_ctl streamraw [hex_total] [ant_hex] [bw_dec] [tap_dec] [outfile|-]
+ *   s2_usb3_ctl demods8 [hex_total] [ant_mask] [word] [outfile|-]
+ *   s2_usb3_ctl ant [nf_hex] [n3|g3]
  *   s2_usb3_ctl restore
  *   s2_usb3_ctl bench [hex_bytes] [hex_addr]
  */
@@ -111,6 +113,7 @@ struct linux_dirent64 {
 #define CMD_IQ_STREAM_I8     12u
 #define CMD_IQ_STREAM_RAW    13u
 #define CMD_RESTORE_DIGITAL  14u
+#define CMD_IQ_DEMOD_S8      15u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -208,6 +211,40 @@ static u32 parse_dec(const char *s)
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return parse_hex(s);
     while (*s >= '0' && *s <= '9') v = v * 10u + (u32)(*s++ - '0');
     return v;
+}
+
+static u32 isqrt32_cli(u32 x)
+{
+    u32 r = 0u, bit = 1u << 30;
+    while (bit > x) bit >>= 2;
+    while (bit != 0u) {
+        if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 2;
+    }
+    return r;
+}
+
+/* RMS x10 of one lane in a 2x2 int16 capture (8 bytes per sample pair). */
+static u32 chain_rms_x10_cli(const u8 *raw, u32 nbytes, u32 word)
+{
+    u32 npairs = nbytes / 8u;
+    if (npairs < 64u) return 0u;
+    u32 n = npairs > 8192u ? 8192u : npairs;
+    const short *s = (const short *)raw;
+    s64 si = 0, sq = 0;
+    for (u32 k = 0; k < n; k++) {
+        si += s[4u * k + word * 2u + 0u];
+        sq += s[4u * k + word * 2u + 1u];
+    }
+    s64 mi = si / (s64)n, mq = sq / (s64)n;
+    u64 e = 0;
+    for (u32 k = 0; k < n; k++) {
+        s64 di = (s64)s[4u * k + word * 2u + 0u] - mi;
+        s64 dq = (s64)s[4u * k + word * 2u + 1u] - mq;
+        e += (u64)(di * di + dq * dq);
+    }
+    return isqrt32_cli((u32)((e * 100ULL) / n));
 }
 
 static int read_sys_str(const char *path, char *buf, size_t max)
@@ -361,7 +398,9 @@ static void print_rate(u64 bytes, u64 dt_us)
 int c_main(int argc, char **argv)
 {
     if (argc < 2) {
-        err_str("Usage: s2_usb3_ctl <ping|r32|w32|read|iq|iqarm|tune|bw|scan|stream|streamraw|restore|bench> ...\n");
+        err_str("Usage: s2_usb3_ctl <ping|r32|w32|read|iq|iqarm|tune|bw|scan|stream|streamraw|demods8|ant|restore|bench> ...\n"
+                "  ant [nf_hex] [n3|g3]                 probe RXDFE chains (RMS)\n"
+                "  demods8 [total_hex] [ant_mask] [word] [out|-]  AP FM-S8 phase stream\n");
         return 2;
     }
 
@@ -645,6 +684,54 @@ int c_main(int argc, char **argv)
         out_str(" tap="); out_u64(tap);
         out_str(" bytes="); out_u64(got);
         out_str(" in "); print_rate(got, dt); out_str("\n");
+    } else if (streq(op, "ant")) {
+        /* ant [nf_hex] [n3|g3] — probe each RXDFE chain and print RMS */
+        u32 nf = (argc >= 3) ? parse_hex(argv[2]) : 0u;
+        int g3 = (argc >= 4) ? (argv[3][0] == 'g' || argv[3][0] == 'G') : 0;
+        struct odji_rsp rsp;
+        if (nf) {
+            if (send_cmd_hdr(fd, CMD_SET_BW, 4u, 0, 0, 0, &rsp, 3000) != 0) { rc = 1; goto out; }
+            if (rsp.len) bulk_read_exact(fd, g_xfer_buf, rsp.len, 3000);
+            if (send_cmd_hdr(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, 3000) != 0) { rc = 1; goto out; }
+            if (rsp.len) bulk_read_exact(fd, g_xfer_buf, rsp.len, 3000);
+        }
+        static const u32 n3m[] = { 0x04u, 0x08u };
+        static const u32 g3m[] = { 0x01u, 0x02u, 0x04u, 0x08u };
+        const u32 *masks = g3 ? g3m : n3m;
+        int nm = g3 ? 4 : 2;
+        u32 best = 0u, best_rms = 0u;
+        for (int i = 0; i < nm; i++) {
+            if (send_cmd_hdr(fd, CMD_IQ_CAPTURE, 0x00103100u, 0x0003c000u, masks[i], 0xffffu,
+                             &rsp, 4000) != 0) continue;
+            if (rsp.len > sizeof(g_xfer_buf) ||
+                bulk_read_exact(fd, g_xfer_buf, rsp.len, 5000) != 0) { rc = 1; goto out; }
+            u32 rms = chain_rms_x10_cli(g_xfer_buf, rsp.len, 0u);
+            u32 rms1 = chain_rms_x10_cli(g_xfer_buf, rsp.len, 1u);
+            if (rms1 > rms) rms = rms1;
+            out_str("mask=0x"); out_hex32(masks[i]); out_str(" rms="); out_u64(rms); out_str("\n");
+            if (rms > best_rms) { best_rms = rms; best = masks[i]; }
+        }
+        out_str("BEST mask=0x"); out_hex32(best); out_str(" rms="); out_u64(best_rms); out_str("\n");
+    } else if (streq(op, "demods8")) {
+        /* demods8 [total_hex] [ant_mask] [word] [outfile|-] — AP FM-S8 phase stream */
+        u32 total = (argc >= 3) ? parse_hex(argv[2]) : 0x00040000u;
+        u32 ant   = (argc >= 4) ? parse_hex(argv[3]) : 0x04u;
+        u32 word  = (argc >= 5) ? parse_dec(argv[4]) : 0u;
+        const char *outpath = (argc >= 6) ? argv[5] : NULL;
+        if (total > sizeof(g_xfer_buf)) total = sizeof(g_xfer_buf);
+        struct odji_rsp rsp;
+        u64 t0 = now_us();
+        if (send_cmd_hdr(fd, CMD_IQ_DEMOD_S8, total, ant, 4u, (word & 1u),
+                         &rsp, 5000) != 0) { rc = 1; goto out; }
+        if (rsp.len > sizeof(g_xfer_buf) ||
+            bulk_read_exact(fd, g_xfer_buf, rsp.len, 20000) != 0) { rc = 1; goto out; }
+        u64 dt = now_us() - t0;
+        out_str("DEMOD_S8 ant=0x"); out_hex32(ant); out_str(" word="); out_u64(word);
+        out_str(" bytes="); out_u64(rsp.len); out_str(" in "); print_rate(rsp.len, dt); out_str("\n");
+        if (outpath && !streq(outpath, "-")) {
+            if (write_file_all(outpath, g_xfer_buf, rsp.len) != 0) { rc = 1; goto out; }
+            out_str(" -> "); out_str(outpath); out_str("\n");
+        }
     } else if (streq(op, "restore")) {
         struct odji_rsp rsp;
         u32 rb = 0;

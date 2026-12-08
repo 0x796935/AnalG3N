@@ -18,6 +18,7 @@ Uses battle-tested sparrow2_lk_dump helpers to:
 """
 from __future__ import annotations
 
+import os
 import posixpath
 import subprocess
 import sys
@@ -99,7 +100,9 @@ def wait_usb_pid(transport: str, pid: str, timeout: float = 12.0) -> str | None:
 
 
 def main() -> int:
-    transport, product = s2.detect_goggles_transport()
+    transport, product = s2.detect_goggles_transport(
+        os.environ.get("ODJI_PRODUCT") or None
+    )
     if product not in PROFILES:
         print(f"ERROR: Unsupported goggles product {product!r}", file=sys.stderr)
         return 1

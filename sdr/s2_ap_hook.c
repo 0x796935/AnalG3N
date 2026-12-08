@@ -15,10 +15,12 @@
  *  - F4: bounds CMD_BENCH_TX reads strictly within 0x1e8000 (no OOB past I/Q buffer)
  *  - F5: opens usb0bulk10 cleanly with stock pool settings (zero unverified struct pokes)
  *  - F6: receive-only write guard blocks TXDFE (0x52080000..0x5209ffff) and CP/TX release regs
+ *  - F7: on-AP FM-S8 discriminator (CMD_IQ_DEMOD_S8) streams phase bytes; 127 codes == pi rad
  */
 
 #include <stdint.h>
 #include <stddef.h>
+#include "fm_s8_ap.h"
 
 typedef int      (*omc_init_fn)(void);
 typedef void     (*ap_log_fn)(int level, const char *fmt, ...);
@@ -90,6 +92,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_IQ_STREAM_I8     12u
 #define CMD_IQ_STREAM_RAW    13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,3=7.68M,4=15.36M), a3=tap(0/1=post,2=adc) */
 #define CMD_RESTORE_DIGITAL  14u
+#define CMD_IQ_DEMOD_S8      15u  /* a0=bytes, a1=ant_mask, a2=bw(0=keep), a3=word|tap<<8 */
 
 #ifdef TARGET_G3_1400
 #define G3_SCAN_SLOT0_A      0x71286ab0u  /* bw0 << 16 | nf0 (stock 0x00040a00) */
@@ -273,8 +276,15 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
     if (decim < 1u) decim = 1u;
     if (decim > 4u) decim = 4u;
     if (total_out_bytes == 0u) total_out_bytes = 0x00400000u; /* 4 MiB default */
-    uint32_t ant_mask = (ant_sel == 1u) ? 0x08u : 0x04u; /* 0 -> ANT2 (word0), 1 -> ANT3 (word1) */
-    uint32_t word_off = (ant_sel == 1u) ? 1u : 0u;
+    uint32_t ant_mask;
+    uint32_t word_off;
+    if (ant_sel <= 1u) {
+        ant_mask = (ant_sel == 1u) ? 0x08u : 0x04u; /* legacy 0=ANT2, 1=ANT3 */
+        word_off = 0u;
+    } else {
+        ant_mask = ant_sel & 0xffu;        /* extended: low byte = ant_mask */
+        word_off = (ant_sel >> 8) & 1u;    /* bit8 = lane (0/1) */
+    }
 
     /* Arm continuous circular DMA ring (post-filter tap=1) */
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
@@ -390,6 +400,118 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
     }
 
 stop:
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    REG32(base + 0x38u) = 1u;
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+}
+
+/* On-AP FM-S8 discriminator: phase-difference bytes from the live DMA ring.
+ * a0=total bytes, a1=ant_mask, a2=bw_code (0=keep), a3=word | tap<<8 | invert<<16.
+ * tap 0 = post-filter (default), 1 = raw ADC. 127 codes == pi radians; the E3T runs sync/colour/frame assembly. */
+static void run_iq_demod_s8(void *dev, uint32_t total_out_bytes, uint32_t ant_mask,
+                            uint32_t bw_code, uint32_t word_tap_inv)
+{
+    uint32_t base = get_live_dump_base();
+    if (total_out_bytes == 0u) total_out_bytes = 0x00400000u; /* 4 MiB default */
+    if (ant_mask == 0u) ant_mask = 0x04u;
+    uint32_t word_off = word_tap_inv & 1u;
+    uint32_t tap = ((word_tap_inv >> 8) & 1u) ? 0u : 1u; /* default post-filter */
+    uint32_t invert = (word_tap_inv >> 16) & 1u;
+    if (bw_code >= 1u && bw_code <= 6u) (void)set_bw_code(bw_code);
+
+    const uint32_t ring_base = IQ_DUMP_DST;
+    const uint32_t ring_len  = 0x001e0000u; /* 1,966,080 B (16 ms @ 10 MHz) */
+
+    /* Arm continuous circular DMA ring. */
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    REG32(base + 0x38u) = 1u;
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    REG32(base + 0x38u) = 0u;
+    REG32(base + 0x20u) = 0x55aau;
+    REG32(base + 0x24u) = (tap ? 0x00103100u : 0x00123100u);
+    REG32(base + 0x28u) = ring_len;
+    REG32(base + 0x2cu) = ring_base;
+    (void)REG32(base + 0x5cu);
+    REG32(base + 0x5cu) = 0u;
+    REG32(base + 0x30u) = 1u;
+    __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
+    REG32(base + 0x30u) = 0u;
+
+    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (tap << 8) | ((ant_mask & 0xffu) << 16);
+
+    uint32_t t0 = XTASK_GET_TICK();
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_DEMOD_S8, t0, total_out_bytes };
+    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto stop_s8;
+
+    for (uint32_t w = 0; w < 100u; w++) {
+        uint32_t cur = REG32(base + 0x5cu);
+        if (cur >= ring_base && cur < ring_base + ring_len) break;
+        VTASK_DELAY(1);
+    }
+
+    uint32_t rd_off = 0u, out_sent = 0u, stalls = 0u;
+    int32_t pi = 0, pq = 0;
+    int have_prev = 0;
+
+    while (out_sent < total_out_bytes) {
+        uint32_t wr = REG32(base + 0x5cu);
+        if (wr < ring_base || wr >= ring_base + ring_len) {
+            VTASK_DELAY(1);
+            if (++stalls > 500u) break;
+            continue;
+        }
+        uint32_t wr_off = (wr - ring_base) & ~7u;
+        uint32_t avail = (wr_off >= rd_off) ? (wr_off - rd_off) : (ring_len - rd_off + wr_off);
+        if (avail > (ring_len * 3u) / 4u) {
+            rd_off = (wr_off + ring_len - (ring_len / 4u)) % ring_len;
+            rd_off &= ~7u;
+            avail = ring_len / 4u;
+            have_prev = 0; /* producer lapped us: restart the discriminator */
+        }
+        if (avail < 8u * 256u) {
+            if (avail < 8u * 64u) VTASK_DELAY(1);
+            if (++stalls > 2000u) break;
+            continue;
+        }
+        stalls = 0u;
+
+        uint32_t max_samples = total_out_bytes - out_sent;
+        if (max_samples > 65536u) max_samples = 65536u;
+        uint32_t avail_samples = avail / 8u;
+        if (max_samples > avail_samples) max_samples = avail_samples;
+        if (max_samples == 0u) continue;
+
+        int8_t *dst = (int8_t *)g_stream_buf;
+        for (uint32_t k = 0; k < max_samples; k++) {
+            uint32_t w = *(const volatile uint32_t *)(uintptr_t)(ring_base + rd_off + word_off * 4u);
+            int16_t ci = (int16_t)(w & 0xffffu);
+            int16_t cq = (int16_t)(w >> 16);
+            int8_t ph;
+            if (!have_prev) {
+                ph = 0;
+                have_prev = 1;
+            } else {
+                ph = odji_fm_s8_phase((int16_t)pi, (int16_t)pq, ci, cq);
+                if (invert) ph = (int8_t)(-ph);
+            }
+            pi = ci;
+            pq = cq;
+            dst[k] = ph;
+            rd_off += 8u;
+            if (rd_off >= ring_len) rd_off = 0u;
+        }
+        if (usb_send_all(dev, g_stream_buf, max_samples) < 0) break;
+        out_sent += max_samples;
+    }
+
+stop_s8:
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
@@ -851,6 +973,10 @@ static void odji_sdr_task(void *arg)
             restore_digital_stock();
             uint32_t ok = REG32(L1C_SCAN_BW);
             send_rsp(opened, CMD_RESTORE_DIGITAL, 0u, &ok, 4u);
+            break;
+        }
+        case CMD_IQ_DEMOD_S8: {
+            run_iq_demod_s8(opened, req->a0, req->a1, req->a2, req->a3);
             break;
         }
         default:

@@ -438,6 +438,19 @@ int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count)
     return fields;
 }
 
+int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count)
+{
+    int fields = 0;
+    const float sign = d->invert_fm ? -1.0f : 1.0f;
+    const float scale = PI_F / 127.0f;
+
+    for (uint32_t n = 0; n < count; n++) {
+        float df = sign * (float)phase[n] * scale;
+        fields += process_baseband_sample(d, df);
+    }
+    return fields;
+}
+
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px)
 {
     int src_h = d->out_h > 0 ? d->out_h : 240;

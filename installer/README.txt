@@ -12,9 +12,11 @@ BEFORE YOU START (Firmware Requirement):
   - Note on SELinux: Android 9 SELinux Enforcing blocks u:r:su:s0 from writing
     vendor_file even after /vendor is remounted rw. The installer runs a safe
     pre-flight write test first and immediately remounts /vendor ro if denied.
-    Permanent /vendor installation requires SELinux Permissive mode (or a
-    permitted vendor-write context). For session-only volatile Analog FPV
-    without touching /vendor, use ../sdr/odji_analog_start.sh.
+    Before permanent /vendor install/reinstall/uninstall on a fresh boot, put
+    the goggles into SELinux Permissive mode (e.g. with toolya):
+      adb kill-server && toolya selinux permissive --yes && adb start-server
+    For session-only volatile Analog FPV without touching /vendor, use
+    ../sdr/odji_analog_start.sh.
 
 PREREQUISITES (one-time on PC/Mac):
   - macOS   : brew install android-platform-tools libusb

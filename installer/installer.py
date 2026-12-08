@@ -579,15 +579,23 @@ def check_vendor_writable(adb: Adb) -> None:
     adb.shell("sync; mount -o remount,ro /vendor 2>/dev/null || true", check=False)
     ctx = adb.shell("id -Z 2>/dev/null || id", check=False).stdout.strip()
     err = (probe.stdout + probe.stderr).strip()
+    rerun_cmd = " ".join(sys.argv)
     raise SystemExit(
         "ABORT: Current ADB shell cannot write to /vendor (remounted /vendor back to read-only).\n"
         f"  Context : {ctx}\n"
         f"  Error   : {err}\n"
         "  Reason  : On Android 9 with SELinux Enforcing, u:r:su:s0 can remount /vendor rw but\n"
         "            SELinux policy (neverallow on vendor_file write) blocks su from creating or\n"
-        "            modifying files in /vendor. Permanent /vendor writes require SELinux Permissive\n"
-        "            mode (or a permitted vendor-write context). For volatile session-only analog FPV\n"
-        "            without modifying /vendor, run ../sdr/odji_analog_start.sh instead."
+        "            modifying files in /vendor.\n\n"
+        "  How to fix (run these commands, then re-run the installer):\n"
+        "    1. Put the goggles into SELinux Permissive mode (e.g. via toolya):\n"
+        "         adb kill-server\n"
+        "         toolya selinux permissive --yes\n"
+        "         adb start-server\n"
+        "    2. Re-run the installer:\n"
+        f"         python3 {rerun_cmd}\n\n"
+        "  Alternative (no /vendor writes, session-only volatile Analog FPV):\n"
+        "    ../sdr/odji_analog_start.sh"
     )
 
 

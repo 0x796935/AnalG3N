@@ -146,7 +146,7 @@ All addresses are VAs in the decrypted `bootloader_BLLK.bin` (base `0x61100000`)
 
 ## 7. Radio LK console & fastboot surface (from live console + `1300` BLLK strings)
 
-- **LK provenance** (embedded source paths): upstream LK plus a `platform/dji` board
+- **LK source paths (embedded strings):** upstream LK plus a `platform/dji` board
   layer — `top/init.c`, `dev/interrupt/arm_nvic/arm_nvic.c` (confirms M-profile core),
   `dev/usb_dwc/usb30_dwc{,_hw,_udc}.c` (**DWC USB3 controller** for brload/fastboot),
   `lib/fastboot/fastboot.c`, `platform/dji/dev/gpio/gpio.c`,

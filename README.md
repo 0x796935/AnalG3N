@@ -1,4 +1,6 @@
-# OpenDJI
+# OpenDJI-Analog
+
+> **Fork Notice:** This repository ([`codeberg.org/yi5/OpenDJI-Analog`](https://codeberg.org/yi5/OpenDJI-Analog)) is an open-source fork of **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)** (MIT-licensed). All original upstream research, Sparrow2 die bringup, DUML/root tooling, and `odji-mods` framework credit belongs to [LAP87](https://github.com/LAP87/OpenDJI). This fork builds on upstream `OpenDJI` with Goggles 3 `v8.0` real-time 37–45 FPS analog FPV, native `Status -> Switch Aircraft -> Analog FPV` integration, the redesigned 2-tab glassmorphic Quick HUD, `/vendor/odji` boot persistence, and a cross-platform one-click installer with 4-tier recovery.
 
 **Open-source research, ADB root tooling, on-device UI mod framework, and internal Sparrow2 5.8 GHz SDR stack for personally owned DJI Goggles N3 (`ZV300`) and Goggles 3 (`ZV902`).**
 

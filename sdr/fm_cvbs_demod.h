@@ -1,19 +1,17 @@
 /*
- * fm_cvbs_demod.h — Real-time Analog FPV (NTSC / PAL) FM-CVBS demodulator
+ * fm_cvbs_demod.h — Freestanding Real-time Analog FPV (PAL / NTSC) FM-CVBS demodulator
  *
- * Designed for DJI Goggles N3 / G3 internal Sparrow2 SDR I/Q streams
- * (15.36 MSPS @ bw_code=4 or 7.68 MSPS @ bw_code=3, int16 or int8 I/Q)
- * running directly on the E3T ARM64 CPU with zero external dependencies.
+ * Designed for DJI Goggles N3 / G3 internal Sparrow2 SDR streams
+ * (15.36 MSPS int8 FM baseband via CMD_IQ_FIELD_FM, or 30.72/15.36/7.68 MSPS int16/int8 I/Q)
+ * running natively on the E3T ARM64 CPU with ZERO libc/libm dependencies.
  *
- * Pipeline:
- *   1. Amplitude-independent FM discriminator: fast_atan2(I[n-1]*Q[n] - Q[n-1]*I[n],
- *      I[n-1]*I[n] + Q[n-1]*Q[n]) — built-in hard limiter immune to multipath fading.
- *   2. Baseband low-pass + de-emphasis filter (~4.8 MHz @ 15.36 MSPS).
- *   3. Adaptive sync-tip (0 IRE) / peak-white (100 IRE) clamping — immune to
- *      +/-500 kHz LO frequency offset and VTX deviation spread (3-6 MHz).
- *   4. Flywheel H-sync PLL + integrated V-sync broad-pulse detector (auto NTSC/PAL).
- *   5. 640-pixel active line sampler + optional quadrature chroma demodulator
- *      with automatic color-killer under noisy long-range FPV SNR.
+ * Features:
+ *   - Direct int8 FM baseband input (fm_cvbs_process_bb_i8) for zero-copy M7-demodulated fields
+ *   - Envelope-gated FM click blanker for raw I/Q inputs
+ *   - Automatic PAL (4.433619 MHz, 288 active lines) vs NTSC (3.579545 MHz, 240 active lines)
+ *   - 2-line instant PAL swinging-burst (+-135 deg) PLL + V-axis alternation + 1-line delay comb
+ *   - Automatic Color Control (ACC) + continuous-clock subcarrier PLL + zero-phase chroma LPF
+ *   - Selectable 4:3 (480x360 pillarboxed) or 16:9 (640x360 widescreen) ARGB8888 canvas blit
  */
 
 #ifndef ODJI_FM_CVBS_DEMOD_H
@@ -27,6 +25,7 @@ extern "C" {
 
 #define CVBS_OUT_W      640
 #define CVBS_OUT_H_MAX  288   /* 240 active lines NTSC, 288 active lines PAL (single field) */
+#define CVBS_LINE_BUF_N 2400  /* supports up to 30.72 MSPS PAL */
 
 typedef enum {
     CVBS_STD_AUTO = 0,
@@ -34,70 +33,130 @@ typedef enum {
     CVBS_STD_PAL  = 2    /* 625i / 50.00 Hz, 15625.00 Hz H-rate, 4.433619 MHz chroma */
 } cvbs_std_t;
 
+typedef enum {
+    CVBS_VMODE_QUALITY  = 0, /* Full-color + zero-phase FIR + 2D PAL/NTSC comb + edge-preserving denoise/sharpen (~31 FPS) */
+    CVBS_VMODE_FAST_BW  = 1, /* 7.68 MSPS 2:1 decimated crisp B/W luma for max FPS (~39-40 FPS PAL / ~46 FPS NTSC) */
+    CVBS_VMODE_RAW_CLR  = 2  /* Full-color without post-processing denoise/sharpen (~31 FPS) */
+} cvbs_vmode_t;
+
+typedef void (*fm_cvbs_slice_fn)(int y_start, int y_end, int slice_id, void *ctx);
+typedef void (*fm_cvbs_parfor_fn)(int total_rows, fm_cvbs_slice_fn fn, void *ctx);
+
 typedef struct {
     /* Configuration */
-    uint32_t sample_rate_hz;   /* e.g. 15360000 or 7680000 */
-    int      enable_color;     /* 1 = quadrature chroma + color killer, 0 = luma only */
-    int      invert_fm;        /* 0 = standard FPV (sync = lower freq), 1 = inverted */
-    cvbs_std_t force_std;      /* CVBS_STD_AUTO, NTSC, or PAL */
+    uint32_t          sample_rate_hz;
+    int               enable_color;
+    int               invert_fm;
+    cvbs_std_t        force_std;
+    cvbs_vmode_t      video_mode;
+    fm_cvbs_parfor_fn parfor;
 
-    /* Discriminator state */
+    /* Discriminator & click-blanker state */
     int32_t  prev_i;
     int32_t  prev_q;
+    float    dc_i;
+    float    dc_q;
+    float    avg_mag2;
+    float    bb_s0;
+    float    bb_s1;
+    int      bb_win_init;
+    float    click_rate;
     float    lpf_y;
     float    lpf_alpha;
-    float    sync_lpf;         /* dedicated ~500 kHz sync-separator LPF (LM1881-style) */
+    float    sync_lpf;
     float    sync_lpf_alpha;
-    float    sync_int;         /* leaky sync-pulse width integrator (noise/click immune) */
+    float    sync_int;
 
-    /* Adaptive baseband level tracking (in discriminator radians/sample) */
-    float    sync_level;       /* tracks 0 IRE sync tip */
-    float    white_level;      /* tracks 100 IRE peak white */
+    /* Adaptive baseband level tracking */
+    float    sync_level;
+    float    white_level;
     float    level_init;
-    float    sync_thr_locked;  /* smoothed 20 IRE sync/blanking midpoint when locked */
+    float    sync_thr_locked;
+    float    smoothed_blank;
+    float    smoothed_sync_h;
 
     /* Sync detector & flywheel PLL state */
-    float    nom_line_samples; /* nominal samples per line (976.21 NTSC / 983.04 PAL @ 15.36M) */
-    float    line_pos;         /* sample offset inside current line [0 .. nom_line_samples) */
-    int      in_sync;          /* currently below sync threshold */
-    int      sync_run;         /* consecutive samples below sync threshold */
-    int      hsync_locked;     /* 1 = flywheel PLL locked to H-sync phase, 0 = acquiring */
-    int      missed_hsync;     /* consecutive free-run lines without H-sync */
-    int      vsync_armed;      /* prevents re-triggering V-sync during same vertical interval */
-    int      vsync_cooldown;   /* lines until next V-sync allowed */
-    int      cur_line;         /* current line index within field */
-    int      lines_last_field; /* detected lines in previous field (for NTSC/PAL auto) */
+    float      nom_line_samples;
+    float      meas_line_samples;
+    int        meas_line_votes;
+    float      line_pos;
+    int        in_sync;
+    int        sync_run;
+    int        hsync_locked;
+    int        hsync_consec;
+    int        missed_hsync;
+    int        vsync_armed;
+    int        vsync_cooldown;
+    int        cur_line;
+    int        lines_last_field;
     cvbs_std_t detected_std;
 
-    /* Current line scratch buffer (max 2048 samples @ 30.72 MSPS) */
-    float    line_buf[2048];
+    /* Continuous-clock subcarrier burst PLL (NTSC + PAL swinging burst) */
+    uint64_t sample_idx;
+    uint64_t line_start_idx;
+    float    chroma_pll_c;
+    float    chroma_pll_s;
+    float    chroma_inst_amp;
+    float    chroma_fsc_dphi;
+    int      chroma_pll_init;
+    int      chroma_active;
+    float    burst_ntsc_acc;
+    float    burst_pal_acc;
+    int      std_burst_votes;
+    int      pal_v_sign;
+    float    pal_prev_bc;
+    float    pal_prev_bs;
+    int      pal_prev_valid;
+    float    pal_prev_u[CVBS_OUT_W];
+    float    pal_prev_v[CVBS_OUT_W];
+
+    /* Current line scratch buffer */
+    float    line_buf[CVBS_LINE_BUF_N];
+    float    sync_buf[CVBS_LINE_BUF_N];
     int      line_len;
 
-    /* Output framebuffer (ARGB8888, 640 x active_h) */
+    /* Output framebuffer (ARGB8888, 640 x out_h) */
     uint32_t fb[CVBS_OUT_W * CVBS_OUT_H_MAX];
-    int      out_h;            /* 240 for NTSC, 288 for PAL */
+    int      out_h;
 
     /* Telemetry / lock diagnostics */
     uint32_t hsync_count;
+    uint32_t hsync_mf_recovered;
     uint32_t vsync_count;
     uint32_t frames_completed;
+    uint32_t color_lines_count;
     int      color_locked;
     float    last_burst_amp;
     float    est_snr_db;
 } fm_cvbs_demod_t;
 
-/* Initialize demodulator state for a given sample rate (e.g. 15360000 or 7680000). */
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
+void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
+void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);
+void fm_cvbs_set_parfor(fm_cvbs_demod_t *d, fm_cvbs_parfor_fn parfor);
+int  fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
+int  fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
+int  fm_cvbs_process_bb_f32(fm_cvbs_demod_t *d, const float *bb, uint32_t count);
+int  fm_cvbs_process_bb_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
+/* Textbook ADV7180/LM1881/ld-decode Global Full-Field Time-Base-Corrected (TBC) decoder
+ * for disjoint 21.33 ms PAL / 17.07 ms NTSC int8 FM fields (CMD_IQ_FIELD_FM):
+ *   - Global histogram sync slicing + 16-tap boxcar sync separator
+ *   - Circular-phase consensus (PAL vs NTSC) + OLS flywheel regression (tracks VTX crystal ppm)
+ *   - LM1881 broad-pulse duty integrator V-sync + dark-VBI fallback + modulo-312/262 line map
+ *   - 280-line coherent frame burst lock (+24 dB burst SNR, eliminates color/B&W flickering)
+ *   - Top-to-bottom active-line render with true adjacent-line PAL delay comb
+ * Returns 1 if locked field decoded, 0 if no valid CVBS lock (snow). */
+int  fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
+void fm_cvbs_begin_disjoint_field(fm_cvbs_demod_t *d, int start_line);
+int  fm_cvbs_find_vsync_end_i8(const int8_t *bb, uint32_t count, int invert_fm);
+int  fm_cvbs_find_vsync_end_iq8(const int8_t *iq, uint32_t count, int invert_fm);
+int  fm_cvbs_find_vsync_end_iq16(const int16_t *iq, uint32_t count, int invert_fm);
 
-/* Process interleaved signed 16-bit I/Q pairs (count = number of complex samples).
- * Returns number of complete video fields finished during this call. */
-int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
-
-/* Process interleaved signed 8-bit I/Q pairs (count = number of complex samples).
- * Returns number of complete video fields finished during this call. */
-int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
-
-/* Convenience helper: scale active field (640 x out_h) into a target 640x360 ARGB canvas. */
+/* Blit active field (640 x out_h) into a 640x360 ARGB canvas.
+ * aspect_16_9 = 1 -> 16:9 widescreen (full 640x360)
+ * aspect_16_9 = 0 -> 4:3 native FPV (480x360 centered, pillarboxed with black bars) */
+void fm_cvbs_blit_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_argb,
+                                 int dst_stride_px, int aspect_16_9);
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px);
 
 #ifdef __cplusplus

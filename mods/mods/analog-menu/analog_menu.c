@@ -135,8 +135,10 @@ typedef struct {
     int trial_prev;     /* previous mode for revert */
     int channel_panel;
     int stats;
-    int quick_drawer;   /* 1 = compact top drop-down drawer over live Analog video */
-    int quick_row;      /* 0..5 selected row inside quick drawer */
+    int quick_drawer;   /* 1 = compact top glassmorphic Quick HUD over live Analog video */
+    int quick_tab;      /* 0 = TUNE & VIDEO, 1 = DISPLAY & MORE */
+    int quick_row;      /* -1 = tab header focused, 0..7 = selected row inside active tab */
+    int from_quick;     /* 1 = entered advanced/grid/stats from Quick HUD (BACK returns!) */
     int chan_band, chan_ch;
     int scan_running;
     long scan_start;
@@ -347,6 +349,9 @@ static const am_glyph_t AM_GLYPHS[] = {
     {'*', {0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00}},
     {'(', {0x04,0x08,0x10,0x10,0x10,0x08,0x04}},
     {')', {0x04,0x02,0x01,0x01,0x01,0x02,0x04}},
+    {'&', {0x0C,0x12,0x14,0x08,0x15,0x12,0x0D}},
+    {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}},
+    {'_', {0x00,0x00,0x00,0x00,0x00,0x00,0x1F}},
     {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
 };
 
@@ -375,7 +380,7 @@ static void am_rect(uint32_t *fb, int stride, int x, int y, int w, int h,
     }
 }
 
-static inline uint32_t am_blend(uint32_t dst, uint32_t src, int a)
+static inline __attribute__((unused)) uint32_t am_blend(uint32_t dst, uint32_t src, int a)
 {
     uint32_t ua = (uint32_t)(a < 0 ? 0 : (a > 255 ? 255 : a));
     uint32_t da = dst >> 24;
@@ -429,6 +434,141 @@ static void am_frame_rect(uint32_t *fb, int stride, int x, int y, int w,
     am_rect(fb, stride, x + w - t, y, t, h, c);
 }
 
+/* Blend two RGB colors (t256 in 0..256: 0 = c1, 256 = c2) to derive theme-matched tints */
+static uint32_t am_mix_rgb(uint32_t c1, uint32_t c2, int t256)
+{
+    uint32_t t = (uint32_t)am_clampi(t256, 0, 256);
+    uint32_t it = 256u - t;
+    uint32_t rb = (((c1 & 0x00ff00ffu) * it + (c2 & 0x00ff00ffu) * t) >> 8) & 0x00ff00ffu;
+    uint32_t g  = (((c1 & 0x0000ff00u) * it + (c2 & 0x0000ff00u) * t) >> 8) & 0x0000ff00u;
+    return 0xFF000000u | rb | g;
+}
+
+/* Smooth chamfered-corner rounded translucent rectangle (r up to 12 px) */
+static void am_round_blend_rect(uint32_t *fb, int stride, int x, int y, int w,
+                                int h, int r, uint32_t c, int a)
+{
+    if (w <= 0 || h <= 0) return;
+    if (r < 0) r = 0;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    if (r == 0) {
+        am_blend_rect(fb, stride, x, y, w, h, c, a);
+        return;
+    }
+    /* Integer circle inset per corner row */
+    for (int row = 0; row < h; row++) {
+        int inset = 0;
+        if (row < r) {
+            int dy = r - 1 - row;
+            int dx = 0;
+            while (dx < r && (r - dx) * (r - dx) + dy * dy > r * r) dx++;
+            inset = dx;
+        } else if (row >= h - r) {
+            int dy = row - (h - r);
+            int dx = 0;
+            while (dx < r && (r - dx) * (r - dx) + dy * dy > r * r) dx++;
+            inset = dx;
+        }
+        int rw = w - 2 * inset;
+        if (rw > 0) am_blend_rect(fb, stride, x + inset, y + row, rw, 1, c, a);
+    }
+}
+
+/* Soft feathered translucent drop shadow behind floating glass panels */
+static void am_shadow_rect(uint32_t *fb, int stride, int x, int y, int w, int h, int r)
+{
+    am_round_blend_rect(fb, stride, x - 6, y - 2, w + 12, h + 10, r + 4, 0xFF000000u, 36);
+    am_round_blend_rect(fb, stride, x - 3, y,     w + 6,  h + 6,  r + 2, 0xFF000000u, 54);
+}
+
+/* Rounded border frame matching am_round_blend_rect */
+static void am_round_frame_rect(uint32_t *fb, int stride, int x, int y, int w,
+                                int h, int r, int t, uint32_t c)
+{
+    if (w <= 0 || h <= 0 || t <= 0) return;
+    if (r <= 1) { am_frame_rect(fb, stride, x, y, w, h, t, c); return; }
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    for (int row = 0; row < h; row++) {
+        int inset = 0;
+        if (row < r) {
+            int dy = r - 1 - row;
+            int dx = 0;
+            while (dx < r && (r - dx) * (r - dx) + dy * dy > r * r) dx++;
+            inset = dx;
+        } else if (row >= h - r) {
+            int dy = row - (h - r);
+            int dx = 0;
+            while (dx < r && (r - dx) * (r - dx) + dy * dy > r * r) dx++;
+            inset = dx;
+        }
+        if (row < t || row >= h - t) {
+            int rw = w - 2 * inset;
+            if (rw > 0) am_rect(fb, stride, x + inset, y + row, rw, 1, c);
+        } else {
+            int prev_in = inset;
+            if (row < r) {
+                int dy = r - row;
+                int dx = 0;
+                while (dx < r && (r - dx) * (r - dx) + dy * dy > r * r) dx++;
+                if (dx > prev_in) prev_in = dx;
+            } else if (row >= h - r) {
+                int dy = row - (h - r) + 1;
+                int dx = 0;
+                while (dx < r && (r - dx) * (r - dx) + dy * dy > r * r) dx++;
+                if (dx > prev_in) prev_in = dx;
+            }
+            int span = (prev_in - inset) + t;
+            if (span < t) span = t;
+            am_rect(fb, stride, x + inset, y + row, span, 1, c);
+            am_rect(fb, stride, x + w - inset - span, y + row, span, 1, c);
+        }
+    }
+}
+
+/* Semantic RSSI signal color (green/accent strong -> cyan good -> amber weak -> red critical) */
+static uint32_t am_rssi_color(int db, const am_theme_t *t)
+{
+    if (db >= -58) return t->accent;
+    if (db >= -74) return t->data;
+    if (db >= -84) return 0xFFFFB830u;
+    return 0xFFFF5A5Au;
+}
+
+static int am_text_w(const char *s, int scale);
+static void am_text(uint32_t *fb, int stride, int x, int y, const char *s,
+                    int scale, uint32_t c);
+
+/* Pill badge chip (filled tinted pill + crisp rim + centered text) */
+static int am_draw_pill(uint32_t *fb, int stride, int x, int y, int h,
+                        const char *label, int scale, uint32_t bg_col,
+                        int bg_alpha, uint32_t rim_col, uint32_t txt_col)
+{
+    int tw = am_text_w(label, scale);
+    int pad = (scale >= 2) ? 14 : 10;
+    int pw = tw + pad * 2;
+    int r = h / 3;
+    if (r > 7) r = 7;
+    am_round_blend_rect(fb, stride, x, y, pw, h, r, bg_col, bg_alpha);
+    if (rim_col) am_round_frame_rect(fb, stride, x, y, pw, h, r, 1, rim_col);
+    am_text(fb, stride, x + pad, y + (h - 7 * scale) / 2, label, scale, txt_col);
+    return pw;
+}
+
+/* Inline horizontal level bar (e.g. RX gain 1..10) */
+static void am_draw_slider(uint32_t *fb, int stride, int x, int y, int w, int h,
+                           int val, int max_val, uint32_t fill_col, uint32_t track_col)
+{
+    am_round_blend_rect(fb, stride, x, y, w, h, h / 2, track_col, 160);
+    if (max_val > 0 && val > 0) {
+        int fw = (w * am_clampi(val, 0, max_val)) / max_val;
+        if (fw < h) fw = h;
+        if (fw > w) fw = w;
+        am_round_blend_rect(fb, stride, x, y, fw, h, h / 2, fill_col, 235);
+    }
+}
+
 static void am_text(uint32_t *fb, int stride, int x, int y, const char *s,
                     int scale, uint32_t c)
 {
@@ -469,7 +609,7 @@ int am_ppm_load(const char *path, am_image_t *img)
         fclose(f);
         return -1;
     }
-    fgetc(f);
+    if (fgetc(f) == EOF) { fclose(f); return -1; }
     size_t n = (size_t)w * (size_t)h;
     unsigned char *rgb = malloc(n * 3);
     uint32_t *px = malloc(n * sizeof(uint32_t));
@@ -1035,12 +1175,12 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
 static void am_draw_bars(uint32_t *fb, int stride, int x, int y, int db,
                          uint32_t c, uint32_t dim)
 {
-    int level = (db + 90) * 5 / 60; /* -90..-30 -> 0..5 */
+    int level = (db + 92) * 5 / 45; /* -92..-47 dBm -> 0..5 bars */
     level = am_clampi(level, 0, 5);
     for (int i = 0; i < 5; i++) {
         int h = 6 + i * 4;
-        am_rect(fb, stride, x + i * 10, y + 24 - h, 7, h,
-                i < level ? c : dim);
+        am_round_blend_rect(fb, stride, x + i * 10, y + 24 - h, 7, h, 2,
+                            i < level ? c : dim, i < level ? 245 : 130);
     }
 }
 
@@ -1273,80 +1413,266 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
                 t->quiet);
 }
 
-/* Compact top drop-down Quick-Drawer (820x368 at x=550, y=24) floated over
- * live Analog FPV video — leaves ~66% of the 1080p stream completely unobstructed. */
-#define AM_QD_X  550
-#define AM_QD_Y  24
-#define AM_QD_W  820
-#define AM_QD_H  368
-#define AM_QD_ROWS 7
+/* Glassmorphic 2-Tab Analog Quick HUD (980x476 at x=470, y=24, plus 8 px shadow)
+ * Floated over live Analog FPV video — leaves bottom ~55% completely unobstructed
+ * while giving 1-click access to Band/Channel/Video Mode/Aspect/Antenna/Gain/Theme/Grid! */
+#define AM_QD_X    470
+#define AM_QD_Y    24
+#define AM_QD_W    980
+#define AM_QD_H    476
+#define AM_QD_PAD  8
+#define AM_QD_ROWS 8
+
+static const char *const AM_BAND_FULL[11] = {
+    "BOSCAM A", "BOSCAM B", "BOSCAM E", "FATSHARK", "RACEBAND",
+    "LOWBAND", "D-BAND", "U-BAND", "O-BAND", "H-BAND", "X-BAND"
+};
 
 static void am_draw_quick_drawer(uint32_t *fb, int stride, const am_theme_t *t,
                                  const am_settings_t *s, const am_status_t *st,
                                  const am_ui_t *ui)
 {
     const int x = AM_QD_X, y = AM_QD_Y, w = AM_QD_W, h = AM_QD_H;
-    int sc = 2;
+    const int sc = 2;
+    const int tab = am_clampi(ui->quick_tab, 0, 1);
+    const uint32_t hdr_tint = am_mix_rgb(t->ground, t->accent, 34);
+    const uint32_t sub_tint = am_mix_rgb(t->ground, t->line, 48);
+    const uint32_t rim_hi   = am_mix_rgb(t->border, 0xFFFFFFFFu, 52);
 
-    /* Translucent dark slate drop-down card + top header bar */
-    am_blend_rect(fb, stride, x, y, w, h, t->ground, 224);
-    am_blend_rect(fb, stride, x, y, w, 46, 0xFF102638u, 240);
-    am_frame_rect(fb, stride, x, y, w, h, 2, t->border);
-    am_rect(fb, stride, x + 16, y + 10, 5, 26, t->accent);
-    am_text(fb, stride, x + 30, y + 15, "ANALOG QUICK MENU", sc, t->text);
+    /* Feathered shadow + rounded glass card + theme-tinted header */
+    am_shadow_rect(fb, stride, x, y, w, h, 10);
+    am_round_blend_rect(fb, stride, x, y, w, h, 10, t->ground, 228);
+    am_round_blend_rect(fb, stride, x + 2, y + 2, w - 4, 54, 8, hdr_tint, 236);
+    am_round_frame_rect(fb, stride, x, y, w, h, 10, 2, t->border);
+    am_blend_rect(fb, stride, x + 12, y + 2, w - 24, 1, rim_hi, 110);
 
-    /* Right-aligned live RF summary in header */
-    char hdr[64];
-    snprintf(hdr, sizeof hdr, "%s%d %dM  %d DBM",
-             AM_BANDS[s->band], s->channel + 1, s->freq_mhz, st->signal_db);
-    int hw = am_text_w(hdr, sc);
-    am_text(fb, stride, x + w - 20 - hw, y + 15, hdr, sc, t->data);
-    am_rect(fb, stride, x + 2, y + 46, w - 4, 1, t->line);
+    /* Left header: accent bar + wordmark + live Video Mode pill */
+    am_round_blend_rect(fb, stride, x + 20, y + 15, 6, 28, 3, t->accent, 255);
+    am_text(fb, stride, x + 36, y + 21, "ODJI ANALOG", sc, t->text);
+    const char *vm_chip = (s->video_mode == 1) ? "FAST B/W"
+                        : (s->video_mode == 2) ? "RAW CLR"
+                        : "QUALITY CLR";
+    uint32_t vm_col = (s->video_mode == 1) ? 0xFF7DE3FFu
+                    : (s->video_mode == 2) ? 0xFFFFB830u
+                    : t->accent;
+    am_draw_pill(fb, stride, x + 36 + am_text_w("ODJI ANALOG", sc) + 18, y + 16, 26,
+                 vm_chip, 1, vm_col, 48, vm_col, t->text);
 
-    static const char *const LABELS[AM_QD_ROWS] = {
-        "BAND", "CHANNEL", "ANTENNA", "ASPECT", "AUTO SEARCH", "ADVANCED MENU", "EXIT ANALOG"
+    /* Right header: channel pill + 5-bar RSSI meter + semantic dBm badge */
+    int sig_db = st->signal_db;
+    uint32_t rcol = am_rssi_color(sig_db, t);
+    char db_txt[24];
+    snprintf(db_txt, sizeof db_txt, "%d DBM", sig_db);
+    int db_w = am_text_w(db_txt, sc);
+    int db_x = x + w - 24 - db_w;
+    am_text(fb, stride, db_x, y + 21, db_txt, sc, rcol);
+    int bar_x = db_x - 66;
+    am_draw_bars(fb, stride, bar_x, y + 18, sig_db, rcol, t->line);
+
+    char ch_chip[32];
+    snprintf(ch_chip, sizeof ch_chip, "%s%d  %dM",
+             AM_BANDS[s->band], s->channel + 1, s->freq_mhz);
+    int ch_w = am_text_w(ch_chip, sc) + 28;
+    am_draw_pill(fb, stride, bar_x - ch_w - 16, y + 13, 32,
+                 ch_chip, sc, t->data, 42, t->border, t->text);
+
+    /* 2-Tab switcher bar (x+20..x+w-20, y+64..y+98) */
+    am_blend_rect(fb, stride, x + 16, y + 58, w - 32, 1, t->line, 180);
+    static const char *const TABS[2] = { "1  TUNE & VIDEO", "2  DISPLAY & MORE" };
+    int tab_focus = (ui->quick_row < 0);
+    int tw_each = (w - 52) / 2;
+    for (int ti = 0; ti < 2; ti++) {
+        int tx = x + 20 + ti * (tw_each + 12);
+        int ty = y + 65;
+        int th = 32;
+        int active = (ti == tab);
+        if (active) {
+            am_round_blend_rect(fb, stride, tx, ty, tw_each, th, 6, t->accent,
+                                tab_focus ? 86 : 44);
+            am_rect(fb, stride, tx + 10, ty + th - 3, tw_each - 20, 3, t->accent);
+            if (tab_focus)
+                am_round_frame_rect(fb, stride, tx, ty, tw_each, th, 6, 2, t->text);
+        } else {
+            am_round_blend_rect(fb, stride, tx, ty, tw_each, th, 6, sub_tint, 110);
+        }
+        int lw = am_text_w(TABS[ti], sc);
+        am_text(fb, stride, tx + (tw_each - lw) / 2, ty + 9, TABS[ti], sc,
+                active ? t->text : t->quiet);
+    }
+
+    /* Active Tab Rows (8 rows x 40 px = 320 px, y+106..y+426) */
+    static const char *const L_TAB0[AM_QD_ROWS] = {
+        "BAND", "CHANNEL", "VIDEO MODE", "ASPECT RATIO",
+        "ANTENNA", "RX GAIN", "AUTO SEARCH", "EXIT ANALOG"
     };
-    const char *ant_names[5] = { "AUTO (4CH)", "ANT2", "ANT3", "RX0", "RX1" };
-    const char *asp_names[3] = { "4:3", "16:9", "ZOOM" };
-    int sel = am_clampi(ui->quick_row, 0, AM_QD_ROWS - 1);
-    int ry = y + 56;
-    const int rowh = 38;
+    static const char *const L_TAB1[AM_QD_ROWS] = {
+        "THEME", "TV STANDARD", "FINE TUNE", "CHANNEL GRID",
+        "LIVE STATS", "MENU SIDE", "ALL SETTINGS", "EXIT ANALOG"
+    };
+    const char *const *labels = (tab == 0) ? L_TAB0 : L_TAB1;
+    static const char *const ant_names[5] = { "AUTO 4CH", "ANT2", "ANT3", "RX0", "RX1" };
+    static const char *const std_names[3] = { "AUTO", "NTSC", "PAL" };
+
+    int sel = (ui->quick_row >= 0) ? am_clampi(ui->quick_row, 0, AM_QD_ROWS - 1) : -1;
+    int ry = y + 106;
+    const int rowh = 40;
 
     for (int i = 0; i < AM_QD_ROWS; i++) {
         int srow = (i == sel);
+        int is_exit = (i == 7);
+        uint32_t hi_col = is_exit ? 0xFFFFB830u : t->accent;
         if (srow) {
-            am_blend_rect(fb, stride, x + 16, ry - 2, w - 32, rowh - 4, t->accent, 42);
-            am_rect(fb, stride, x + 16, ry - 2, 4, rowh - 4, t->accent);
+            am_round_blend_rect(fb, stride, x + 20, ry + 1, w - 40, rowh - 4, 6, hi_col, 48);
+            am_round_blend_rect(fb, stride, x + 20, ry + 4, 5, rowh - 10, 2, hi_col, 255);
+            am_round_frame_rect(fb, stride, x + 20, ry + 1, w - 40, rowh - 4, 6, 1,
+                                am_mix_rgb(t->border, hi_col, 140));
+        } else if ((i & 1) == 1) {
+            am_round_blend_rect(fb, stride, x + 20, ry + 1, w - 40, rowh - 4, 4, sub_tint, 56);
         }
-        am_text(fb, stride, x + 34, ry + 8, LABELS[i], sc, srow ? t->text : t->quiet);
 
-        char val[48];
-        int is_enum = (i <= 3);
-        switch (i) {
-        case 0: snprintf(val, sizeof val, "%s", AM_BANDS[s->band]); break;
-        case 1: snprintf(val, sizeof val, "%d  (%d MHZ)", s->channel + 1, s->freq_mhz); break;
-        case 2: snprintf(val, sizeof val, "%s", ant_names[am_clampi(s->antenna, 0, 4)]); break;
-        case 3: snprintf(val, sizeof val, "%s", asp_names[am_clampi(s->aspect, 0, 2)]); break;
-        case 4: snprintf(val, sizeof val, "%s", ui->scan_running ? "SCANNING..." : "SCAN"); break;
-        case 5: snprintf(val, sizeof val, "OPEN >"); break;
-        default: snprintf(val, sizeof val, "TO DIGITAL"); break;
-        }
-        int vw = am_text_w(val, sc);
-        int vx = x + w - 48 - vw;
-        uint32_t vcol = srow ? t->accent : (i == 6 ? 0xFFFFB830u : t->data);
-        am_text(fb, stride, vx, ry + 8, val, sc, vcol);
-        if (is_enum && srow) {
-            am_text(fb, stride, vx - 24, ry + 8, "<", sc, t->quiet);
-            am_text(fb, stride, x + w - 34, ry + 8, ">", sc, t->quiet);
+        am_text(fb, stride, x + 38, ry + 12, labels[i], sc,
+                srow ? t->text : (is_exit ? 0xFFFFB830u : t->quiet));
+
+        int rx_end = x + w - 34;
+
+        if (tab == 0 && i == 2) {
+            /* Segmented 3-option pill: QUALITY | FAST BW | RAW */
+            static const char *const V_OPTS[3] = { "QUALITY", "FAST BW", "RAW" };
+            int cur = am_clampi(s->video_mode, 0, 2);
+            int total_w = 0;
+            for (int k = 0; k < 3; k++) total_w += am_text_w(V_OPTS[k], sc) + 24 + (k < 2 ? 8 : 0);
+            int px = rx_end - total_w;
+            for (int k = 0; k < 3; k++) {
+                int on = (k == cur);
+                int pw = am_draw_pill(fb, stride, px, ry + 5, 28, V_OPTS[k], sc,
+                                      on ? t->accent : sub_tint, on ? (srow ? 130 : 84) : 110,
+                                      on ? t->accent : t->line, on ? t->text : t->quiet);
+                px += pw + 8;
+            }
+        } else if (tab == 0 && i == 3) {
+            /* Segmented 3-option pill: 4:3 | 16:9 | ZOOM */
+            static const char *const A_OPTS[3] = { "4:3", "16:9", "ZOOM" };
+            int cur = am_clampi(s->aspect, 0, 2);
+            int total_w = 0;
+            for (int k = 0; k < 3; k++) total_w += am_text_w(A_OPTS[k], sc) + 24 + (k < 2 ? 8 : 0);
+            int px = rx_end - total_w;
+            for (int k = 0; k < 3; k++) {
+                int on = (k == cur);
+                int pw = am_draw_pill(fb, stride, px, ry + 5, 28, A_OPTS[k], sc,
+                                      on ? t->accent : sub_tint, on ? (srow ? 130 : 84) : 110,
+                                      on ? t->accent : t->line, on ? t->text : t->quiet);
+                px += pw + 8;
+            }
+        } else if (tab == 0 && i == 1) {
+            /* CHANNEL: inline 8-channel dot strip + "CH X (5769M)" */
+            char val[48];
+            snprintf(val, sizeof val, "CH %d  (%dM)", s->channel + 1, s->freq_mhz);
+            int vw = am_text_w(val, sc);
+            int vx = rx_end - 22 - vw;
+            am_text(fb, stride, vx, ry + 12, val, sc, srow ? t->accent : t->data);
+            if (srow) {
+                am_text(fb, stride, vx - 22, ry + 12, "<", sc, t->text);
+                am_text(fb, stride, rx_end - 12, ry + 12, ">", sc, t->text);
+            }
+            /* 8-dot channel indicator strip to the left of the readout */
+            int dots_x = vx - 188;
+            for (int c = 0; c < 8; c++) {
+                int cx = dots_x + c * 19;
+                int found = am_scan_found(st, s->band, c);
+                int is_ch = (c == s->channel);
+                uint32_t dc = is_ch ? t->accent : (found ? t->data : t->line);
+                int dh = is_ch ? 18 : (found ? 12 : 8);
+                am_round_blend_rect(fb, stride, cx, ry + 19 - dh / 2, 12, dh, 3, dc,
+                                    is_ch ? 245 : (found ? 200 : 120));
+            }
+        } else if (tab == 0 && i == 5) {
+            /* RX GAIN: inline slider bar + numeric / AUTO readout */
+            char val[24];
+            if (s->gain == 0) snprintf(val, sizeof val, "AUTO");
+            else snprintf(val, sizeof val, "%d / 10", s->gain);
+            int vw = am_text_w(val, sc);
+            int vx = rx_end - 22 - vw;
+            am_text(fb, stride, vx, ry + 12, val, sc, srow ? t->accent : t->data);
+            if (srow) {
+                am_text(fb, stride, vx - 22, ry + 12, "<", sc, t->text);
+                am_text(fb, stride, rx_end - 12, ry + 12, ">", sc, t->text);
+            }
+            am_draw_slider(fb, stride, vx - 196, ry + 14, 152, 10,
+                           s->gain == 0 ? 5 : s->gain, 10,
+                           s->gain == 0 ? t->data : t->accent, t->line);
+        } else {
+            char val[64];
+            int is_enum = 0;
+            if (tab == 0) {
+                switch (i) {
+                case 0:
+                    snprintf(val, sizeof val, "%s  (%s)", AM_BANDS[s->band], AM_BAND_FULL[s->band]);
+                    is_enum = 1;
+                    break;
+                case 4:
+                    snprintf(val, sizeof val, "%s", ant_names[am_clampi(s->antenna, 0, 4)]);
+                    is_enum = 1;
+                    break;
+                case 6:
+                    snprintf(val, sizeof val, "%s", ui->scan_running ? "SCANNING 5.8G..." : "START SCAN");
+                    break;
+                default:
+                    snprintf(val, sizeof val, "BACK TO DJI O4");
+                    break;
+                }
+            } else {
+                switch (i) {
+                case 0:
+                    snprintf(val, sizeof val, "%s", s->theme[0] ? s->theme : t->name);
+                    is_enum = 1;
+                    break;
+                case 1:
+                    snprintf(val, sizeof val, "%s", std_names[am_clampi(s->standard, 0, 2)]);
+                    is_enum = 1;
+                    break;
+                case 2:
+                    if (s->fine_tune == 99) snprintf(val, sizeof val, "AUTO");
+                    else snprintf(val, sizeof val, "%+d MHZ", s->fine_tune);
+                    is_enum = 1;
+                    break;
+                case 3: snprintf(val, sizeof val, "11X8 MATRIX"); break;
+                case 4: snprintf(val, sizeof val, "TELEMETRY"); break;
+                case 5: snprintf(val, sizeof val, "%s", s->menu_side ? "RIGHT" : "LEFT"); is_enum = 1; break;
+                case 6: snprintf(val, sizeof val, "3-BLADE MENU"); break;
+                default: snprintf(val, sizeof val, "BACK TO DJI O4"); break;
+                }
+            }
+            int vw = am_text_w(val, sc);
+            int vx = rx_end - 22 - vw;
+            uint32_t vcol = is_exit ? 0xFFFFB830u : (srow ? t->accent : t->data);
+            am_text(fb, stride, vx, ry + 12, val, sc, vcol);
+            if (is_enum) {
+                if (srow) {
+                    am_text(fb, stride, vx - 22, ry + 12, "<", sc, t->text);
+                    am_text(fb, stride, rx_end - 12, ry + 12, ">", sc, t->text);
+                }
+            } else {
+                am_text(fb, stride, rx_end - 12, ry + 12, ">", sc, srow ? t->text : vcol);
+            }
         }
         ry += rowh;
     }
 
-    am_rect(fb, stride, x + 16, y + h - 38, w - 32, 1, t->line);
-    const char *foot = ui->toast[0]
-        ? ui->toast
-        : "UP/DOWN ROW   LEFT/RIGHT CHANGE   OK SELECT   BACK HIDE";
-    am_text(fb, stride, x + 28, y + h - 24, foot, 1, ui->toast[0] ? t->accent : t->quiet);
+    /* Clean high-contrast footer bar */
+    am_blend_rect(fb, stride, x + 20, y + h - 42, w - 40, 1, t->line, 180);
+    if (ui->toast[0]) {
+        am_draw_pill(fb, stride, x + 24, y + h - 34, 24, ui->toast, 1,
+                     t->accent, 52, t->accent, t->text);
+    } else {
+        const char *foot = tab_focus
+            ? "LEFT/RIGHT SWITCH TAB    DOWN/OK ROWS    BACK HIDE"
+            : "UP/DN ROW   L/R CHANGE   TOP=TAB   OK ACTION   BACK HIDE";
+        am_text(fb, stride, x + 28, y + h - 26, foot, 1, t->quiet);
+    }
+    char ver_txt[32];
+    snprintf(ver_txt, sizeof ver_txt, "THEME: %s", s->theme[0] ? s->theme : t->name);
+    int vtw = am_text_w(ver_txt, 1);
+    am_text(fb, stride, x + w - 28 - vtw, y + h - 26, ver_txt, 1, t->quiet);
 }
 
 static am_rect_t am_effective_panel(const am_theme_t *t,
@@ -1369,13 +1695,16 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
     int alpha = am_clampi(t->bg_alpha + s->brightness, 40, 255);
     char line[256];
 
+    am_shadow_rect(fb, stride, x, y, w, h, 10);
     if (bg && bg->px)
         am_image_blit(fb, stride, bg, x, y, w, h, alpha);
     else
-        am_blend_rect(fb, stride, x, y, w, h, t->ground, alpha);
+        am_round_blend_rect(fb, stride, x, y, w, h, 10, t->ground, alpha);
 
-    am_frame_rect(fb, stride, x, y, w, h, 2, t->border);
-    am_rect(fb, stride, x + 24, y + 22, 6, 34, t->accent);
+    am_round_blend_rect(fb, stride, x + 2, y + 2, w - 4, 72, 8,
+                        am_mix_rgb(t->ground, t->accent, 28), 220);
+    am_round_frame_rect(fb, stride, x, y, w, h, 10, 2, t->border);
+    am_round_blend_rect(fb, stride, x + 24, y + 22, 6, 34, 3, t->accent, 255);
     am_text(fb, stride, x + 42, y + 22, "ODJI", 3, t->text);
 
     am_draw_menu(fb, stride, t, s, st, ui, x, y, w, h);
@@ -1523,8 +1852,16 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
         return 3;
     }
     if (key == 158 || key == 1) { /* BACK or ESC */
-        if (ui->stats) { ui->stats = 0; return 0; }
-        if (ui->channel_panel) { ui->channel_panel = 0; return 0; }
+        if (ui->stats) {
+            ui->stats = 0;
+            if (ui->from_quick) { ui->quick_drawer = 1; ui->from_quick = 0; }
+            return 0;
+        }
+        if (ui->channel_panel) {
+            ui->channel_panel = 0;
+            if (ui->from_quick) { ui->quick_drawer = 1; ui->from_quick = 0; }
+            return 0;
+        }
         if (ui->editing) {
             int was_theme = 0;
             int c2 = 0;
@@ -1551,42 +1888,98 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             ui->backend_dirty = 1;
             return 3;
         }
+        if (!ui->quick_drawer && ui->from_quick) {
+            ui->quick_drawer = 1;
+            ui->from_quick = 0;
+            return 0;
+        }
         return 1;
     }
 
-    /* Compact Top Quick-Drawer navigation (Goggles 3 5D stick: 108=UP, 103=DOWN, 106=LEFT, 105=RIGHT) */
+    /* 2-Tab Glassmorphic Quick HUD navigation (Goggles 3 5D stick: 108=UP, 103=DOWN, 106=LEFT, 105=RIGHT) */
     if (ui->quick_drawer) {
-        int r = am_clampi(ui->quick_row, 0, AM_QD_ROWS - 1);
-        if (key == 108) { ui->quick_row = (r + AM_QD_ROWS - 1) % AM_QD_ROWS; return 0; } /* physical UP */
-        if (key == 103) { ui->quick_row = (r + 1) % AM_QD_ROWS; return 0; }              /* physical DOWN */
-        if (key == 106 || key == 105) {
-            int dir = (key == 105) ? 1 : -1; /* 106=physical LEFT (-1), 105=physical RIGHT (+1) */
-            if (r == 0) { am_change(R_BAND, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
-            if (r == 1) { am_change(R_CHANNEL, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
-            if (r == 2) { am_change(R_ANTENNA, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
-            if (r == 3) { am_change(R_ASPECT, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+        int tab = am_clampi(ui->quick_tab, 0, 1);
+        /* Tab header focus (quick_row == -1) */
+        if (ui->quick_row < 0) {
+            if (key == 106 || key == 105) { ui->quick_tab = tab ^ 1; return 0; }
+            if (key == 103 || key == 28)  { ui->quick_row = 0; return 0; }
+            if (key == 108)               { ui->quick_row = AM_QD_ROWS - 1; return 0; }
             return 0;
         }
-        if (key == 28) { /* OK */
-            if (r == 0) { am_change(R_BAND, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
-            if (r == 1) { am_change(R_CHANNEL, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
-            if (r == 2) { am_change(R_ANTENNA, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
-            if (r == 3) { am_change(R_ASPECT, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
-            if (r == 4) {
-                ui->scan_running = 1;
-                ui->scan_start = now_ms;
-                snprintf(ui->action, sizeof ui->action, "search common");
-                am_toast(ui, "SCANNING 5.8 GHZ...");
-                return 3;
-            }
-            if (r == 5) {
-                ui->quick_drawer = 0;
-                ui->blade = 1;
-                ui->tab[1] = 0;
-                ui->row[1] = 0;
+        int r = am_clampi(ui->quick_row, 0, AM_QD_ROWS - 1);
+        if (key == 108) { /* physical UP: from row 0 moves cleanly into Tab Bar! */
+            ui->quick_row = (r == 0) ? -1 : (r - 1);
+            return 0;
+        }
+        if (key == 103) { /* physical DOWN */
+            ui->quick_row = (r + 1 < AM_QD_ROWS) ? (r + 1) : -1;
+            return 0;
+        }
+        if (key == 106 || key == 105) {
+            int dir = (key == 105) ? 1 : -1;
+            if (tab == 0) {
+                if (r == 0) { am_change(R_BAND, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 1) { am_change(R_CHANNEL, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 2) { am_change(R_VIDEO_MODE, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 3) { am_change(R_ASPECT, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 4) { am_change(R_ANTENNA, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 5) { am_change(R_GAIN, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                /* Action rows: LEFT/RIGHT conveniently switches quick tabs */
+                ui->quick_tab = tab ^ 1;
+                return 0;
+            } else {
+                if (r == 0) { am_change(R_THEME, s, dir, theme_count); ui->dirty = 1; return 2; }
+                if (r == 1) { am_change(R_STANDARD, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 2) { am_change(R_FINE, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 5) { am_change(R_MENU_SIDE, s, dir, theme_count); ui->dirty = 1; return 3; }
+                ui->quick_tab = tab ^ 1;
                 return 0;
             }
-            if (r == 6) {
+        }
+        if (key == 28) { /* OK */
+            if (tab == 0) {
+                if (r == 0) { am_change(R_BAND, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 1) { am_change(R_CHANNEL, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 2) { am_change(R_VIDEO_MODE, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 3) { am_change(R_ASPECT, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 4) { am_change(R_ANTENNA, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 5) { am_change(R_GAIN, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 6) {
+                    ui->scan_running = 1;
+                    ui->scan_start = now_ms;
+                    snprintf(ui->action, sizeof ui->action, "search common");
+                    am_toast(ui, "SCANNING 5.8 GHZ...");
+                    return 3;
+                }
+            } else {
+                if (r == 0) { am_change(R_THEME, s, 1, theme_count); ui->dirty = 1; return 2; }
+                if (r == 1) { am_change(R_STANDARD, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 2) { am_change(R_FINE, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+                if (r == 3) {
+                    ui->quick_drawer = 0;
+                    ui->from_quick = 1;
+                    ui->channel_panel = 1;
+                    ui->chan_band = s->band;
+                    ui->chan_ch = s->channel;
+                    return 0;
+                }
+                if (r == 4) {
+                    ui->quick_drawer = 0;
+                    ui->from_quick = 1;
+                    ui->stats = 1;
+                    return 0;
+                }
+                if (r == 5) { am_change(R_MENU_SIDE, s, 1, theme_count); ui->dirty = 1; return 3; }
+                if (r == 6) {
+                    ui->quick_drawer = 0;
+                    ui->from_quick = 1;
+                    ui->blade = 1;
+                    ui->tab[1] = 0;
+                    ui->row[1] = 0;
+                    return 0;
+                }
+            }
+            if (r == 7) {
                 if (st->armed) { am_toast(ui, "REFUSED: ARMED"); return 0; }
                 s->mode = 0;
                 ui->dirty = 1;
@@ -2010,6 +2403,10 @@ static int g_panel_valid;
 static time_t g_theme_mtime;
 static int g_theme_count;
 static char g_theme_names[16][64];
+static pthread_mutex_t g_state_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile unsigned long g_menu_rev = 1;
+static unsigned long g_layer_rev = 0;
+static am_rect_t g_layer_rect = {0, 0, 0, 0};
 
 static void am_log(const char *fmt, ...)
 {
@@ -2159,8 +2556,17 @@ static void am_handle_result(int r)
         unlink(AM_FLAG_ON);
         am_log("back -> close");
     } else if (r == 2) {
+        pthread_mutex_lock(&g_state_mtx);
+        int want = g_set.theme_idx;
         am_scan_themes();
+        if (want >= 0 && want < g_theme_count) g_set.theme_idx = want;
         am_load_theme(g_set.theme_idx);
+        char tmsg[64];
+        snprintf(tmsg, sizeof tmsg, "THEME: %s", g_set.theme);
+        am_toast(&g_ui, tmsg);
+        g_menu_rev++;
+        pthread_mutex_unlock(&g_state_mtx);
+        am_write_conf();
     } else if (r == 3 || r == 4) {
         am_write_conf();
         if (g_ui.action[0]) {
@@ -2220,14 +2626,10 @@ static void am_blit(void)
     am_blit_rect(g_canvas, g_surf, g_nsurf, g_have, &g_panel);
 }
 
-static pthread_mutex_t g_state_mtx = PTHREAD_MUTEX_INITIALIZER;
-static volatile unsigned long g_menu_rev = 1;
-static unsigned long g_layer_rev = 0;
-static am_rect_t g_layer_rect = {0, 0, 0, 0};
-
 static int am_live_analog_active(void)
 {
-    return access("/tmp/odji-sdr-canvas.bin", F_OK) == 0;
+    return (access("/tmp/odji-sdr-shm.bin", F_OK) == 0 ||
+            access("/tmp/odji-sdr-canvas.bin", F_OK) == 0);
 }
 
 ODJI_MOD_API_EXPORT unsigned long odji_analog_menu_version(void)
@@ -2237,7 +2639,7 @@ ODJI_MOD_API_EXPORT unsigned long odji_analog_menu_version(void)
 
 /* Pre-renders the menu into cached RGBA g_canvas ONLY when g_menu_rev changes,
  * then composites only the active menu bounding rect onto caller's cached RAM
- * framebuffer using branchless ARM64 NEON (8 px/iter, ~0.2 ms Quick-Drawer). */
+ * framebuffer using branchless ARM64 NEON (8 px/iter, ~0.2 ms Quick HUD). */
 ODJI_MOD_API_EXPORT int odji_analog_menu_composite_rect(uint32_t *fb, int stride,
                                                         int *out_x, int *out_y,
                                                         int *out_w, int *out_h)
@@ -2252,11 +2654,31 @@ ODJI_MOD_API_EXPORT int odji_analog_menu_composite_rect(uint32_t *fb, int stride
     if (g_layer_rev != rev) {
         am_rect_t r;
         if (g_ui.quick_drawer) {
-            r.x = AM_QD_X; r.y = AM_QD_Y; r.w = AM_QD_W; r.h = AM_QD_H;
+            r.x = AM_QD_X - AM_QD_PAD;
+            r.y = AM_QD_Y - AM_QD_PAD;
+            r.w = AM_QD_W + 2 * AM_QD_PAD;
+            r.h = AM_QD_H + 2 * AM_QD_PAD;
         } else {
             r = am_effective_panel(&g_theme, &g_set);
+            r.x -= AM_QD_PAD; r.y -= AM_QD_PAD;
+            r.w += 2 * AM_QD_PAD; r.h += 2 * AM_QD_PAD;
         }
-        /* Clear only the active menu bounding box to transparent (alpha=0) */
+        if (r.x < 0) { r.w += r.x; r.x = 0; }
+        if (r.y < 0) { r.h += r.y; r.y = 0; }
+        if (r.x + r.w > AM_FRAME_W) r.w = AM_FRAME_W - r.x;
+        if (r.y + r.h > AM_FRAME_H) r.h = AM_FRAME_H - r.y;
+
+        /* Clear old rect too if layout switched (Quick HUD <-> Full Menu) */
+        if (g_layer_rect.w > 0 && g_layer_rect.h > 0) {
+            int oy0 = g_layer_rect.y < 0 ? 0 : g_layer_rect.y;
+            int oy1 = g_layer_rect.y + g_layer_rect.h > AM_FRAME_H ? AM_FRAME_H : g_layer_rect.y + g_layer_rect.h;
+            int ox0 = g_layer_rect.x < 0 ? 0 : g_layer_rect.x;
+            int ox1 = g_layer_rect.x + g_layer_rect.w > AM_FRAME_W ? AM_FRAME_W : g_layer_rect.x + g_layer_rect.w;
+            if (ox1 > ox0) {
+                for (int py = oy0; py < oy1; py++)
+                    memset(g_canvas + (long)py * AM_FRAME_W + ox0, 0, (size_t)(ox1 - ox0) * 4u);
+            }
+        }
         for (int py = r.y; py < r.y + r.h; py++) {
             memset(g_canvas + (long)py * AM_FRAME_W + r.x, 0, (size_t)r.w * 4u);
         }
@@ -2439,10 +2861,14 @@ static void *am_worker(void *arg)
             g_set.mode = live_analog ? 1 : 0;
             am_scan_themes();
             am_load_theme(g_set.theme_idx);
-            /* In active Analog view: open compact Top Quick-Drawer over live video!
+            /* In active Analog view: open compact 2-tab Quick HUD over live video!
              * In stock Digital view: open full menu on ANALOG blade. */
             g_ui.quick_drawer = live_analog ? 1 : 0;
+            g_ui.quick_tab = 0;
             g_ui.quick_row = 0;
+            g_ui.from_quick = 0;
+            g_ui.channel_panel = 0;
+            g_ui.stats = 0;
             g_ui.blade = 1;
             g_ui.tab[1] = 0;
             g_ui.row[1] = 0;
@@ -2454,7 +2880,7 @@ static void *am_worker(void *arg)
             g_on = 1;
             pthread_mutex_unlock(&g_state_mtx);
             opened_ms = ms;
-            /* Open & drain any queued evdev events (e.g. the held Stick-UP that opened us) */
+            /* Open & drain any queued evdev events (e.g. OK / Stick-UP that opened us) */
             if (fd0 < 0) fd0 = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
             if (fd2 < 0) fd2 = open("/dev/input/event2", O_RDONLY | O_NONBLOCK);
             if (fd3 < 0) fd3 = open("/dev/input/event3", O_RDONLY | O_NONBLOCK);
@@ -2469,10 +2895,20 @@ static void *am_worker(void *arg)
         if (on && ms - g_last_status > 1000) {
             char sbuf[2048];
             if (am_read_file(AM_STATUS, sbuf, sizeof sbuf) > 0) {
-                pthread_mutex_lock(&g_state_mtx);
-                am_status_parse(sbuf, &g_st);
-                g_menu_rev++;
-                pthread_mutex_unlock(&g_state_mtx);
+                am_status_t next_st = g_st;
+                am_status_parse(sbuf, &next_st);
+                if (next_st.link != g_st.link ||
+                    next_st.armed != g_st.armed ||
+                    next_st.signal_db != g_st.signal_db ||
+                    next_st.temp_c != g_st.temp_c ||
+                    next_st.recording != g_st.recording ||
+                    strcmp(next_st.scan_mask, g_st.scan_mask) != 0 ||
+                    (g_ui.stats && next_st.frames != g_st.frames)) {
+                    pthread_mutex_lock(&g_state_mtx);
+                    g_st = next_st;
+                    g_menu_rev++;
+                    pthread_mutex_unlock(&g_state_mtx);
+                }
             }
             g_last_status = ms;
         }
@@ -2482,8 +2918,12 @@ static void *am_worker(void *arg)
             snprintf(p, sizeof p, "%s/%s/theme.json", AM_THEME_DIR,
                      g_theme_names[g_set.theme_idx]);
             struct stat stt;
-            if (stat(p, &stt) == 0 && stt.st_mtime != g_theme_mtime)
+            if (stat(p, &stt) == 0 && stt.st_mtime != g_theme_mtime) {
+                pthread_mutex_lock(&g_state_mtx);
                 am_load_theme(g_set.theme_idx);
+                g_menu_rev++;
+                pthread_mutex_unlock(&g_state_mtx);
+            }
         }
         if (on && g_ui.toast[0] && ms > g_ui.toast_until) {
             pthread_mutex_lock(&g_state_mtx);
@@ -2534,8 +2974,10 @@ static void *am_worker(void *arg)
                     /* value 1 = press, value 2 = kernel autorepeat. Repeats
                      * make long frequency/brightness edits usable; never let
                      * a repeat hit OK or BACK. */
-                    /* Ignore lingering physical Stick-UP (108) repeats right after hold-UP opened the menu */
+                    /* Ignore lingering Stick-UP (108) or OK (28) events right after opening the menu */
                     if (ev.code == 108 && (ms - opened_ms) < 400L)
+                        continue;
+                    if (ev.code == 28 && (ms - opened_ms) < 280L)
                         continue;
                     if (ev.value == 2 &&
                         !(ev.code == 103 || ev.code == 105 ||

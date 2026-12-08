@@ -52,6 +52,7 @@ typedef unsigned long      size_t;
 #define USBDEVFS_REAPURB          0x4008550cUL
 #define USBDEVFS_CLAIMINTERFACE   0x8004550fUL
 #define USBDEVFS_RELEASEINTERFACE 0x80045510UL
+#define USBDEVFS_CLEAR_HALT       0x80045515UL
 #define USBDEVFS_URB_TYPE_BULK    3u
 
 struct usbdevfs_bulktransfer {
@@ -111,6 +112,8 @@ struct linux_dirent64 {
 #define CMD_IQ_STREAM_I8     12u
 #define CMD_IQ_STREAM_RAW    13u
 #define CMD_RESTORE_DIGITAL  14u
+#define CMD_IQ_FIELD_FM      15u
+#define CMD_SET_RX_GAIN      16u
 
 struct __attribute__((packed)) odji_req {
     u32 magic, cmd, a0, a1, a2, a3;
@@ -504,12 +507,13 @@ int c_main(int argc, char **argv)
         out_str(" dt_ms="); out_u64(dt / 1000u); out_str("\n");
         if (rsp.status != 0) rc = 1;
     } else if (streq(op, "stream")) {
-        /* stream [total_hex] [decim] [ant_0or1] [shift] [outfile_or_dash] */
+        /* stream [total_hex] [decim] [ant_0or1] [shift] [outfile_or_dash] [async] */
         u32 total = (argc >= 3) ? parse_hex(argv[2]) : 0x00400000u;
-        u32 decim = (argc >= 4) ? parse_dec(argv[3]) : 2u;
+        u32 decim = (argc >= 4) ? parse_dec(argv[3]) : 1u;
         u32 ant   = (argc >= 5) ? parse_dec(argv[4]) : 0u;
-        u32 shift = (argc >= 6) ? parse_dec(argv[5]) : 0u;
+        u32 shift = (argc >= 6) ? (u32)parse_dec(argv[5]) : 0xffu;
         const char *outpath = (argc >= 7) ? argv[6] : NULL;
+        int want_async = (argc >= 8 && streq(argv[7], "async")) ? 1 : 0;
         s64 ofd = -1;
         if (outpath && !(outpath[0] == '-' && outpath[1] == 0)) {
             ofd = sys_open(outpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -521,19 +525,66 @@ int c_main(int argc, char **argv)
             if (ofd >= 0) sys_close((int)ofd);
             rc = 1; goto out;
         }
+        u32 expected = rsp.len;
         u32 got = 0;
-        while (got < rsp.len) {
-            u32 rem = rsp.len - got;
-            u32 chunk = rem > 32768u ? 32768u : rem;
-            s64 n = bulk_xfer(fd, EP_IN, g_xfer_buf, chunk, 5000);
-            if (n < 0) { err_str("ERROR: stream bulk IN rc="); out_s64(n); err_str("\n"); rc = 1; break; }
-            if (n == 0) continue;
-            if (ofd >= 0) sys_write((int)ofd, g_xfer_buf, (size_t)n);
-            got += (u32)n;
+        if (want_async) {
+            const u32 urb_sz = 16384u;
+            u32 queued = 0, submitted = 0;
+            struct usbdevfs_urb urbs[RAW_ASYNC_URBS];
+            for (u32 i = 0; i < RAW_ASYNC_URBS && submitted < expected; i++) {
+                for (u32 b = 0; b < (u32)sizeof(urbs[i]); b++) ((u8 *)&urbs[i])[b] = 0;
+                u32 rem = expected - submitted;
+                u32 chunk = rem > urb_sz ? urb_sz : rem;
+                urbs[i].type = USBDEVFS_URB_TYPE_BULK;
+                urbs[i].endpoint = EP_IN;
+                urbs[i].buffer = g_async_buf[i];
+                urbs[i].buffer_length = (int)chunk;
+                urbs[i].usercontext = (void *)(u64)i;
+                s64 sr = sys_ioctl(fd, USBDEVFS_SUBMITURB, &urbs[i]);
+                if (sr < 0) { err_str("SUBMITURB rc="); out_s64(sr); err_str("\n"); break; }
+                submitted += chunk;
+                queued++;
+            }
+            while (queued > 0) {
+                struct usbdevfs_urb *reaped = NULL;
+                if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0 || !reaped) { rc = 1; break; }
+                queued--;
+                if (reaped->status < 0) { err_str("ERROR: URB status="); out_s64(reaped->status); err_str("\n"); rc = 1; break; }
+                u32 alen = (u32)reaped->actual_length;
+                if (alen > 0) {
+                    if (ofd >= 0) sys_write((int)ofd, reaped->buffer, alen);
+                    got += alen;
+                }
+                if (submitted < expected) {
+                    u32 rem = expected - submitted;
+                    u32 chunk = rem > urb_sz ? urb_sz : rem;
+                    reaped->status = 0; reaped->actual_length = 0; reaped->buffer_length = (int)chunk;
+                    if (sys_ioctl(fd, USBDEVFS_SUBMITURB, reaped) < 0) { rc = 1; break; }
+                    submitted += chunk;
+                    queued++;
+                }
+            }
+            while (queued > 0) {
+                struct usbdevfs_urb *reaped = NULL;
+                for (u32 i = 0; i < RAW_ASYNC_URBS; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
+                if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                queued--;
+            }
+        } else {
+            while (got < expected) {
+                u32 rem = expected - got;
+                u32 chunk = rem > 32768u ? 32768u : rem;
+                s64 n = bulk_xfer(fd, EP_IN, g_xfer_buf, chunk, 5000);
+                if (n < 0) { err_str("ERROR: stream bulk IN rc="); out_s64(n); err_str("\n"); rc = 1; break; }
+                if (n == 0) continue;
+                if (ofd >= 0) sys_write((int)ofd, g_xfer_buf, (size_t)n);
+                got += (u32)n;
+            }
         }
         if (ofd >= 0) sys_close((int)ofd);
         u64 dt = now_us() - t0;
-        out_str("STREAM_I8 ant="); out_u64(ant);
+        out_str("STREAM_I8 "); out_str(want_async ? "async" : "sync");
+        out_str(" ant="); out_u64(ant);
         out_str(" decim="); out_u64(decim);
         out_str(" bytes="); out_u64(got);
         out_str(" in "); print_rate(got, dt); out_str("\n");
@@ -645,6 +696,49 @@ int c_main(int argc, char **argv)
         out_str(" tap="); out_u64(tap);
         out_str(" bytes="); out_u64(got);
         out_str(" in "); print_rate(got, dt); out_str("\n");
+    } else if (streq(op, "fieldfm")) {
+        /* fieldfm [bytes_hex] [ant_0or1] [bw_dec] [wait_win_0or1] [outfile_or_dash] */
+        u32 total = (argc >= 3) ? parse_hex(argv[2]) : 327680u;
+        u32 ant   = (argc >= 4) ? parse_dec(argv[3]) : 0u;
+        u32 bw    = (argc >= 5) ? parse_dec(argv[4]) : 4u;
+        u32 waitw = (argc >= 6) ? parse_dec(argv[5]) : 1u;
+        const char *outpath = (argc >= 7) ? argv[6] : NULL;
+        u64 t0 = now_us();
+        struct odji_rsp rsp;
+        if (send_cmd_hdr(fd, CMD_IQ_FIELD_FM, total, ant, bw, waitw, &rsp, 5000) != 0) { rc = 1; goto out; }
+        if (rsp.len > sizeof(g_xfer_buf)) { rc = 1; goto out; }
+        if (rsp.len > 0 && bulk_read_exact(fd, g_xfer_buf, rsp.len, 5000) != 0) { rc = 1; goto out; }
+        u64 dt = now_us() - t0;
+        if (outpath && !(outpath[0] == '-' && outpath[1] == 0)) {
+            if (write_file_all(outpath, g_xfer_buf, rsp.len) != 0) { rc = 1; goto out; }
+        }
+        out_str("FIELD_FM ant="); out_u64(ant);
+        out_str(" bytes="); out_u64(rsp.len);
+        out_str(" pk="); out_u64((rsp.status >> 16) & 0xffffu);
+        out_str(" ovr="); out_u64(rsp.status & 0xffffu);
+        out_str(" in "); print_rate(rsp.len, dt); out_str("\n");
+    } else if (streq(op, "gain") && argc >= 3) {
+        u32 arg = 10u;
+        u32 mask = (argc >= 4) ? parse_hex(argv[3]) : 0u;
+        if (streq(argv[2], "restore") || streq(argv[2], "stock")) {
+            arg = 0xffu;
+        } else if (streq(argv[2], "raw") && argc >= 5) {
+            u32 r21 = parse_hex(argv[3]) & 0xfeu;
+            u32 r25 = parse_hex(argv[4]) & 0x7fu;
+            arg = 0x80000000u | (r21 << 8) | r25;
+            mask = (argc >= 6) ? parse_hex(argv[5]) : 0u;
+        } else {
+            arg = parse_dec(argv[2]);
+        }
+        struct odji_rsp rsp;
+        u32 res[4] = {0, 0, 0, 0};
+        if (send_cmd_hdr(fd, CMD_SET_RX_GAIN, arg, mask, 0, 0, &rsp, 3000) != 0 ||
+            bulk_read_exact(fd, (u8 *)res, sizeof(res), 3000) != 0) { rc = 1; goto out; }
+        out_str("SET_RX_GAIN status=0x"); out_hex32(rsp.status);
+        out_str(" r21=0x"); out_hex32(res[0]);
+        out_str(" r25=0x"); out_hex32(res[1]);
+        out_str(" tpls="); out_u64(res[2]);
+        out_str(" rb21=0x"); out_hex32(res[3]); out_str("\n");
     } else if (streq(op, "restore")) {
         struct odji_rsp rsp;
         u32 rb = 0;
@@ -654,21 +748,76 @@ int c_main(int argc, char **argv)
         out_str(" scan_bw=0x"); out_hex32(rb); out_str("\n");
     } else if (streq(op, "bench")) {
         u32 total = (argc >= 3) ? parse_hex(argv[2]) : 0x00800000u; /* 8 MiB */
-        u32 src   = (argc >= 4) ? parse_hex(argv[3]) : 0x731d8000u;
+        u32 src   = (argc >= 4) ? parse_hex(argv[3]) : 0x73280000u;
+        int want_async = (argc >= 5 && streq(argv[4], "async")) ? 1 : 0;
         u64 t0 = now_us();
         struct odji_rsp rsp;
         if (send_cmd_hdr(fd, CMD_BENCH_TX, total, src, 0, 0, &rsp, 5000) != 0) { rc = 1; goto out; }
+        u32 expected = rsp.len;
         u32 got = 0;
-        while (got < rsp.len) {
-            u32 rem = rsp.len - got;
-            u32 chunk = rem > 65536u ? 65536u : rem;
-            s64 n = bulk_xfer(fd, EP_IN, g_xfer_buf, chunk, 5000);
-            if (n < 0) { err_str("ERROR: bench bulk IN\n"); rc = 1; goto out; }
-            got += (u32)n;
+        if (want_async) {
+            const u32 urb_sz = 16384u;
+            u32 queued = 0, submitted = 0;
+            struct usbdevfs_urb urbs[RAW_ASYNC_URBS];
+            for (u32 i = 0; i < RAW_ASYNC_URBS && submitted < expected; i++) {
+                for (u32 b = 0; b < (u32)sizeof(urbs[i]); b++) ((u8 *)&urbs[i])[b] = 0;
+                u32 rem = expected - submitted;
+                u32 chunk = rem > urb_sz ? urb_sz : rem;
+                urbs[i].type = USBDEVFS_URB_TYPE_BULK;
+                urbs[i].endpoint = EP_IN;
+                urbs[i].buffer = g_async_buf[i];
+                urbs[i].buffer_length = (int)chunk;
+                urbs[i].usercontext = (void *)(u64)i;
+                s64 sr = sys_ioctl(fd, USBDEVFS_SUBMITURB, &urbs[i]);
+                if (sr < 0) { err_str("SUBMITURB rc="); out_s64(sr); err_str("\n"); break; }
+                submitted += chunk;
+                queued++;
+            }
+            while (queued > 0) {
+                struct usbdevfs_urb *reaped = NULL;
+                if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0 || !reaped) { rc = 1; break; }
+                queued--;
+                if (reaped->status < 0) { err_str("URB st="); out_s64(reaped->status); err_str("\n"); rc = 1; break; }
+                got += (u32)reaped->actual_length;
+                if (submitted < expected) {
+                    u32 rem = expected - submitted;
+                    u32 chunk = rem > urb_sz ? urb_sz : rem;
+                    reaped->status = 0; reaped->actual_length = 0; reaped->buffer_length = (int)chunk;
+                    if (sys_ioctl(fd, USBDEVFS_SUBMITURB, reaped) < 0) { rc = 1; break; }
+                    submitted += chunk;
+                    queued++;
+                }
+            }
+            while (queued > 0) {
+                struct usbdevfs_urb *reaped = NULL;
+                for (u32 i = 0; i < RAW_ASYNC_URBS; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
+                if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                queued--;
+            }
+        } else {
+            while (got < expected) {
+                u32 rem = expected - got;
+                u32 chunk = rem > 65536u ? 65536u : rem;
+                s64 n = bulk_xfer(fd, EP_IN, g_xfer_buf, chunk, 5000);
+                if (n < 0) { err_str("ERROR: bench bulk IN\n"); rc = 1; goto out; }
+                got += (u32)n;
+            }
         }
         u64 dt = now_us() - t0;
-        out_str("BENCH src=0x"); out_hex32(src); out_str(" bytes="); out_u64(got);
+        out_str("BENCH "); out_str(want_async ? "async" : "sync");
+        out_str(" src=0x"); out_hex32(src); out_str(" bytes="); out_u64(got);
         out_str(" in "); print_rate(got, dt); out_str("\n");
+    } else if (streq(op, "drain")) {
+        u32 ep_in = EP_IN, ep_out = EP_OUT;
+        sys_ioctl(fd, USBDEVFS_CLEAR_HALT, &ep_in);
+        sys_ioctl(fd, USBDEVFS_CLEAR_HALT, &ep_out);
+        u64 drained = 0;
+        for (u32 i = 0; i < 512u; i++) {
+            s64 n = bulk_xfer(fd, EP_IN, g_xfer_buf, 4096u, 120);
+            if (n <= 0) break;
+            drained += (u64)n;
+        }
+        out_str("DRAINED bytes="); out_u64(drained); out_str("\n");
     } else {
         err_str("Unknown op\n");
         rc = 2;

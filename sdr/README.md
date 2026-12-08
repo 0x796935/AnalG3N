@@ -24,6 +24,9 @@ See [`../findings/sdr/sparrow2-architecture.md`](../findings/sdr/sparrow2-archit
 | `sparrow2_lk_dump.py` | Host PC | Cross-platform helper library + plaintext RAM dumper for Sparrow2 LK (`] `) UART console + fastboot (`e3t_zv300` & `e3t_zv902`). |
 | `odji_analog_start.sh` | Host PC | One-command bringup, deployment to `/data/local/tmp/odji/`, daemon launch, `--status`, and `--stop` stock restore. |
 | `iq_inspect.py` | Host PC | Offline spectrum / DC / PSD analyzer for captured `RXDFE` binary I/Q dumps. |
+| `odji_boot.c` / `odji_boot.sh` / `odji_uninstall.sh` / `test_dlopen_gps.c` | E3T Linux (ARM64) | Reboot-persistent `/vendor/odji/` boot trigger (`b.so`, `4,048 B`, `-nostdlib` raw syscalls, 0 `DT_NEEDED`), native `dji_services` self-healing watchdog launcher, clean factory-stock uninstaller, and live `dlopen()` + HMI pre-flight verifier. |
+| `atan2_6x6_itcm.h` | Sparrow2 AP (Cortex-M7) | Zero-wait-state 6×6 ITCM atan2 lookup table used by the `v8.0` zero-spill Thumb-2 `m7_fm_loop4_asm` FM discriminator. |
+| `s2_rf_switch.sh` | E3T Linux (ARM64) | Standalone on-device volatile RF setup/revert script (`setup` / `revert` / `status`) with live modal popup progress (`/tmp/odji-rf-popup.txt`) and `/vendor/odji` + `/data/local/tmp` path resolution. |
 | `die-usb/` | E3T Linux (ARM64) | Freestanding `usbfs`-only BootROM (`2ca3:0040`) & LK (`18d1:d00d`) loader (`die_probe.c`) — no `libusb` required. |
 
 ---

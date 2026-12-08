@@ -76,3 +76,8 @@ fi
 if [ -f die-usb/build.sh ] && command -v clang >/dev/null 2>&1; then
     sh die-usb/build.sh
 fi
+
+if [ -f odji_boot.c ] && command -v clang >/dev/null 2>&1; then
+    clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -Os -Wall -Wextra -fPIC -nostdlib -nostdinc -fno-builtin -fno-stack-protector -shared -Wl,-soname,libodji_boot.so -Wl,--build-id=none -Wl,-z,max-page-size=4096 -o libodji_boot.so odji_boot.c
+    echo "Built libodji_boot.so ($(wc -c < libodji_boot.so) bytes)"
+fi

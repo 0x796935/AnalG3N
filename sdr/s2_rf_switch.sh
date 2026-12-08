@@ -16,8 +16,17 @@
 # the goggles completely clears the analog image and restores stock DJI O4 RF.
 
 ODJI_DIR="/data/local/tmp/odji"
-DIE_PROBE="/data/local/tmp/die_probe"
-USB3_CTL="/data/local/tmp/s2_usb3_ctl" 
+VENDOR_ODJI="/vendor/odji"
+if [ -x "$VENDOR_ODJI/die_probe" ]; then
+    DIE_PROBE="$VENDOR_ODJI/die_probe"
+else
+    DIE_PROBE="/data/local/tmp/die_probe"
+fi
+if [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
+    USB3_CTL="$VENDOR_ODJI/s2_usb3_ctl"
+else
+    USB3_CTL="/data/local/tmp/s2_usb3_ctl"
+fi
 POPUP_FILE="/tmp/odji-rf-popup.txt"
 POPUP_TMP="/tmp/odji-rf-popup.tmp"
 UART_LOG="/tmp/odji-lk-uart.log"

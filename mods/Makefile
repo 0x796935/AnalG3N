@@ -23,6 +23,7 @@ MODS    := $(BUILD)/mod_menu_inject.so \
            $(BUILD)/mod_sdr_view.so \
            $(BUILD)/mod_input_guard.so \
            $(BUILD)/mod_display_hook.so \
+           $(BUILD)/mod_switch_aircraft.so \
            $(BUILD)/mod_sounds.so \
            $(BUILD)/mod_background.so
 
@@ -58,6 +59,9 @@ $(BUILD)/mod_input_guard.so: mods/input-guard/input_guard.c api.h | $(BUILD)
 $(BUILD)/mod_display_hook.so: mods/display-hook/display_hook.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
+$(BUILD)/mod_switch_aircraft.so: mods/switch-aircraft/switch_aircraft.c api.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
 $(BUILD)/mod_sounds.so: mods/sounds/sounds.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
@@ -72,6 +76,7 @@ check-host:
 	    mods/sdr-view/sdr_view.c \
 	    mods/input-guard/input_guard.c \
 	    mods/display-hook/display_hook.c \
+	    mods/switch-aircraft/switch_aircraft.c \
 	    mods/sounds/sounds.c \
 	    mods/background/background.c
 	@echo "host syntax OK"

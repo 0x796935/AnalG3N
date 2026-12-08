@@ -150,7 +150,7 @@ python3 mods/host/install_mods.py --only <id> --no-restart \
 ```
 
 `--only` is additive and still pushes the loader. The push itself is the
-two-domain procedure in [`../../tools/vendor_push.py`](../../tools/vendor_push.py)
+two-domain procedure in [`tools/root/vendor_push.py`](../../tools/root/vendor_push.py)
 (`su` remounts, `dji_services` writes, `su` verifies and remounts ro). A dry
 run with an empty `mods/build` lists the files and warns; `--apply` refuses.
 
@@ -168,8 +168,7 @@ network (live finding 2026-12-03). `start` therefore:
 
 It prints a warning that plain adb is not domain-preserving. The
 domain-preserving path is the boot hook or the blackbox RCE
-([`dji_sys-inject.md`](dji_sys-inject.md),
-[`../../analysis/n3-domain-preserving-injection-2026-12-03.md`](../../analysis/n3-domain-preserving-injection-2026-12-03.md)).
+([`dji_sys-inject.md`](dji_sys-inject.md)).
 
 ## On-device agent
 

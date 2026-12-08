@@ -12,6 +12,4 @@ LD_PRELOAD=/vendor/buzzer_mute.so:... ODJI_BUZZER_AUTOSTART=1 \
 
 Host test: `test_buzzer_mute: OK`. Device: owner confirmed silent
 (2026-12-04). The mute covers all buzzer sounds (warnings included); the
-visual warnings remain. Portable recipe for other patch systems:
-[`docs/buzzer-mute.md`](../../../docs/buzzer-mute.md). Evidence:
-[`analysis/buzzer-mute-2026-12-04.md`](../../../analysis/buzzer-mute-2026-12-04.md).
+visual warnings remain.

@@ -6,8 +6,7 @@
 > **Status: oprövat 2026-12-06.** Ingen telefon har kört detta mot en N3 ännu.
 > Det som är känt ligger i [README-manager.md](README-manager.md); allt nedan
 > märkt **UNVERIFIED** måste bekräftas på hårdvara innan det kallas en
-> procedur. Idé- och beslutsdokument:
-> [falt-app-field-mods](../../analysis/falt-app-field-mods-2026-12-02.md).
+> procedur.
 
 ## Engångsuppsättning (hemma, en gång)
 

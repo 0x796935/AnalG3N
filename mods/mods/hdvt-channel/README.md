@@ -44,8 +44,7 @@ a host DUML session.
 | seq_id | `+0x168` (u16) |
 
 Static basis: `HdvtManager::modemSetChannel` @`0x2fa5d0`,
-`modemSdrSignalStrengthCb` @`0x2f1d50` (see
-[`analysis/track-f-channel-list-2026-12-02.md`](../../../analysis/track-f-channel-list-2026-12-02.md)).
+`modemSdrSignalStrengthCb` @`0x2f1d50`.
 
 ## Commands
 

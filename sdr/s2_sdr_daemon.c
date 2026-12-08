@@ -170,6 +170,7 @@ struct __attribute__((packed)) odji_rsp {
 #define PATH_SCAN_TXT    ODJI_DIR "/scan-results.txt"
 #define PATH_ANALOG_CONF ODJI_DIR "/analog.conf"
 #define PATH_RF_SWITCH   ODJI_DIR "/s2_rf_switch.sh"
+#define PATH_RF_SWITCH_V "/vendor/odji/s2_rf_switch.sh"
 #define PATH_CANVAS_BIN  "/tmp/odji-sdr-canvas.bin"
 #define PATH_CANVAS_TMP  "/tmp/odji-sdr-canvas.bin.tmp"
 #define PATH_SHM_BIN     "/tmp/odji-sdr-shm.bin"
@@ -1619,19 +1620,25 @@ static u32 run_live_scan(int fd, int scan_all, u32 *out_best_b, u32 *out_best_c,
     return scanned;
 }
 
-/* ---- Run on-device volatile RF switcher script (/data/local/tmp/odji/s2_rf_switch.sh) ---- */
+/* ---- Run on-device volatile RF switcher script (/vendor/odji or /data/local/tmp/odji) ---- */
 static int run_rf_switch(const char *action)
 {
+    const char *script = PATH_RF_SWITCH;
+    s64 vfd = sys_open(PATH_RF_SWITCH_V, O_RDONLY, 0);
+    if (vfd >= 0) {
+        sys_close((int)vfd);
+        script = PATH_RF_SWITCH_V;
+    }
     s64 pid = sc6(SYS_clone, (u64)SIGCHLD, 0, 0, 0, 0, 0);
     if (pid < 0) return -1;
     if (pid == 0) {
         const char *argv[4];
         argv[0] = "/system/bin/sh";
-        argv[1] = PATH_RF_SWITCH;
+        argv[1] = script;
         argv[2] = action;
         argv[3] = NULL;
         const char *envp[2];
-        envp[0] = "PATH=/system/bin:/vendor/bin:/data/local/tmp";
+        envp[0] = "PATH=/system/bin:/vendor/bin:/vendor/odji:/data/local/tmp";
         envp[1] = NULL;
         sc6(SYS_execve, (u64)argv[0], (u64)argv, (u64)envp, 0, 0, 0);
         sc6(SYS_exit_group, 127, 0, 0, 0, 0, 0);
@@ -2568,10 +2575,10 @@ int c_main(int argc, char **argv)
             }
             int cur_vmode = g_video_mode;
             u32 want_bytes = g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B;
-            u32 fm_flags = 0u;
+            u32 fm_flags = is_probe ? 0u : (4u | 8u); /* v8.0 overlapped USB3 TX + warm DMA (~45-50 FPS!) */
             if (cur_vmode == 1) {
                 want_bytes >>= 1; /* 157,696 B (77x2048) PAL or 131,072 B (64x2048) NTSC @ 7.68 MSPS */
-                fm_flags = 2u;    /* Sparrow2 M7 2:1 boxcar decimator for ~40-46 FPS Fast B/W! */
+                fm_flags |= 2u;   /* Sparrow2 M7 4-tap anti-aliased 2:1 decimator @ 7.68 MSPS */
             }
             if (worker_ok) {
                 u32 wr = __atomic_load_n(&g_pipe_wr, __ATOMIC_RELAXED);

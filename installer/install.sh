@@ -8,7 +8,7 @@ export DYLD_LIBRARY_PATH="/opt/homebrew/lib:/usr/local/lib:${DYLD_LIBRARY_PATH:-
 
 PYTHON="python3"
 if ! command -v "$PYTHON" >/dev/null 2>&1; then
-    echo "[FEHLER] python3 wurde nicht gefunden. Bitte Python 3 installieren."
+    echo "[FAIL] python3 was not found. Please install Python 3."
     exit 1
 fi
 
@@ -17,12 +17,12 @@ if ! "$PYTHON" -c "import usb.core" >/dev/null 2>&1; then
     if [ -x ".venv/bin/python3" ] && ".venv/bin/python3" -c "import usb.core" >/dev/null 2>&1; then
         PYTHON=".venv/bin/python3"
     else
-        echo "[INFO] Richte lokales Python-Environment (pyusb) für USB-OTG/DUML ein..."
+        echo "[INFO] Setting up local Python environment (pyusb) for USB-OTG/DUML..."
         if "$PYTHON" -m venv .venv >/dev/null 2>&1 && ".venv/bin/pip" install --quiet pyusb >/dev/null 2>&1; then
             PYTHON=".venv/bin/python3"
         else
-            echo "[WARN] pyusb konnte nicht automatisch installiert werden (kein Internet?)."
-            echo "       Falls ADB schon aktiv ist, läuft der Installer trotzdem weiter."
+            echo "[WARN] Could not auto-install pyusb (offline?)."
+            echo "       If ADB is already active, the installer will still proceed."
         fi
     fi
 fi

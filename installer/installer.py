@@ -9,14 +9,17 @@ Features:
      compatibility (01.00.1600); warns safely if a DJI Assistant 2 update is needed.
   3. Automatically enables session ADB Root Shell (DUML 0x1b / 07 / 60..6f)
      and waits for ADB root re-enumeration.
-  4. Upgrades or freshly installs the complete permanent /vendor/odji v8.0
+  4. Runs a pre-flight /vendor write check (immediately remounts ro if SELinux
+     Enforcing denies vendor_file writes from u:r:su:s0).
+  5. Upgrades or freshly installs the complete permanent /vendor/odji v8.0
      Analog FPV stack (zero /system writes, zero proprietary DJI blobs shipped):
        - Full local + on-device backup of stock /vendor/lib64/gps.default.so
        - Surgical 18-byte DT_NEEDED patch (libandroid_net.so -> /vendor/odji/b.so)
        - Live dlopen() + HMI pre-flight verification BEFORE touching gps.default.so
        - Full MD5 + SELinux (u:object_r:vendor_file:s0) verification
        - Native dji_services live launch + black-screen self-healing watchdog
-  5. Built-in --uninstall mode restores 100% factory stock /vendor.
+  6. Built-in interactive maintenance menu (--menu): Uninstall, Reinstall/Repair,
+     4-tier Emergency Backup Restore (including bit-exact 18-byte inverse), Status.
 
 License: MIT (OpenDJI). Strictly RX-only. Own hardware only.
 """
@@ -107,7 +110,7 @@ def warn(msg: str) -> None:
 
 
 def fail(msg: str) -> None:
-    print(f"{c('31;1', '[FEHLER]')} {msg}", file=sys.stderr, flush=True)
+    print(f"{c('31;1', '[FAIL]')} {msg}", file=sys.stderr, flush=True)
 
 
 def banner() -> None:
@@ -246,7 +249,6 @@ def query_duml_firmware_version() -> tuple[str | None, str | None]:
 
     t = None
     try:
-        # Help UsbTransport on macOS find Homebrew libusb
         be = get_usb_backend()
         if be is not None and not os.environ.get("DYLD_LIBRARY_PATH"):
             os.environ["DYLD_LIBRARY_PATH"] = "/opt/homebrew/lib:/usr/local/lib"
@@ -275,7 +277,7 @@ def enable_adb_root_via_duml(dev, itf) -> bool:
     """Send verified DUML 0x1b / 07 / 60..6f ADB root enable sequence."""
     import usb.util
 
-    info(f"Aktiviere ADB-Root-Shell über DUML (USB {dev.idVendor:04x}:{dev.idProduct:04x})...")
+    info(f"Enabling ADB root shell via DUML (USB {dev.idVendor:04x}:{dev.idProduct:04x})...")
     try:
         if platform.system() == "Linux":
             try:
@@ -285,13 +287,13 @@ def enable_adb_root_via_duml(dev, itf) -> bool:
                 pass
         usb.util.claim_interface(dev, itf.bInterfaceNumber)
     except Exception as exc:
-        fail(f"Konnte DUML-USB-Interface nicht öffnen: {exc}")
+        fail(f"Could not claim DUML USB interface: {exc}")
         if platform.system() == "Darwin":
-            warn("Tipp macOS: Stelle sicher, dass DJI Assistant 2 geschlossen ist.")
+            warn("macOS tip: make sure DJI Assistant 2 is closed.")
         elif platform.system() == "Linux":
-            warn("Tipp Linux: Führe das Skript mit sudo oder udev-Regel für 2ca3:0020 aus.")
+            warn("Linux tip: run with sudo or add a udev rule for 2ca3:0020.")
         elif platform.system() == "Windows":
-            warn("Tipp Windows: Falls nötig mit Zadig libusb-win32 / WinUSB für MI_04 installieren.")
+            warn("Windows tip: install libusb-win32 / WinUSB for MI_04 via Zadig if needed.")
         return False
 
     disconnected = False
@@ -300,9 +302,9 @@ def enable_adb_root_via_duml(dev, itf) -> bool:
             pkt = duml_frame(ADB_TARGET, ADB_CMD_SET, cid, b"\x01", ACK_REQ, 0x2711 + n)
             try:
                 dev.write(EP_OUT, pkt, timeout=1000)
-                print(f"    -> DUML 07/{cid:02x} gesendet", flush=True)
+                print(f"    -> sent DUML 07/{cid:02x}", flush=True)
             except Exception as exc:
-                ok(f"USB-Reconnect nach cmd_id 0x{cid:02x} erkannt ({type(exc).__name__}) -> ADB Root aktiviert!")
+                ok(f"USB reconnect detected after cmd_id 0x{cid:02x} ({type(exc).__name__}) -> ADB root enabled!")
                 disconnected = True
                 break
             time.sleep(0.2)
@@ -317,7 +319,7 @@ def enable_adb_root_via_duml(dev, itf) -> bool:
             pass
 
     if not disconnected:
-        warn("DUML-Scan beendet ohne sofortigen USB-Reconnect — prüfe trotzdem auf ADB...")
+        warn("DUML scan finished without immediate USB disconnect — checking ADB anyway...")
     return True
 
 
@@ -346,19 +348,19 @@ class Adb:
     def shell(self, cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
         r = subprocess.run(self._base() + ["shell", cmd], capture_output=True, text=True, timeout=timeout)
         if check and r.returncode != 0:
-            raise RuntimeError(f"adb shell fehlgeschlagen (rc={r.returncode}): {cmd}\n{r.stdout}{r.stderr}")
+            raise RuntimeError(f"adb shell failed (rc={r.returncode}): {cmd}\n{r.stdout}{r.stderr}")
         return r
 
     def push(self, src: Path, dst: str, timeout: int = 60) -> None:
         r = subprocess.run(self._base() + ["push", str(src), dst], capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
-            raise RuntimeError(f"adb push fehlgeschlagen ({src} -> {dst}):\n{r.stdout}{r.stderr}")
+            raise RuntimeError(f"adb push failed ({src} -> {dst}):\n{r.stdout}{r.stderr}")
 
     def pull(self, src: str, dst: Path, timeout: int = 60) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         r = subprocess.run(self._base() + ["pull", src, str(dst)], capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
-            raise RuntimeError(f"adb pull fehlgeschlagen ({src} -> {dst}):\n{r.stdout}{r.stderr}")
+            raise RuntimeError(f"adb pull failed ({src} -> {dst}):\n{r.stdout}{r.stderr}")
 
 
 def file_md5(path: Path) -> str:
@@ -381,9 +383,9 @@ def file_sha256(path: Path) -> str:
 
 def wait_for_goggles_adb_root(adb_bin: str, serial: str | None, skip_fw_check: bool, assume_yes: bool) -> Adb:
     adb = Adb(adb_bin, serial)
-    info("Warte auf DJI Goggles 3 per USB-C / OTG-Verbindung (ADB oder normaler DJI-Modus)...")
-    print("    -> Schalte die Brille ein und verbinde sie mit einem USB-C-Datenkabel.", flush=True)
-    print("    -> Abbrechen mit Strg+C.\n", flush=True)
+    info("Waiting for DJI Goggles 3 over USB-C / OTG (ADB or standard DJI mode)...")
+    print("    -> Power on the goggles and connect them with a USB-C data cable.", flush=True)
+    print("    -> Press Ctrl+C to cancel.\n", flush=True)
 
     warned_usb_deps = False
     spinner = "|/-\\"
@@ -404,64 +406,62 @@ def wait_for_goggles_adb_root(adb_bin: str, serial: str | None, skip_fw_check: b
             r = adb.shell("id", check=False, timeout=10)
             if r.returncode == 0 and "uid=0" in r.stdout:
                 print("\r" + " " * 70 + "\r", end="", flush=True)
-                ok(f"ADB Root-Shell verbunden! (Serial: {target_serial}, uid=0)")
+                ok(f"ADB root shell connected! (serial={target_serial}, {r.stdout.strip()})")
                 return adb
             elif r.returncode == 0:
-                warn(f"ADB gefunden ({target_serial}), aber noch ohne Root ({r.stdout.strip()}). Versuche adb root...")
+                warn(f"ADB device found ({target_serial}) without root ({r.stdout.strip()}). Trying adb root...")
                 subprocess.run([adb_bin, "-s", target_serial, "root"], capture_output=True, timeout=10)
                 time.sleep(2)
                 continue
 
-        # 2. Check if Goggles 3 is connected in normal USB/OTG DUML mode (2ca3:0020)
+        # 2. Check if Goggles 3 is connected in standard USB/OTG DUML mode (2ca3:0020)
         dev, itf, st = find_duml_usb_device()
         if st == "ok" and dev is not None and itf is not None:
             print("\r" + " " * 70 + "\r", end="", flush=True)
-            ok("DJI Goggles im USB-OTG / DUML-Modus erkannt (2ca3:0020)!")
+            ok("DJI Goggles detected in USB-OTG / DUML mode (2ca3:0020)!")
 
-            # Pre-root read-only firmware check via DUML
-            info("Lese Modell & Firmware-Stand über DUML (read-only)...")
+            info("Reading model & firmware version via DUML (read-only)...")
             duml_dev, duml_fw = query_duml_firmware_version()
             if duml_dev or duml_fw:
-                info(f"DUML-Identifikation: Gerät={duml_dev or 'unbekannt'}, Firmware={duml_fw or 'unbekannt'}")
+                info(f"DUML identity: device={duml_dev or 'unknown'}, firmware={duml_fw or 'unknown'}")
                 if duml_fw and duml_fw not in ("01.00.1600", "01.00.1400") and not skip_fw_check:
-                    warn(f"Erkannte Firmware '{duml_fw}' weicht von der verifizierten Firmware '01.00.1600' ab!")
+                    warn(f"Detected firmware '{duml_fw}' differs from verified firmware '01.00.1600'!")
                     print()
-                    print(c("33;1", "  EMPFEHLUNG: Bitte aktualisiere die DJI Goggles 3 zuerst über"))
-                    print(c("33;1", "  'DJI Assistant 2 (Consumer Drones Series)' auf Firmware 01.00.1600."))
-                    print(c("33;1", "  (Dieser Installer liefert aus Sicherheits- und Lizenzgründen keine"))
-                    print(c("33;1", "   proprietären DJI-Firmware-Images mit.)"))
+                    print(c("33;1", "  RECOMMENDATION: Update DJI Goggles 3 to firmware 01.00.1600 first"))
+                    print(c("33;1", "  using 'DJI Assistant 2 (Consumer Drones Series)'."))
+                    print(c("33;1", "  (This open-source installer intentionally ships zero proprietary"))
+                    print(c("33;1", "   DJI firmware images.)"))
                     print()
                     if not assume_yes:
-                        ans = input("  Trotzdem ADB-Root prüfen / fortfahren? [j/N]: ").strip().lower()
-                        if ans not in ("j", "ja", "y", "yes"):
-                            raise SystemExit("Abgebrochen — bitte zuerst Firmware 01.00.1600 über DJI Assistant 2 installieren.")
-            # Re-open device after DUML query closed it
+                        ans = input("  Continue enabling ADB root / checking device anyway? [y/N]: ").strip().lower()
+                        if ans not in ("y", "yes"):
+                            raise SystemExit("Cancelled — please update to firmware 01.00.1600 via DJI Assistant 2 first.")
             dev, itf, st = find_duml_usb_device()
             if st == "ok" and dev is not None and itf is not None:
                 enable_adb_root_via_duml(dev, itf)
-                info("Warte bis zu 30 s auf ADB-Root-Verbindung nach USB-Reconnect...")
-                for w in range(30):
+                info("Waiting up to 30 s for ADB root re-enumeration after USB reconnect...")
+                for _ in range(30):
                     time.sleep(1)
                     devs = adb.devices()
                     if devs:
                         adb.serial = serial if (serial and serial in devs) else devs[0]
                         r = adb.shell("id", check=False, timeout=10)
                         if r.returncode == 0 and "uid=0" in r.stdout:
-                            ok(f"ADB Root-Shell aktiv! (Serial: {adb.serial}, {r.stdout.strip()})")
+                            ok(f"ADB root shell active! (serial={adb.serial}, {r.stdout.strip()})")
                             return adb
-                warn("ADB noch nicht erschienen — warte weiter auf USB/OTG...")
+                warn("ADB not online yet — continuing to wait for USB-C / OTG...")
         elif st in ("pyusb_missing", "libusb_missing") and not warned_usb_deps:
             print("\r" + " " * 70 + "\r", end="", flush=True)
             if st == "pyusb_missing":
-                warn("Python-Paket 'pyusb' nicht gefunden (nur nötig, wenn ADB noch nicht aktiv ist).")
-                warn("Installation: pip3 install pyusb")
+                warn("Python package 'pyusb' not found (only needed if ADB is not already active).")
+                warn("Install: pip3 install pyusb")
             else:
-                warn("'libusb' nicht gefunden (nur nötig, wenn ADB noch nicht aktiv ist).")
+                warn("'libusb' not found (only needed if ADB is not already active).")
                 if platform.system() == "Darwin":
-                    warn("macOS-Fix: brew install libusb")
+                    warn("macOS fix: brew install libusb")
             warned_usb_deps = True
 
-        print(f"\r  [{spinner[tick % 4]}] Warte auf DJI Goggles 3 (USB-C / OTG oder ADB)... ", end="", flush=True)
+        print(f"\r  [{spinner[tick % 4]}] Waiting for DJI Goggles 3 (USB-C / OTG or ADB)... ", end="", flush=True)
         tick += 1
         time.sleep(0.8)
 
@@ -489,23 +489,22 @@ REQUIRED_PAYLOAD = [
 
 
 def verify_local_payload() -> dict[str, str]:
-    info("Prüfe lokales v8.0 Installer-Paket...")
+    info("Verifying local v8.0 installer payload...")
     hashes: dict[str, str] = {}
     for rel in REQUIRED_PAYLOAD:
         p = PAYLOAD_DIR / rel
         if not p.is_file():
-            raise SystemExit(f"FEHLER: Paket-Datei fehlt: {p}")
+            raise SystemExit(f"ERROR: Missing payload file: {p}")
         hashes[rel] = file_md5(p)
-    # Guard hook size <= 16,384 B
     hook_sz = (PAYLOAD_DIR / "s2_ap_hook_g3.bin").stat().st_size
     if hook_sz > 16384:
-        raise SystemExit(f"FEHLER: s2_ap_hook_g3.bin ist zu groß ({hook_sz} > 16384 B)")
-    ok(f"Alle {len(REQUIRED_PAYLOAD)} Paket-Dateien vollständig (M7-Hook: {hook_sz} B <= 16384 B).")
+        raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 16 KiB limit ({hook_sz} > 16384 B)")
+    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (M7 hook: {hook_sz} B <= 16384 B).")
     return hashes
 
 
 def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) -> dict[str, str]:
-    info("Prüfe Modell, Firmware-Version und Partitionen auf der Brille...")
+    info("Checking goggles model, firmware version, and partitions...")
     prod = adb.shell("getprop ro.product.device").stdout.strip()
     dji_ver = adb.shell("getprop ro.dji.build.version").stdout.strip()
     inc = adb.shell("getprop ro.build.version.incremental").stdout.strip()
@@ -517,24 +516,24 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
     vendor_mount = adb.shell("mount | grep ' /vendor ' || true").stdout.strip()
     vendor_avail_kb = adb.shell("df -k /vendor | tail -n 1").stdout.strip().split()
 
-    print(f"    Gerät            : {prod}")
+    print(f"    Device           : {prod}")
     print(f"    DJI Build        : {dji_ver} (incremental {inc})")
-    print(f"    Sparrow2 ap.img  : {ap_hash or 'unbekannt'}")
-    print(f"    libew_gls.so     : {ew_hash or 'unbekannt'}")
+    print(f"    Sparrow2 ap.img  : {ap_hash or 'unknown'}")
+    print(f"    libew_gls.so     : {ew_hash or 'unknown'}")
     print(f"    /vendor Mount    : {vendor_mount}")
 
     if prod != EXPECTED_DEVICE:
         raise SystemExit(
-            f"ABBRUCH: Dieses Paket ist ausschließlich für DJI Goggles 3 ({EXPECTED_DEVICE}), "
-            f"erkannt wurde '{prod}'."
+            f"ABORT: This installer is exclusively for DJI Goggles 3 ({EXPECTED_DEVICE}); "
+            f"detected '{prod}'."
         )
     if "/dev/block/dm-" in vendor_mount or "/vendor" not in vendor_mount:
-        raise SystemExit(f"ABBRUCH: Unerwarteter /vendor-Mount (dm-verity?): {vendor_mount}")
+        raise SystemExit(f"ABORT: Unexpected /vendor mount (dm-verity?): {vendor_mount}")
 
     try:
         avail_kb = int(vendor_avail_kb[3])
         if avail_kb < 5120:
-            raise SystemExit(f"ABBRUCH: Zu wenig freier Platz auf /vendor ({avail_kb} KB < 5 MB).")
+            raise SystemExit(f"ABORT: Insufficient free space on /vendor ({avail_kb} KB < 5 MB).")
     except (IndexError, ValueError):
         pass
 
@@ -545,18 +544,51 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
         and (not ew_hash or ew_hash == VERIFIED_EW_GLS_MD5)
     )
     if fw_exact:
-        ok("Verifizierte DJI Goggles 3 Firmware 01.00.1600 (10.00.67.17 / 38460) bestätigt!")
+        ok("Verified DJI Goggles 3 firmware 01.00.1600 (10.00.67.17 / 38460) confirmed!")
     else:
-        warn("Die installierte Firmware weicht von der exakt getesteten 01.00.1600 (10.00.67.17 / 38460) ab!")
-        warn("Bitte aktualisiere die Goggles 3 zuerst mit 'DJI Assistant 2 (Consumer Drones Series)' auf 01.00.1600.")
+        warn("Installed firmware differs from the verified 01.00.1600 (10.00.67.17 / 38460) build!")
+        warn("Please update Goggles 3 to 01.00.1600 via 'DJI Assistant 2 (Consumer Drones Series)' first.")
         if not skip_fw_check:
             if assume_yes:
-                raise SystemExit("ABBRUCH wegen abweichender Firmware (für Override --skip-fw-check nutzen).")
-            ans = input("  Installation trotzdem auf eigenes Risiko fortsetzen? [j/N]: ").strip().lower()
-            if ans not in ("j", "ja", "y", "yes"):
-                raise SystemExit("Sicher abgebrochen — keine Änderungen an der Brille vorgenommen.")
+                raise SystemExit("ABORT due to firmware mismatch (use --skip-fw-check to override).")
+            ans = input("  Continue installation at your own risk anyway? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                raise SystemExit("Safely cancelled — no changes were written to the goggles.")
 
     return {"prod": prod, "dji_ver": dji_ver, "inc": inc}
+
+
+def check_vendor_writable(adb: Adb) -> None:
+    """
+    Pre-flight check that the current ADB shell context can actually write to /vendor
+    before attempting rm/cp/mv. If Android 9 SELinux Enforcing blocks u:r:su:s0 from
+    writing vendor_file, immediately remount /vendor back to ro and abort cleanly!
+    """
+    info("Checking /vendor write permissions (SELinux pre-flight)...")
+    probe = adb.shell(
+        "mount -o remount,rw /vendor && "
+        "touch /vendor/.odji_rw_probe && rm -f /vendor/.odji_rw_probe",
+        check=False,
+    )
+    if probe.returncode == 0:
+        adb.shell("mount -o remount,ro /vendor 2>/dev/null || true", check=False)
+        ok("/vendor write pre-flight passed.")
+        return
+
+    # Always restore read-only mount before aborting!
+    adb.shell("sync; mount -o remount,ro /vendor 2>/dev/null || true", check=False)
+    ctx = adb.shell("id -Z 2>/dev/null || id", check=False).stdout.strip()
+    err = (probe.stdout + probe.stderr).strip()
+    raise SystemExit(
+        "ABORT: Current ADB shell cannot write to /vendor (remounted /vendor back to read-only).\n"
+        f"  Context : {ctx}\n"
+        f"  Error   : {err}\n"
+        "  Reason  : On Android 9 with SELinux Enforcing, u:r:su:s0 can remount /vendor rw but\n"
+        "            SELinux policy (neverallow on vendor_file write) blocks su from creating or\n"
+        "            modifying files in /vendor. Permanent /vendor writes require SELinux Permissive\n"
+        "            mode (or a permitted vendor-write context). For volatile session-only analog FPV\n"
+        "            without modifying /vendor, run ../sdr/odji_analog_start.sh instead."
+    )
 
 
 def is_valid_stock_gps(raw: bytes) -> bool:
@@ -573,7 +605,7 @@ def find_existing_stock_backup(adb: Adb, tmp_pull: Path) -> tuple[bytes, str] | 
         try:
             raw = p.read_bytes()
             if is_valid_stock_gps(raw):
-                return raw, f"Lokales Backup ({p})"
+                return raw, f"Local backup ({p})"
         except OSError:
             continue
 
@@ -587,7 +619,7 @@ def find_existing_stock_backup(adb: Adb, tmp_pull: Path) -> tuple[bytes, str] | 
                 adb.pull(dev_bak, tmp_pull)
                 raw = tmp_pull.read_bytes()
                 if is_valid_stock_gps(raw):
-                    return raw, f"On-Device-Backup ({dev_bak})"
+                    return raw, f"On-device backup ({dev_bak})"
             except Exception:
                 continue
     return None
@@ -599,41 +631,39 @@ def prepare_gps_hook(adb: Adb, backup_dir: Path, force_reinstall: bool = False) 
     the surgically patched copy (ONLY 18 bytes in .dynstr: libandroid_net.so -> /vendor/odji/b.so).
     Returns (stock_path, patched_path, already_patched).
     """
-    info("Sichere /vendor/lib64/gps.default.so und prüfe ELF-Struktur...")
+    info("Backing up /vendor/lib64/gps.default.so and validating ELF structure...")
     pulled = backup_dir / "gps.default.so.current"
     adb.pull("/vendor/lib64/gps.default.so", pulled)
     raw = pulled.read_bytes()
 
     if NEW_NEEDED in raw:
-        ok("Bestehender OpenDJI Boot-Hook in /vendor/lib64/gps.default.so erkannt (Upgrade-/Repair-Modus)!")
+        ok("Existing OpenDJI boot hook detected in /vendor/lib64/gps.default.so (upgrade/repair mode)!")
         stock_path = backup_dir / "gps.default.so.stock"
         found = find_existing_stock_backup(adb, backup_dir / "gps.default.so.probe")
         (backup_dir / "gps.default.so.probe").unlink(missing_ok=True)
         if found:
             stock_bytes, bak_src = found
             stock_path.write_bytes(stock_bytes)
-            ok(f"Verifiziertes Stock-Backup gefunden: {bak_src}")
+            ok(f"Verified stock backup found: {bak_src}")
         else:
-            # Reconstruct exact stock bytes (18-byte inverse)
             idx = raw.index(NEW_NEEDED)
             restored = bytearray(raw)
             restored[idx : idx + 18] = OLD_NEEDED
             stock_path.write_bytes(restored)
-            ok(f"Stock-Backup per exakter 18-Byte-Rückrekonstruktion erstellt (Offset 0x{idx:x}).")
+            ok(f"Stock backup reconstructed via bit-exact 18-byte inverse (offset 0x{idx:x}).")
 
         (backup_dir / "SHA256SUMS.txt").write_text(
             f"{file_sha256(stock_path)}  gps.default.so.stock\n"
             f"MD5: {file_md5(stock_path)}\n",
             encoding="utf-8",
         )
-        # Re-generate patched ELF cleanly from verified stock so repair also fixes any corrupt patched copy
         s_raw = stock_path.read_bytes()
         s_idx = s_raw.index(OLD_NEEDED)
         rebuilt_patched = bytearray(s_raw)
         rebuilt_patched[s_idx : s_idx + 18] = NEW_NEEDED
         patched_path = backup_dir / "gps.default.so.patched"
         patched_path.write_bytes(rebuilt_patched)
-        ok(f"Stock-Backup gesichert: {stock_path} (MD5={file_md5(stock_path)})")
+        ok(f"Stock backup saved: {stock_path} (MD5={file_md5(stock_path)})")
         return stock_path, patched_path, True
 
     if OLD_NEEDED not in raw:
@@ -642,16 +672,16 @@ def prepare_gps_hook(adb: Adb, backup_dir: Path, force_reinstall: bool = False) 
             (backup_dir / "gps.default.so.probe").unlink(missing_ok=True)
             if found:
                 raw, bak_src = found
-                warn(f"Aktuelle /vendor/lib64/gps.default.so hat unerwartetes Format — repariere aus {bak_src}!")
+                warn(f"Live /vendor/lib64/gps.default.so has unexpected format — repairing from {bak_src}!")
             else:
                 raise SystemExit(
-                    "ABBRUCH: Erwarteter ungenutzter DT_NEEDED-Slot 'libandroid_net.so' in "
-                    "/vendor/lib64/gps.default.so nicht gefunden und kein gültiges Backup vorhanden!"
+                    "ABORT: Expected unused DT_NEEDED slot 'libandroid_net.so' not found in "
+                    "/vendor/lib64/gps.default.so and no valid stock backup is available!"
                 )
         else:
             raise SystemExit(
-                "ABBRUCH: Erwarteter ungenutzter DT_NEEDED-Slot 'libandroid_net.so' in "
-                "/vendor/lib64/gps.default.so nicht gefunden — breche sicher ab!"
+                "ABORT: Expected unused DT_NEEDED slot 'libandroid_net.so' not found in "
+                "/vendor/lib64/gps.default.so — aborting safely!"
             )
 
     stock_path = backup_dir / "gps.default.so.stock"
@@ -668,8 +698,8 @@ def prepare_gps_hook(adb: Adb, backup_dir: Path, force_reinstall: bool = False) 
     assert len(patched) == len(raw)
     patched_path = backup_dir / "gps.default.so.patched"
     patched_path.write_bytes(patched)
-    ok(f"Original-Backup erstellt: {stock_path} (MD5={file_md5(stock_path)})")
-    ok(f"Chirurgischer 18-Byte-Patch erstellt (Offset 0x{idx:x}, identische Größe {len(patched)} B).")
+    ok(f"Original stock backup saved: {stock_path} (MD5={file_md5(stock_path)})")
+    ok(f"Surgical 18-byte patch built (offset 0x{idx:x}, identical size {len(patched)} B).")
     return stock_path, patched_path, False
 
 
@@ -678,14 +708,14 @@ def stop_existing_analog_safely(adb: Adb) -> None:
     running = adb.shell("pidof s2_sdr_daemon 2>/dev/null || true").stdout.strip()
     if not running:
         return
-    info("Laufenden s2_sdr_daemon erkannt — fahre sauber in Digital-Modus herunter...")
+    info("Running s2_sdr_daemon detected — reverting cleanly to stock digital mode first...")
     adb.shell(
         "echo 'set-mode digital' >> /data/local/tmp/odji/analog.cmd 2>/dev/null || true; "
         "sleep 5.5; pkill -x s2_sdr_daemon 2>/dev/null || true; sleep 0.5",
         check=False,
         timeout=25,
     )
-    ok("Alter s2_sdr_daemon sauber beendet.")
+    ok("Previous s2_sdr_daemon stopped cleanly.")
 
 
 def run_install(
@@ -706,13 +736,16 @@ def run_install(
     stock_gps, patched_gps, already_patched = prepare_gps_hook(adb, backup_dir, force_reinstall=force_reinstall)
 
     if dry_run:
-        mode_lbl = "REINSTALL-DRY-RUN" if force_reinstall else "DRY-RUN"
-        ok(f"{mode_lbl} abgeschlossen — alle Prüfungen bestanden, nichts auf /vendor geschrieben!")
+        mode_lbl = "REINSTALL DRY-RUN" if force_reinstall else "DRY-RUN"
+        ok(f"{mode_lbl} complete — all checks passed, nothing written to /vendor!")
         return
+
+    # Fail fast BEFORE touching runtime files or /vendor if SELinux blocks vendor_file writes
+    check_vendor_writable(adb)
 
     stop_existing_analog_safely(adb)
     if force_reinstall:
-        info("Reinstall/Repair-Modus: bereinige alte Laufzeit-/Crash-Guard-Dateien...")
+        info("Reinstall/Repair mode: clearing stale runtime & crash-guard files...")
         adb.shell(
             "rm -f /data/local/tmp/odji/DISABLED /data/local/tmp/odji/state /data/local/tmp/odji/.boot_id "
             "/tmp/odji-rf-popup.txt /tmp/odji-rf-popup.tmp /tmp/odji-sdr-canvas.bin /tmp/odji-sdr-shm.bin",
@@ -720,12 +753,11 @@ def run_install(
         )
 
     stage = "/data/local/tmp/odji_install_stage"
-    info("Übertrage v8.0 Dateien in temporären Staging-Ordner auf der Brille...")
+    info("Pushing v8.0 files to temporary staging folder on the goggles...")
     adb.shell(f"rm -rf {stage} && mkdir -p {stage}/mods {stage}/themes /data/local/tmp/odji_backup")
 
     for rel in REQUIRED_PAYLOAD:
         adb.push(PAYLOAD_DIR / rel, f"{stage}/{rel}")
-    # Push themes directory
     themes_src = PAYLOAD_DIR / "themes"
     if themes_src.is_dir():
         for entry in sorted(themes_src.iterdir()):
@@ -734,10 +766,10 @@ def run_install(
     adb.push(stock_gps, f"{stage}/gps.default.so.stock")
     adb.push(stock_gps, "/data/local/tmp/odji_backup/gps.default.so.stock")
     adb.push(patched_gps, f"{stage}/gps.default.so.patched")
-    ok("Alle Dateien vollständig auf die Brille übertragen.")
+    ok("All files staged on the goggles.")
 
     # Phase 1: Install /vendor/odji/* (WITHOUT touching /vendor/lib64/gps.default.so yet!)
-    info("Installiere /vendor/odji/ (v8.0 Stack + UI-Mods + Boot-Launcher)...")
+    info("Installing /vendor/odji/ (v8.0 stack + UI mods + boot launcher)...")
     install_odji_cmd = f"""set -e
 mount -o remount,rw /vendor
 rm -rf /vendor/odji
@@ -766,8 +798,8 @@ mount -o remount,ro /vendor 2>/dev/null || true
 """
     adb.shell(install_odji_cmd)
 
-    # Verify MD5 of every key binary installed in /vendor/odji/
-    info("Prüfe MD5-Prüfsummen aller installierten /vendor/odji-Dateien...")
+    # Verify MD5 of every installed binary in /vendor/odji/
+    info("Verifying MD5 checksums of all installed /vendor/odji files...")
     check_list = [r for r in REQUIRED_PAYLOAD if r != "test_dlopen_gps"]
     remote_md5_out = adb.shell(
         "md5sum " + " ".join(f"/vendor/odji/{r}" for r in check_list)
@@ -781,22 +813,22 @@ mount -o remount,ro /vendor 2>/dev/null || true
         got = remote_hashes.get(f"/vendor/odji/{rel}")
         want = hashes[rel]
         if got != want:
-            raise RuntimeError(f"MD5-Fehler bei /vendor/odji/{rel}: {got} != {want}")
-    ok(f"Alle {len(check_list)} MD5-Prüfsummen auf /vendor/odji/ stimmen exakt überein!")
+            raise RuntimeError(f"MD5 mismatch on /vendor/odji/{rel}: {got} != {want}")
+    ok(f"All {len(check_list)} MD5 checksums on /vendor/odji/ match exactly!")
 
     # Phase 2: Live dlopen pre-flight test BEFORE touching /vendor/lib64/gps.default.so
-    info("Führe Live-Pre-Flight-Test (dlopen + HMI + /vendor/odji/b.so) durch...")
+    info("Running live pre-flight test (dlopen + HMI + /vendor/odji/b.so)...")
     adb.shell(f"chmod 755 {stage}/test_dlopen_gps")
     dl_res = adb.shell(f"{stage}/test_dlopen_gps {stage}/gps.default.so.patched")
     for line in dl_res.stdout.strip().splitlines():
         print(f"    {line}")
     if "libodji_boot.so loaded in process: YES" not in dl_res.stdout or "id=gps" not in dl_res.stdout:
-        raise RuntimeError("Pre-Flight dlopen-Test fehlgeschlagen — /vendor/lib64/gps.default.so bleibt unverändert!")
-    ok("Pre-Flight dlopen-Test bestanden (HMI=gps, /vendor/odji/b.so geladen)!")
+        raise RuntimeError("Pre-flight dlopen test failed — /vendor/lib64/gps.default.so left untouched!")
+    ok("Pre-flight dlopen test passed (HMI=gps, /vendor/odji/b.so loaded)!")
 
-    # Phase 3: Atomically install patched /vendor/lib64/gps.default.so (unless already patched & not force_reinstall)
+    # Phase 3: Atomically install patched /vendor/lib64/gps.default.so
     if (not already_patched) or force_reinstall:
-        info("Installiere/repariere chirurgischen 18-Byte-Boot-Hook in /vendor/lib64/gps.default.so...")
+        info("Installing/repairing surgical 18-byte boot hook in /vendor/lib64/gps.default.so...")
         want_gps_md5 = file_md5(patched_gps)
         adb.shell(f"""set -e
 mount -o remount,rw /vendor
@@ -809,22 +841,21 @@ sync
 """)
         got_gps_md5 = adb.shell("md5sum /vendor/lib64/gps.default.so").stdout.strip().split()[0]
         if got_gps_md5 != want_gps_md5:
-            raise RuntimeError(f"MD5-Fehler bei /vendor/lib64/gps.default.so: {got_gps_md5} != {want_gps_md5}")
+            raise RuntimeError(f"MD5 mismatch on /vendor/lib64/gps.default.so: {got_gps_md5} != {want_gps_md5}")
         adb.shell(f"{stage}/test_dlopen_gps /vendor/lib64/gps.default.so")
         ro_res = adb.shell("mount -o remount,ro /vendor", check=False)
         if ro_res.returncode == 0:
-            ok("/vendor erfolgreich wieder read-only (ro) gemountet.")
+            ok("/vendor remounted read-only (ro).")
         else:
-            info("/vendor wurde per sync geflusht (dji_sys hält bis zum Neustart den alten Inode — beim Reboot automatisch ro).")
-        ok(f"/vendor/lib64/gps.default.so installiert & verifiziert (MD5={got_gps_md5}).")
+            info("/vendor flushed via sync (dji_sys keeps the old inode mapped until reboot; mounts ro automatically on reboot).")
+        ok(f"/vendor/lib64/gps.default.so installed & verified (MD5={got_gps_md5}).")
     else:
-        ok("/vendor/lib64/gps.default.so hatte den OpenDJI-Hook bereits aktiv — unverändert beibehalten.")
+        ok("/vendor/lib64/gps.default.so already had the OpenDJI hook active — kept unchanged.")
 
-    # Cleanup staging dir
     adb.shell(f"rm -rf {stage}")
 
     # Phase 4: Launch modded UI + daemon live right now (in native dji_services domain)
-    info("Starte Analog-FPV-Stack jetzt direkt live (im nativen dji_services-Kontext)...")
+    info("Starting Analog FPV stack live (in native dji_services context)...")
     adb.shell(
         "rm -f /data/local/tmp/odji/DISABLED /data/local/tmp/odji/state /data/local/tmp/odji/boot.log "
         "/data/local/tmp/odji/loader.log /data/local/tmp/odji/switch-aircraft.log; "
@@ -844,26 +875,27 @@ sync
 
     print()
     if "mods loaded: 5" in loader_log and "Analog FPV' hook ACTIVE" in sa_log and "s2_sdr_daemon" in procs:
-        ok("Live-Verifikation ERFOLGREICH! Alle 5 UI-Mods + s2_sdr_daemon aktiv.")
+        ok("Live verification PASSED! All 5 UI mods + s2_sdr_daemon are active.")
         if frames:
-            ok(f"Display-Render-Health: {frames}")
+            ok(f"Display render health: {frames}")
     else:
-        warn("Live-Neustart der UI konnte nicht komplett verifiziert werden (bei Enforcing-ADB normal) —")
-        warn("bitte starte die Brille einmal neu (Aus-/Einschalten), danach greift der Boot-Hook automatisch!")
+        warn("Live UI restart could not be fully verified from this shell —")
+        warn("power-cycle the goggles once and the boot hook will activate automatically.")
 
     print()
     print(c("32;1", "=" * 68))
-    print(c("32;1", "  FERTIG! Permanent Analog FPV (v8.0) ist installiert!"))
+    print(c("32;1", "  DONE! Permanent Analog FPV (v8.0) is installed!"))
     print(c("32;1", "=" * 68))
-    print("  So nutzt du es direkt in der Brille (kein PC mehr nötig):")
-    print("    1. Brille normal einschalten (startet 100 % im Stock DJI O4 Modus)")
-    print("    2. Menü öffnen -> Status -> Switch Aircraft -> 'Analog FPV'")
-    print("    3. Im Analog-Bild: 5D-Button drücken für Kanal / Band / QUALITY / FAST B/W")
-    print("    4. Zurück zu DJI O4: anderes Flugzeug wählen oder Brille neu starten")
+    print("  In-goggles usage (no PC required):")
+    print("    1. Power on normally (boots 100% into stock DJI O4 mode)")
+    print("    2. Open menu -> Status -> Switch Aircraft -> 'Analog FPV'")
+    print("    3. In live Analog view: press 5D Center (OK) for the 2-tab Quick HUD")
+    print("       (Band, Channel, QUALITY/FAST B/W/RAW, 4:3/16:9, Antenna, Gain, Theme)")
+    print("    4. Return to DJI O4: select any DJI aircraft or reboot the goggles")
     print()
-    print(f"  Stock-Backup gespeichert unter: {backup_dir}")
-    print("  Kill-Switch  : adb shell 'touch /data/local/tmp/odji/DISABLED'")
-    print("  Deinstallieren: Uninstall_Analog_FPV starten (oder /vendor/odji/uninstall.sh)")
+    print(f"  Stock backup saved to : {backup_dir}")
+    print("  Kill switch           : adb shell 'touch /data/local/tmp/odji/DISABLED'")
+    print("  Uninstall / Recovery  : run uninstall.sh (or Uninstall_Analog_FPV.command)")
     print()
 
 
@@ -877,7 +909,7 @@ def run_restore_backup(adb: Adb, explicit_path: str | None, dry_run: bool, assum
       4. Bit-exact 18-byte inverse reconstruction directly from /vendor/lib64/gps.default.so
     Always validates restored ELF via live dlopen() + HMI check BEFORE replacing /vendor/lib64/gps.default.so!
     """
-    info("Starte Notfall-Backup-Wiederherstellung für /vendor/lib64/gps.default.so...")
+    info("Starting emergency stock restore for /vendor/lib64/gps.default.so...")
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     tmp_dir = BACKUPS_DIR / f"restore_tmp_{ts}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -888,12 +920,12 @@ def run_restore_backup(adb: Adb, explicit_path: str | None, dry_run: bool, assum
         if explicit_path:
             p = Path(explicit_path)
             if not p.is_file():
-                raise SystemExit(f"FEHLER: Angegebene Backup-Datei nicht gefunden: {p}")
+                raise SystemExit(f"ERROR: Specified backup file not found: {p}")
             raw_exp = p.read_bytes()
             if not is_valid_stock_gps(raw_exp):
-                raise SystemExit(f"FEHLER: Angegebene Backup-Datei ist keine gültige Stock-gps.default.so: {p}")
+                raise SystemExit(f"ERROR: Specified file is not a valid stock gps.default.so: {p}")
             candidate.write_bytes(raw_exp)
-            source_desc = f"Manuelles Backup ({p})"
+            source_desc = f"Manual backup ({p})"
         else:
             local_baks = [
                 p for p in sorted(BACKUPS_DIR.glob("*/gps.default.so.stock"), reverse=True)
@@ -901,52 +933,51 @@ def run_restore_backup(adb: Adb, explicit_path: str | None, dry_run: bool, assum
             ]
             if local_baks:
                 if len(local_baks) > 1 and not assume_yes:
-                    print("\n  Gefundene lokale Backups:")
+                    print("\n  Found local backups:")
                     for idx, p in enumerate(local_baks[:8], 1):
                         print(f"    [{idx}] {p.parent.name}/gps.default.so.stock (MD5={file_md5(p)})")
-                    sel = input("  Backup-Nummer wählen [1]: ").strip()
+                    sel = input("  Choose backup number [1]: ").strip()
                     pick = int(sel) - 1 if sel.isdigit() and 1 <= int(sel) <= len(local_baks[:8]) else 0
                     chosen = local_baks[pick]
                 else:
                     chosen = local_baks[0]
                 candidate.write_bytes(chosen.read_bytes())
-                source_desc = f"Lokales Backup ({chosen})"
+                source_desc = f"Local backup ({chosen})"
             else:
-                # Try verified on-device backups (skip corrupted files automatically)
                 found = find_existing_stock_backup(adb, tmp_dir / "gps.default.so.probe")
                 if found:
                     raw_dev, source_desc = found
                     candidate.write_bytes(raw_dev)
 
             if not source_desc:
-                # Fallback #4: bit-exact 18-byte inverse reconstruction from live /vendor/lib64/gps.default.so
                 cur = tmp_dir / "gps.default.so.live"
                 adb.pull("/vendor/lib64/gps.default.so", cur)
                 raw = cur.read_bytes()
                 if is_valid_stock_gps(raw):
                     candidate.write_bytes(raw)
-                    source_desc = "Bereits Original-Stock auf der Brille"
+                    source_desc = "Already original stock on device"
                 elif raw[:4] == b"\x7fELF" and NEW_NEEDED in raw:
                     idx = raw.index(NEW_NEEDED)
                     inv = bytearray(raw)
                     inv[idx : idx + 18] = OLD_NEEDED
                     candidate.write_bytes(inv)
-                    source_desc = f"Exakte 18-Byte-Rückrekonstruktion (Offset 0x{idx:x})"
+                    source_desc = f"Bit-exact 18-byte inverse reconstruction (offset 0x{idx:x})"
                 else:
-                    raise SystemExit("FEHLER: Konnte kein gültiges Stock-Backup finden oder rekonstruieren!")
+                    raise SystemExit("ERROR: Could not find or reconstruct a valid stock gps.default.so!")
 
         raw_cand = candidate.read_bytes()
         if not is_valid_stock_gps(raw_cand):
-            raise SystemExit(f"FEHLER: Backup-Datei ist ungültig oder noch gepatcht ({source_desc})!")
+            raise SystemExit(f"ERROR: Restored candidate is invalid or still patched ({source_desc})!")
 
         cand_md5 = file_md5(candidate)
-        ok(f"Wiederherstellungs-Quelle: {source_desc}")
-        ok(f"Stock gps.default.so geprüft ({len(raw_cand)} B, MD5={cand_md5}).")
+        ok(f"Recovery source : {source_desc}")
+        ok(f"Stock gps.default.so validated ({len(raw_cand)} B, MD5={cand_md5}).")
 
         if dry_run:
-            ok("RESTORE-DRY-RUN bestanden — nichts auf /vendor geschrieben!")
+            ok("RESTORE DRY-RUN passed — nothing written to /vendor!")
             return
 
+        check_vendor_writable(adb)
         stop_existing_analog_safely(adb)
 
         stage = "/data/local/tmp/odji_restore_stage"
@@ -955,17 +986,16 @@ def run_restore_backup(adb: Adb, explicit_path: str | None, dry_run: bool, assum
         adb.push(PAYLOAD_DIR / "test_dlopen_gps", f"{stage}/test_dlopen_gps")
         adb.shell(f"chmod 755 {stage}/test_dlopen_gps")
 
-        # Pre-flight dlopen test on stock candidate (rc=3 is expected because libodji_boot.so is NOT loaded!)
-        info("Prüfe wiederherzustellende gps.default.so per Live-dlopen()...")
+        info("Verifying restored gps.default.so via live dlopen()...")
         dl_r = adb.shell(f"{stage}/test_dlopen_gps {stage}/gps.default.so.stock", check=False)
         for line in dl_r.stdout.strip().splitlines():
             print(f"    {line}")
         if "id=gps" not in dl_r.stdout or "libodji_boot.so loaded in process: NO" not in dl_r.stdout:
             adb.shell(f"rm -rf {stage}", check=False)
-            raise RuntimeError("Pre-Flight-Prüfung der Stock-gps.default.so fehlgeschlagen — breche sicher ab!")
-        ok("Stock-ELF-Test bestanden (HMI=gps, kein Boot-Hook)!")
+            raise RuntimeError("Pre-flight check on stock gps.default.so failed — aborting safely!")
+        ok("Stock ELF check passed (HMI=gps, no boot hook)!")
 
-        info("Schreibe Stock /vendor/lib64/gps.default.so zurück und entferne /vendor/odji...")
+        info("Restoring stock /vendor/lib64/gps.default.so and removing /vendor/odji...")
         adb.shell(f"""set -e
 mount -o remount,rw /vendor
 cp {stage}/gps.default.so.stock /vendor/lib64/gps.default.so.restore
@@ -978,13 +1008,13 @@ sync
 """)
         got_md5 = adb.shell("md5sum /vendor/lib64/gps.default.so").stdout.strip().split()[0]
         if got_md5 != cand_md5:
-            raise RuntimeError(f"MD5-Fehler nach Restore: {got_md5} != {cand_md5}")
+            raise RuntimeError(f"MD5 mismatch after restore: {got_md5} != {cand_md5}")
 
         ro_res = adb.shell("mount -o remount,ro /vendor", check=False)
         if ro_res.returncode == 0:
-            ok("/vendor erfolgreich read-only (ro) gemountet.")
+            ok("/vendor remounted read-only (ro).")
         else:
-            info("/vendor per sync geflusht (beim nächsten Reboot automatisch ro).")
+            info("/vendor flushed via sync (will mount ro automatically on reboot).")
 
         adb.shell(
             f"rm -rf {stage}; rm -f /tmp/odji-sdr-canvas.bin /tmp/odji-sdr-shm.bin /tmp/odji-rf-popup.txt; "
@@ -992,36 +1022,37 @@ sync
             "pkill -x dji_glasses 2>/dev/null || true; sleep 0.5; setprop dji.glasses_service 1",
             check=False,
         )
-        ok(f"Notfall-Wiederherstellung ERFOLGREICH! (/vendor/lib64/gps.default.so MD5={got_md5}, Stock-UI aktiv)")
+        ok(f"Emergency restore SUCCEEDED! (/vendor/lib64/gps.default.so MD5={got_md5}, stock UI restored)")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def run_uninstall(adb: Adb, dry_run: bool, assume_yes: bool) -> None:
-    info("Starte vollständige Deinstallation (100 % Werkzustand auf /vendor)...")
+    info("Starting full uninstall (restoring 100% factory stock /vendor)...")
     if dry_run:
         run_restore_backup(adb, None, dry_run=True, assume_yes=assume_yes)
         return
+    check_vendor_writable(adb)
     has_uninst = adb.shell("[ -x /vendor/odji/uninstall.sh ] && echo YES || echo NO", check=False).stdout.strip()
     if has_uninst == "YES":
         r = adb.shell("/system/bin/sh /vendor/odji/uninstall.sh", check=False, timeout=30)
         print(r.stdout)
         if r.returncode == 0:
-            ok("Deinstallation abgeschlossen — /vendor ist wieder 100 % Werkzustand!")
+            ok("Uninstall complete — /vendor is back to 100% factory stock!")
             return
-        warn("On-Device uninstall.sh meldete Fehler — schalte automatisch auf Notfall-Backup-Restore um!")
+        warn("On-device uninstall.sh failed — falling back automatically to 4-tier emergency backup restore!")
     run_restore_backup(adb, None, dry_run=False, assume_yes=assume_yes)
 
 
 def run_recovery_menu(adb: Adb, hashes: dict[str, str], dry_run: bool, skip_fw_check: bool, assume_yes: bool) -> None:
-    print(c("36;1", "  Wartungs- & Wiederherstellungs-Menü:"))
-    print("    [1] Uninstall        — Komplett entfernen & 100 % Werkzustand wiederherstellen")
-    print("    [2] Reinstall/Repair — v8.0 sauber neu installieren (repariert Dateien, SELinux, Crash-Guard)")
-    print("    [3] Backup-Restore   — Notfall-Wiederherstellung aus Backup (oder 18-Byte-Rückbau)")
-    print("    [4] Status anzeigen  — Nur aktuellen Status prüfen (read-only)")
-    print("    [0] Abbrechen")
+    print(c("36;1", "  Maintenance & Recovery Menu:"))
+    print("    [1] Uninstall        — Remove completely & restore 100% stock /vendor")
+    print("    [2] Reinstall/Repair — Cleanly reinstall v8.0 (repairs files, SELinux, crash guard)")
+    print("    [3] Backup Restore   — Emergency stock restore from backup (or 18-byte inverse)")
+    print("    [4] Show Status      — Read-only device, firmware & RF status check")
+    print("    [0] Cancel")
     print()
-    choice = input("  Auswahl [1/2/3/4/0]: ").strip()
+    choice = input("  Select [1/2/3/4/0]: ").strip()
     print()
     if choice == "1":
         run_uninstall(adb, dry_run, assume_yes)
@@ -1032,18 +1063,18 @@ def run_recovery_menu(adb: Adb, hashes: dict[str, str], dry_run: bool, skip_fw_c
     elif choice == "4":
         run_status(adb)
     else:
-        info("Abgebrochen — keine Änderungen vorgenommen.")
+        info("Cancelled — no changes were made.")
 
 
 def run_status(adb: Adb) -> None:
-    info("Aktueller Status der DJI Goggles 3:")
+    info("Current DJI Goggles 3 status:")
     print(adb.shell(
         "echo \"Device  : $(getprop ro.product.device)\"; "
         "echo \"Firmware: $(getprop ro.dji.build.version) (inc $(getprop ro.build.version.incremental))\"; "
-        "echo \"RF-State: $(/vendor/odji/s2_rf_switch.sh status 2>/dev/null || echo 'nicht installiert')\"; "
+        "echo \"RF-State: $(/vendor/odji/s2_rf_switch.sh status 2>/dev/null || echo 'not installed')\"; "
         "echo \"/vendor : $(mount | grep ' /vendor ')\"; "
-        "echo \"Hook    : $(ls -la /vendor/odji/b.so 2>/dev/null || echo 'nicht installiert')\"; "
-        "echo \"Prozesse:\"; ps -AZ | grep -E 's2_sdr_daemon|dji_glasses' | grep -v grep || true; "
+        "echo \"Hook    : $(ls -la /vendor/odji/b.so 2>/dev/null || echo 'not installed')\"; "
+        "echo \"Procs   :\"; ps -AZ | grep -E 's2_sdr_daemon|dji_glasses' | grep -v grep || true; "
         "echo \"Frames  : $(cat /data/local/tmp/odji/frames 2>/dev/null || echo '-')\"",
         check=False,
     ).stdout)
@@ -1051,17 +1082,17 @@ def run_status(adb: Adb) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenDJI Goggles 3 Permanent Analog FPV Installer (v8.0)")
-    ap.add_argument("--dry-run", action="store_true", help="Nur prüfen & Backup anlegen, nichts auf /vendor schreiben")
-    ap.add_argument("--uninstall", action="store_true", help="Komplett deinstallieren und /vendor auf Werkzustand zurücksetzen")
-    ap.add_argument("--reinstall", action="store_true", help="v8.0 sauber neu installieren / reparieren (inkl. SELinux & Crash-Guard)")
-    ap.add_argument("--restore-backup", nargs="?", const="", default=None, metavar="PFAD",
-                    help="Notfall-Wiederherstellung von Stock-gps.default.so aus Backup (oder 18-Byte-Rückbau)")
-    ap.add_argument("--menu", action="store_true", help="Interaktives Menü (Uninstall / Reinstall / Backup-Restore / Status)")
-    ap.add_argument("--status", action="store_true", help="Aktuellen Installations- und RF-Status anzeigen")
-    ap.add_argument("--yes", action="store_true", help="Keine Rückfragen (non-interactive)")
-    ap.add_argument("--skip-fw-check", action="store_true", help="Firmware-Versionsprüfung überspringen (auf eigenes Risiko)")
-    ap.add_argument("--serial", default=None, help="Bestimmte ADB-Seriennummer verwenden")
-    ap.add_argument("--selftest", action="store_true", help="Offline-Selbsttest (DUML CRC + Payload-Integrität, ohne Brille)")
+    ap.add_argument("--dry-run", action="store_true", help="Verify device & create backup only, write nothing to /vendor")
+    ap.add_argument("--uninstall", action="store_true", help="Remove /vendor/odji and restore stock /vendor")
+    ap.add_argument("--reinstall", action="store_true", help="Cleanly reinstall / repair v8.0 (files, SELinux, crash guard)")
+    ap.add_argument("--restore-backup", nargs="?", const="", default=None, metavar="PATH",
+                    help="Emergency restore of stock gps.default.so from backup (or 18-byte inverse)")
+    ap.add_argument("--menu", action="store_true", help="Interactive menu (Uninstall / Reinstall / Backup Restore / Status)")
+    ap.add_argument("--status", action="store_true", help="Show current installation and RF status")
+    ap.add_argument("--yes", action="store_true", help="Non-interactive mode (no prompts)")
+    ap.add_argument("--skip-fw-check", action="store_true", help="Skip firmware version guard (at your own risk)")
+    ap.add_argument("--serial", default=None, help="Target a specific ADB serial number")
+    ap.add_argument("--selftest", action="store_true", help="Offline selftest (DUML CRC + payload integrity, no goggles needed)")
     args = ap.parse_args()
 
     banner()
@@ -1069,20 +1100,20 @@ def main() -> int:
     hashes = verify_local_payload()
 
     if args.selftest:
-        ok("DUML CRC-Vektor & Payload-Selbsttest bestanden!")
+        ok("DUML CRC vector & payload selftest passed!")
         return 0
 
     adb_bin = find_adb()
     if not adb_bin:
-        fail("Android 'adb' wurde nicht gefunden!")
+        fail("Android 'adb' was not found!")
         if platform.system() == "Darwin":
-            print("    macOS-Installation: brew install android-platform-tools")
+            print("    macOS install: brew install android-platform-tools")
         elif platform.system() == "Linux":
-            print("    Linux-Installation: sudo apt install android-tools-adb")
+            print("    Linux install: sudo apt install android-tools-adb")
         else:
-            print("    Windows: Android Platform-Tools herunterladen und in PATH oder ./platform-tools/ legen.")
+            print("    Windows: download Android Platform-Tools and place in PATH or ./platform-tools/.")
         return 1
-    ok(f"ADB gefunden: {adb_bin}")
+    ok(f"ADB found: {adb_bin}")
 
     adb = wait_for_goggles_adb_root(adb_bin, args.serial, args.skip_fw_check, args.yes)
 
@@ -1110,7 +1141,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        print("\nAbgebrochen.")
+        print("\nCancelled.")
         sys.exit(130)
     except Exception as exc:
         fail(str(exc))

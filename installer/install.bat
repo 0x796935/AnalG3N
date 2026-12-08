@@ -5,7 +5,7 @@ set "PATH=%LOCALAPPDATA%\Android\Sdk\platform-tools;%~dp0platform-tools;%PATH%"
 
 where python >nul 2>&1
 if errorlevel 1 (
-    echo [FEHLER] Python 3 wurde nicht gefunden. Bitte Python 3 installieren.
+    echo [FAIL] Python 3 was not found. Please install Python 3.
     pause
     exit /b 1
 )
@@ -15,7 +15,7 @@ if errorlevel 1 (
     if exist ".venv\Scripts\python.exe" (
         set "PY=.venv\Scripts\python.exe"
     ) else (
-        echo [INFO] Installiere pyusb in lokales .venv...
+        echo [INFO] Installing pyusb into local .venv...
         python -m venv .venv >nul 2>&1
         if exist ".venv\Scripts\pip.exe" (
             .venv\Scripts\pip.exe install --quiet pyusb >nul 2>&1

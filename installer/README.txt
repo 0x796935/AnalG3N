@@ -2,92 +2,89 @@
   OpenDJI — DJI Goggles 3 Permanent Analog FPV Installer (v8.0)
 ========================================================================
 
-WICHTIG VORAB (Firmware-Stand):
-  - Zielgerät: DJI Goggles 3 (e3t_zv902), Firmware 01.00.1600 (10.00.67.17)
-  - Falls deine Brille noch auf einer älteren Firmware ist, aktualisiere sie
-    bitte ZUERST regulär über "DJI Assistant 2 (Consumer Drones Series)" auf
-    Firmware 01.00.1600. (Dieses Paket enthält bewusst KEINE proprietären
-    DJI-Firmware-Dateien — kein Risiko durch fremde System-Images.)
-  - Der Installer prüft die Firmware-Version automatisch vor dem Rooten (DUML)
-    sowie nach dem Rooten (ADB) und stoppt sicher, falls sie abweicht.
-  - Wenn bereits eine ältere OpenDJI-Analog-Version installiert ist, führt der
-    Installer automatisch ein sauberes Upgrade auf v8.0 durch.
+BEFORE YOU START (Firmware Requirement):
+  - Target device : DJI Goggles 3 (e3t_zv902), Firmware 01.00.1600 (10.00.67.17)
+  - If your goggles are on an older firmware, update them FIRST via
+    "DJI Assistant 2 (Consumer Drones Series)" to 01.00.1600. (This package
+    intentionally includes ZERO proprietary DJI firmware images.)
+  - The installer verifies firmware compatibility both before rooting (DUML)
+    and over ADB, and aborts safely on mismatch.
+  - Note on SELinux: Android 9 SELinux Enforcing blocks u:r:su:s0 from writing
+    vendor_file even after /vendor is remounted rw. The installer runs a safe
+    pre-flight write test first and immediately remounts /vendor ro if denied.
+    Permanent /vendor installation requires SELinux Permissive mode (or a
+    permitted vendor-write context). For session-only volatile Analog FPV
+    without touching /vendor, use ../sdr/odji_analog_start.sh.
 
-VORAUSSETZUNGEN (einmalig am PC/Mac):
-  - macOS:   brew install android-platform-tools libusb
-  - Linux:   sudo apt install android-tools-adb libusb-1.0-0 python3-venv
-  - Windows: Python 3 + Android Platform-Tools (adb.exe) + libusb-Treiber
-  (Das Python-Paket "pyusb" wird beim ersten Start automatisch in .venv
-   eingerichtet.)
+PREREQUISITES (one-time on PC/Mac):
+  - macOS   : brew install android-platform-tools libusb
+  - Linux   : sudo apt install android-tools-adb libusb-1.0-0 python3-venv
+  - Windows : Python 3 + Android Platform-Tools (adb.exe) + libusb driver
+  (The Python package 'pyusb' is auto-installed into .venv on first run.)
 
 ONE-CLICK INSTALLATION:
-  - macOS:   Doppelklick auf "Install_Analog_FPV.command"
-             (falls macOS warnt: Rechtsklick -> Öffnen, oder Terminal: ./install.sh)
-  - Linux:   ./install.sh
-  - Windows: Doppelklick auf "install.bat"
+  - macOS   : Double-click "Install_Analog_FPV.command"
+              (or in Terminal: ./install.sh)
+  - Linux   : ./install.sh
+  - Windows : Double-click "install.bat"
 
-WAS PASSIERT AUTOMATISCH:
-  1. Wartet automatisch auf USB-C / OTG-Verbindung zur DJI Goggles 3.
-  2. Liest Modell & Firmware-Version über DUML aus und prüft Kompatibilität.
-  3. Aktiviert automatisch die temporäre ADB-Root-Shell (DUML 0x1b / 07 / 60..6f)
-     und wartet auf den USB-Reconnect.
-  4. Erstellt ein vollständiges Backup von /vendor/lib64/gps.default.so
-     (lokal unter backups/ + direkt auf der Brille unter /vendor/odji/ und
-     /data/local/tmp/odji_backup/).
-  5. Installiert den kompletten v8.0-Stack sauber in /vendor/odji/ (0 Änderungen
-     an /system!), testet den Boot-Hook live per dlopen() VOR dem Aktivieren,
-     prüft alle MD5-Prüfsummen & SELinux-Labels und startet die Oberfläche live.
+WHAT HAPPENS AUTOMATICALLY:
+  1. Waits for USB-C / OTG connection to DJI Goggles 3.
+  2. Reads model & firmware version over DUML and checks compatibility.
+  3. Enables session ADB root shell (DUML 0x1b / 07 / 60..6f) and waits
+     for USB re-enumeration.
+  4. Runs a /vendor write pre-flight check (never leaves /vendor mounted rw).
+  5. Creates a verified backup of /vendor/lib64/gps.default.so (locally in
+     backups/ and on-device).
+  6. Installs the v8.0 stack into /vendor/odji/ (0 /system writes), runs a
+     live dlopen() + HMI pre-flight check BEFORE patching gps.default.so,
+     verifies all MD5s + SELinux labels, and launches the UI live.
 
-BEDIENUNG IN DER BRILLE (kein PC nötig):
-  - Beim Einschalten startet die Brille immer zu 100 % im normalen DJI O4 Modus.
-  - Analog einschalten:  Status -> Switch Aircraft -> "Analog FPV"
-  - Analog-Menü öffnen:  5D-Button drücken (Kanal, Band, QUALITY / FAST B/W / RAW,
-                         4:3 / 16:9, Antenne, Gain, Auto-Scan)
-  - Zurück zu DJI O4:    Anderes DJI-Flugzeug wählen oder Brille neu starten.
+IN-GOGGLES USAGE (no PC required):
+  - On power-on, the goggles always boot 100% into stock DJI O4 digital mode.
+  - Switch to Analog : Status -> Switch Aircraft -> "Analog FPV"
+  - Open Quick HUD   : Press 5D Center (OK) in live Analog view
+                       Tab 1 (TUNE & VIDEO): Band, Channel, QUALITY / FAST B/W /
+                       RAW, 4:3 / 16:9 / ZOOM, Antenna, RX Gain, Auto Search
+                       Tab 2 (DISPLAY & MORE): Live Theme switcher (6 themes),
+                       PAL/NTSC, Fine Tune, 11x8 Channel Grid, Live Stats
+  - Return to DJI O4 : Select any DJI aircraft or reboot the goggles.
 
-PERFORMANCE (v8.0, gemessen auf DJI Goggles 3):
-  - QUALITY COLOR : ~37 FPS PAL / ~44 FPS NTSC (2D-Comb, NEON-Filter, stat. TNR)
-  - FAST B/W      : ~43-45 FPS PAL / ~52-55 FPS NTSC (4-Tap Anti-Alias, 0 Aliase)
-  - RAW CLR       : ~37 FPS PAL / ~44 FPS NTSC (Rohfarbe ohne Nachbearbeitung)
-  - 100 % RX-only (TXDFE-Register im M7-Hook fest gesperrt).
+PERFORMANCE (v8.0, measured live on DJI Goggles 3):
+  - QUALITY COLOR : ~37 FPS PAL / ~44 FPS NTSC (2D comb, NEON demod, static TNR)
+  - FAST B/W      : ~43-45 FPS PAL / ~52-55 FPS NTSC (4-tap anti-alias)
+  - RAW CLR       : ~37 FPS PAL / ~44 FPS NTSC (unfiltered color)
+  - 100% RX-only (TXDFE registers hard-blocked in the M7 hook).
 
-WARTUNG, REINSTALL & NOTFALL-WIEDERHERSTELLUNG:
-  Doppelklick auf "Uninstall_Analog_FPV.command" (bzw. ./uninstall.sh oder
-  uninstall.bat) öffnet das 4-stufige Wartungs- & Wiederherstellungs-Menü:
+MAINTENANCE, REINSTALL & EMERGENCY RECOVERY:
+  Run "./uninstall.sh" (or double-click "Uninstall_Analog_FPV.command" /
+  "uninstall.bat") to open the interactive 4-option maintenance menu:
 
-    [1] Uninstall (Standard-Deinstallation)
-        Entfernt /vendor/odji und stellt Stock /vendor/lib64/gps.default.so
-        wieder her. Falls /vendor/odji/uninstall.sh fehlt oder fehlschlägt,
-        schaltet der Installer AUTOMATISCH auf Option [3] (Notfall-Backup-Restore)!
+    [1] Uninstall (Standard factory-stock removal)
+        Removes /vendor/odji and restores stock /vendor/lib64/gps.default.so.
+        Automatically falls back to option [3] if uninstall.sh is missing/fails.
 
-    [2] Reinstall / Repair (Sauber neu installieren & reparieren)
-        Schreibt alle v8.0-Dateien, SELinux-Labels, Rechte und den Boot-Hook
-        komplett neu, löscht alte Crash-Guard-/DISABLED-Dateien und repariert
-        bei Bedarf sogar eine beschädigte gps.default.so aus dem Stock-Backup.
-        CLI: ./install.sh --reinstall
+    [2] Reinstall / Repair (./install.sh --reinstall)
+        Rewrites all v8.0 files, permissions, SELinux labels, and boot hook,
+        clears stale crash-guard/DISABLED files, and can repair a damaged
+        gps.default.so from stock backup.
 
-    [3] Backup-Restore (Notfall-Wiederherstellung — unabhängig von uninstall.sh)
-        Stellt Stock /vendor/lib64/gps.default.so über 4 Sicherheitsstufen
-        wieder her — selbst wenn /vendor/odji gelöscht oder beschädigt ist:
-          Stufe 1: Lokales Backup aus backups/<serial>_<datum>/gps.default.so.stock
-                   (oder eigener Pfad via: ./install.sh --restore-backup PFAD)
-          Stufe 2: On-Device-Backup (/data/local/tmp/odji_backup/gps.default.so.stock)
-          Stufe 3: Backup in /vendor/odji/gps.default.so.stock (oder v7.1-Backup)
-          Stufe 4: Exakte 18-Byte-Rückrekonstruktion direkt aus der aktuellen
-                   /vendor/lib64/gps.default.so (100 % bit-identisch zum Original!)
-        Jede wiederhergestellte Datei wird VOR dem Zurückschreiben live auf der
-        Brille per dlopen() + HMI-Check geprüft!
-        CLI: ./install.sh --restore-backup [optionaler_pfad]
+    [3] Emergency Backup Restore (./install.sh --restore-backup [PATH])
+        Independent of /vendor/odji/uninstall.sh — 4 recovery tiers:
+          Tier 1: Local backup under backups/<serial>_<date>/gps.default.so.stock
+          Tier 2: On-device backup (/data/local/tmp/odji_backup/gps.default.so.stock)
+          Tier 3: On-device /vendor/odji/gps.default.so.stock
+          Tier 4: Bit-exact 18-byte inverse reconstruction from live gps.default.so
+        Validates every restored ELF live via dlopen() + HMI before writing!
 
-    [4] Status anzeigen (read-only)
-        Zeigt Firmware, RF-Status, Mount-Status, aktive Prozesse & Render-Health.
-        CLI: ./install.sh --status
+    [4] Status (./install.sh --status)
+        Read-only check of firmware, RF state, /vendor mount, and render health.
 
-WEITERE NOTFALL-SCHALTER:
-  - Sofortiger Kill-Switch (ohne /vendor zu ändern):
+SAFETY SWITCHES:
+  - Instant kill switch (no /vendor write needed):
       adb shell 'touch /data/local/tmp/odji/DISABLED'
-  - Selbstheilender Watchdog: Sollte die gemoddete UI je abstürzen, startet die
-    Brille sofort automatisch die originale DJI-UI (kein Schwarzbildschirm).
-  - Trockenlauf ohne Änderungen auf der Brille:
+  - Self-healing watchdog: if modded dji_glasses ever exits unexpectedly,
+    the goggles immediately restart stock DJI UI (zero black-screen risk).
+  - Dry-run without touching /vendor:
       ./install.sh --dry-run  |  ./install.sh --reinstall --dry-run
       ./install.sh --restore-backup --dry-run

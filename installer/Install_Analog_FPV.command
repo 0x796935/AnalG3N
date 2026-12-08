@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Doppelklick-Starter für macOS Finder
+# Double-click launcher for macOS Finder
 cd "$(dirname "$0")"
 ./install.sh "$@" || true
 echo ""
-read -r -p "Drücke Enter zum Schließen..." _
+read -r -p "Press Enter to close..." _

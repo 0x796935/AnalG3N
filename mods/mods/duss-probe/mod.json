@@ -1,0 +1,9 @@
+{
+  "id": "duss-probe",
+  "name": "DUSS 0x510003 link-state probe",
+  "version": "0.1.0",
+  "so": "mod_duss_probe.so",
+  "type": "app",
+  "default": false,
+  "note": "Inline-hooks duss_event_handle_one in libduml_frwk.so (forwarding trampoline) and dumps the 0x510003 WMS link-state payload to /data/local/tmp/odji/duss-0x510003.bin. Load into the receiving host (dji_sys via preload.dji_sys.list). MIT, original code."
+}

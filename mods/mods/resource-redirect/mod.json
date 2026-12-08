@@ -1,0 +1,13 @@
+{
+  "id": "resource-redirect",
+  "name": "Resource redirect (background/font/sounds)",
+  "version": "0.1.0",
+  "so": "mod_resource_redirect.so",
+  "menu": {
+    "label": "Resource redirect (rules file)"
+  },
+  "default": true,
+  "preload": true,
+  "note": "Read-only asset redirection: rewrites allowlisted stock paths to /vendor/odji/resources/ via open/fopen/access/stat interposition. MUST be in LD_PRELOAD itself (not only dlopen by the loader) or it cannot redirect; install_mods.py handles this via the 'preload' flag. Write opens are never redirected.",
+  "type": "hook"
+}

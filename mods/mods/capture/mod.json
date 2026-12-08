@@ -1,0 +1,9 @@
+{
+  "id": "capture",
+  "name": "Screenshot capture (ARGB dmabuf)",
+  "version": "0.1.0",
+  "so": "mod_capture.so",
+  "type": "app",
+  "default": false,
+  "note": "Dumps the live 1920x1080 ARGB dmabuf to /data/local/tmp/odji/capture-N.argb when /data/local/tmp/odji/capture-on exists. Pure read, never suppresses a frame. MIT, original code; technique documented by E420Z."
+}

@@ -138,6 +138,7 @@ int  fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
 int  fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
 int  fm_cvbs_process_bb_f32(fm_cvbs_demod_t *d, const float *bb, uint32_t count);
 int  fm_cvbs_process_bb_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
+int  fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count);
 /* Textbook ADV7180/LM1881/ld-decode Global Full-Field Time-Base-Corrected (TBC) decoder
  * for disjoint 21.33 ms PAL / 17.07 ms NTSC int8 FM fields (CMD_IQ_FIELD_FM):
  *   - Global histogram sync slicing + 16-tap boxcar sync separator

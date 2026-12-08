@@ -321,6 +321,10 @@ def main() -> int:
     ap.add_argument("--die-probe", default="/data/local/tmp/die_probe")
     ap.add_argument("--bootarea", default="/vendor/modem_firmware/sparrow2/bootarea.img")
     ap.add_argument("--no-restore", action="store_true", help="Do not restore stock service on exit")
+    ap.add_argument("--product", choices=SUPPORTED_PRODUCTS, default=None,
+                    help="target a specific goggles product — REQUIRED when both "
+                         "an N3 and a Goggles 3 are on adb at the same time "
+                         "(default: first supported product found, N3 first)")
     args = ap.parse_args()
 
     regions = [parse_region(r) for r in args.region]
@@ -330,7 +334,7 @@ def main() -> int:
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    transport, product = detect_goggles_transport()
+    transport, product = detect_goggles_transport(args.product)
     label = "Goggles N3" if product == "e3t_zv300" else "Goggles 3"
     print(f"[*] Detected {label} ({product}) at adb transport {transport}", flush=True)
 

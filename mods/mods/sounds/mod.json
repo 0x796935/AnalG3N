@@ -1,0 +1,9 @@
+{
+  "id": "sounds",
+  "name": "Mutable buzzer sounds",
+  "version": "0.1.0",
+  "so": "mod_sounds.so",
+  "type": "app",
+  "default": false,
+  "note": "Interposes buzzer_play/buzzer_stop and the libapp_util PWM sinks (gs_buzzer_playback/play_note/warning/pairing) so the stock button sounds can be muted live. Modes off/ui/all from /data/local/tmp/odji/sounds.mode, written by analog-menu: ui mutes the ten known navigation WAVs and keeps battery/overheat/pairing tones; all mutes every note. No code patching, no /system writes. MIT, original code."
+}

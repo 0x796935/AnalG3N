@@ -22,7 +22,7 @@ Compact reference of protocol terms, wire formats, addresses, hardware IDs, devi
 | **sys_perf** | `/blackbox/system/sys_perf/{0..3}` — rotating log directory used by `sys_perf_monitor` (`tar` filename hook). |
 | **odji-mods** | MIT `LD_PRELOAD` mod loader (`libodji_loader.so`) + C mod API (`odji_mod_t`) + UI/SDR mods. |
 | **Bionic `LD_PRELOAD` trap** | On Android 9 (bionic API 28), an `LD_PRELOAD`ed `.so` referencing `stdio`/`pthread`/`dirent` deadlocks at startup (`futex_wait`). |
-| **R1–R5 (Rejected)** | Rejected external analog workarounds (`kepyur`/RTL8812BU, OpenVRX/C5VRX, HDMI/AVIN, paid companion plugins). Analog is solved 100% internally via Sparrow2. |
+| **R1–R5 (Rejected)** | Rejected external analog workarounds (`kepyur`/RTL8812BU, OpenVRX/C5VRX, HDMI/AVIN, paid plugin ecosystems). Analog is solved 100% internally via Sparrow2. |
 
 ---
 

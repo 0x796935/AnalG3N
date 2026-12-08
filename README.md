@@ -106,3 +106,9 @@ make -C mods docker
 Code and documentation are licensed under the **MIT License** — see [`LICENSE`](LICENSE) (and [`mods/NOTICE`](mods/NOTICE) for pattern attributions).
 
 "DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. This project is independent research conducted strictly on personally owned hardware for interoperability and repair, and is not affiliated with or endorsed by DJI.
+
+---
+
+## Contributing
+
+Pull requests need to be original work (or derived from public documentation), rebased on `main`, with the required `test` check green. What is accepted and what is not is spelled out in [`CONTRIBUTING.md`](CONTRIBUTING.md).

@@ -1,0 +1,12 @@
+{
+  "id": "ftp-creds-watch",
+  "name": "FTP creds watch",
+  "version": "0.1.0",
+  "so": "mod_ftp_creds_watch.so",
+  "menu": {
+    "label": "FTP creds watch (host)"
+  },
+  "default": false,
+  "note": "dji_ftpd runs as root on the goggles and Assistant 2 receives per-session ftp_user/ftp_pwd in a DUML log-info reply. The watcher is host-side (mods/host/ftp_creds_watch.py): passive DUML listen, findings go to a local-only 0600 file. This .so is the device-side marker.",
+  "type": "tweak"
+}

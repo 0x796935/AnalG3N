@@ -3207,3 +3207,9 @@ void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_
 {
     fm_cvbs_blit_640x360_aspect(d, dst_argb, dst_stride_px, 1);
 }
+
+/* Upstream AP FM-S8 route compatibility alias (127 codes == pi rad/sample). */
+int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count)
+{
+    return fm_cvbs_process_bb_i8(d, phase, count);
+}

@@ -52,6 +52,7 @@ typedef const odji_mod_t *(*entry_fn)(void);
 
 static void     *g_handles[MAX_MODS];
 static odji_mod_t *g_mods[MAX_MODS];
+static char      g_mod_files[MAX_MODS][64];
 static int       g_nmods;
 static FILE     *g_log;
 
@@ -279,6 +280,25 @@ static int listed_in(const char *name, const char *listpath)
     return hit;
 }
 
+/* Publish every mod .so in the directory plus its enable-marker state, so
+ * the UI can turn mods back on after a restart (mods.list only has the ones
+ * loaded in this session). */
+static void write_mods_available(char *const *names, int n)
+{
+    char p[512], t[512];
+    path_join(t, sizeof t, state_dir(), "mods.available.tmp");
+    FILE *f = fopen(t, "w");
+    if (!f) return;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(names[i], "libodji_loader.so")) continue;
+        fprintf(f, "%s %d\n", names[i],
+                odji_marker_enabled(state_dir(), names[i]) ? 1 : 0);
+    }
+    fclose(f);
+    path_join(p, sizeof p, state_dir(), "mods.available");
+    rename(t, p);
+}
+
 static int load_mods(void)
 {
     const char *dir = mods_dir();
@@ -315,6 +335,7 @@ static int load_mods(void)
     }
     closedir(d);
     qsort(names, n, sizeof names[0], cmp_str);
+    write_mods_available(names, n);
 
     int loaded = 0;
     /* Skip the loader's own .so if it happens to live in the mods dir
@@ -350,6 +371,7 @@ static int load_mods(void)
                                 m->name, names[i], m->version, rc); dlclose(h); free(names[i]); continue; }
         g_handles[g_nmods] = h;
         g_mods[g_nmods] = (odji_mod_t *)m;
+        snprintf(g_mod_files[g_nmods], sizeof g_mod_files[0], "%s", names[i]);
         g_nmods++;
         loaded++;
         log_line("mod loaded: %s v%s (%s)", m->name, m->version, names[i]);
@@ -358,6 +380,23 @@ static int load_mods(void)
         free(names[i]);
     }
     return loaded;
+}
+
+/* Publish the loaded set for the UI (analog-menu MODS row). Only written by
+ * a process that actually loaded mods; the preloaded loader also runs in
+ * short-lived children (sh/nohup) and must not truncate the UI's list. */
+static void write_mods_list(void)
+{
+    char p[512], t[512];
+    path_join(t, sizeof t, state_dir(), "mods.list.tmp");
+    FILE *f = fopen(t, "w");
+    if (!f) return;
+    for (int i = 0; i < g_nmods; i++)
+        fprintf(f, "%s %s %s\n", g_mod_files[i], g_mods[i]->name,
+                g_mods[i]->version);
+    fclose(f);
+    path_join(p, sizeof p, state_dir(), "mods.list");
+    rename(t, p);
 }
 
 /* ── Entry points ─────────────────────────────────────────────────────── */
@@ -398,6 +437,11 @@ static void odji_loader_ctor(void)
      * linker when LD_PRELOADed, so plain dlopen works on glibc/bionic. */
     int n = load_mods();
     log_line("mods loaded: %d", n);
+    /* Only the UI owns mods.list; write it even when every mod is disabled
+     * so the menu does not show a stale previous-run list. */
+    char exe[128];
+    if (exe_basename(exe, sizeof exe) == 0 && !strcmp(exe, "dji_glasses"))
+        write_mods_list();
 
     pthread_t th;
     if (pthread_create(&th, NULL, watchdog, NULL) == 0)

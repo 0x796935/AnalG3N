@@ -1,0 +1,13 @@
+{
+  "id": "duml-probe",
+  "name": "DUML traffic probe (in-process)",
+  "version": "0.1.0",
+  "so": "mod_duml_probe.so",
+  "menu": {
+    "label": "DUML probe (counters + transport discovery)"
+  },
+  "default": true,
+  "preload": true,
+  "note": "Watches the UI process' own DUML traffic from inside dji_glasses: interposes connect/open/write/read/send/recv, validates DUML v1 headers (0x55 + crc8), aggregates per set/id counters flushed to /data/local/tmp/odji/duml-probe.log every 5 s. Read-only: hooks never write to observed fds. MUST be in LD_PRELOAD itself (like resource-redirect) or it cannot re-bind libc calls.",
+  "type": "hook"
+}

@@ -1,0 +1,12 @@
+{
+  "id": "hdvt-channel",
+  "name": "Hdvt channel list (observe/seed)",
+  "version": "0.1.0",
+  "so": "mod_hdvt_channel.so",
+  "menu": {
+    "label": "Hdvt channel list (log/seed)"
+  },
+  "default": false,
+  "note": "Logs HdvtManager's channel list (+0x4a/+0x4b) from inside dji_glasses and can seed the static 5.8 GHz plan on fw 0900 (incremental 29024). Read-only by default; seeding requires an explicit command-file line. No DUML, no TX, no /system.",
+  "type": "hook"
+}

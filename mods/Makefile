@@ -22,11 +22,15 @@ MODS    := $(BUILD)/mod_menu_inject.so \
            $(BUILD)/mod_analog_menu.so \
            $(BUILD)/mod_sdr_view.so \
            $(BUILD)/mod_input_guard.so \
-           $(BUILD)/mod_display_hook.so
+           $(BUILD)/mod_display_hook.so \
+           $(BUILD)/mod_sounds.so \
+           $(BUILD)/mod_background.so
 
 BUILD_H := build_host
 
-.PHONY: all loader mods clean docker check-host test-host test-menu test-analog test-sdr-view test-input test-display-hook test-health
+.PHONY: all loader mods clean docker check-host test-host test-menu test-analog \
+	test-sdr-view test-input test-display-hook test-sounds test-background \
+	test-health
 
 all: loader mods
 
@@ -54,6 +58,12 @@ $(BUILD)/mod_input_guard.so: mods/input-guard/input_guard.c api.h | $(BUILD)
 $(BUILD)/mod_display_hook.so: mods/display-hook/display_hook.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
+$(BUILD)/mod_sounds.so: mods/sounds/sounds.c api.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+$(BUILD)/mod_background.so: mods/background/background.c api.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
 # Host syntax check when no cross compiler is available:
 check-host:
 	$(HOSTCC) -fsyntax-only -I. loader/loader.c \
@@ -61,10 +71,13 @@ check-host:
 	    mods/analog-menu/analog_menu.c \
 	    mods/sdr-view/sdr_view.c \
 	    mods/input-guard/input_guard.c \
-	    mods/display-hook/display_hook.c
+	    mods/display-hook/display_hook.c \
+	    mods/sounds/sounds.c \
+	    mods/background/background.c
 	@echo "host syntax OK"
 
-test-host: test-health test-menu test-analog test-sdr-view test-input test-display-hook
+test-host: test-health test-menu test-analog test-sdr-view test-input \
+	   test-display-hook test-sounds test-background
 
 # Standalone host test for the menu-inject mod (fake EW data source).
 test-menu:
@@ -92,6 +105,15 @@ test-input:
 # display-hook: pass-through, counter and exported interposition.
 test-display-hook:
 	sh mods/display-hook/test_host.sh
+
+# sounds: mode parsing, navigation-name set and sink decisions.
+test-sounds:
+	sh mods/sounds/test_host.sh
+
+# background: stock-path mapping, per-slot fallback and stock pass-through.
+test-background:
+	sh mods/background/test_host.sh
+	python3 host/background.py --self-test
 
 # render health: api.h signal/flag helpers + field_daemon frames parsing.
 test-health:

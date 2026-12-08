@@ -1,0 +1,9 @@
+{
+  "id": "background",
+  "name": "Moddable home background & screensaver",
+  "version": "0.1.0",
+  "so": "mod_background.so",
+  "type": "app",
+  "default": false,
+  "note": "Interposes open/openat in dji_glasses and serves a picture from /data/local/tmp/odji/bg for the stock home (background_disconnect_bright.jpg) and screensaver (screenprotector_1..3.jpg) paths. Config bg.conf; a missing or unreadable replacement falls through to the stock picture. /system is never touched. MIT, original code."
+}

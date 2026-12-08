@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include "fm_cvbs_demod.h"
+#include "fm_s8_ap.h"
 
 #define TWO_PI 6.28318530717958647692
 
@@ -234,8 +235,37 @@ static int16_t *synthesize_ntsc_fm_iq(const uint32_t *ref_img, uint32_t fs,
     return iq;
 }
 
-static double compute_luma_psnr(const uint32_t *ref, const uint32_t *got)
+/* Convert synthetic int16 I/Q to AP FM-S8 phase bytes (127 codes == pi). */
+static int8_t *iq_to_fm_s8(const int16_t *iq, uint32_t n)
 {
+    int8_t *ph = (int8_t *)malloc(n ? n : 1u);
+    if (!ph || n == 0) return ph;
+    int16_t pi = iq[0], pq = iq[1];
+    ph[0] = 0;
+    for (uint32_t k = 1; k < n; k++) {
+        int16_t ci = iq[2u * k], cq = iq[2u * k + 1u];
+        ph[k] = odji_fm_s8_phase(pi, pq, ci, cq);
+        pi = ci;
+        pq = cq;
+    }
+    return ph;
+}
+
+/* Convert synthetic int16 I/Q to int8 I/Q (HOST8 route). */
+static int8_t *iq16_to_i8(const int16_t *iq, uint32_t n, int shift)
+{
+    int8_t *out = (int8_t *)malloc(n ? 2u * n : 1u);
+    if (!out || n == 0) return out;
+    for (uint32_t k = 0; k < 2u * n; k++) {
+        int32_t v = (int32_t)iq[k] >> shift;
+        if (v > 127) v = 127;
+        if (v < -128) v = -128;
+        out[k] = (int8_t)v;
+    }
+    return out;
+}
+
+static double compute_luma_psnr(const uint32_t *ref, const uint32_t *got){
     double mse = 0.0;
     int cnt = 0;
     /* Evaluate inner crop [10..230] x [20..620] to exclude 1-2 px edge blanking */
@@ -305,6 +335,17 @@ int main(int argc, char **argv)
     {
         uint32_t nsamp = 0;
         int16_t *iq = synthesize_ntsc_fm_iq(ref_img, 15360000u, 3, 25.0f, 180000.0f, 4000000.0f, 1, &nsamp);
+        const char *dump_iq = getenv("ODJI_DUMP_IQ16");
+        if (dump_iq) {
+            FILE *df = fopen(dump_iq, "wb");
+            if (df) {
+                for (uint32_t k = 0; k < nsamp; k++) {
+                    int16_t w[4] = { iq[2u * k], iq[2u * k + 1u], 0, 0 };
+                    fwrite(w, sizeof(int16_t), 4, df);
+                }
+                fclose(df);
+            }
+        }
         fm_cvbs_demod_t d;
         fm_cvbs_init(&d, 15360000u, 1);
 
@@ -364,6 +405,86 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST3\n");
             failures++;
         }
+        free(iq);
+    }
+
+    /* Test 4: AP FM-S8 route — integer phase LUT + E3T baseband pipeline */
+    {
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_ntsc_fm_iq(ref_img, 15360000u, 3, 25.0f, 180000.0f, 4000000.0f, 1, &nsamp);
+        int8_t *ph = iq_to_fm_s8(iq, nsamp);
+        const char *dump_ph = getenv("ODJI_DUMP_PHASE");
+        if (dump_ph) {
+            FILE *df = fopen(dump_ph, "wb");
+            if (df) { fwrite(ph, 1, nsamp, df); fclose(df); }
+        }
+        fm_cvbs_demod_t d;
+        fm_cvbs_init(&d, 15360000u, 1);
+
+        double t0 = now_ms();
+        int fields = fm_cvbs_process_phase_i8(&d, ph, nsamp);
+        double dt = now_ms() - t0;
+        double psnr = compute_luma_psnr(ref_img, d.fb);
+        double ms_per_field = dt / 3.0;
+
+        printf("TEST4 15.36M AP8 LUT PHASE:          fields=%d hsync=%u vsync=%u color=%d psnr=%.2fdB time=%.2fms/field (%.1f fps)\n",
+               fields, d.hsync_count, d.vsync_count, d.color_locked, psnr, ms_per_field, 1000.0 / ms_per_field);
+        if (fields < 2 || d.hsync_count < 550 || d.vsync_count < 1 || psnr < 18.0) {
+            fprintf(stderr, "FAIL TEST4\n");
+            failures++;
+        }
+        free(ph);
+        free(iq);
+    }
+
+    /* Test 5: HOST8 route — 7.68 MSPS int8 I/Q + E3T discriminator */
+    {
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_ntsc_fm_iq(ref_img, 7680000u, 3, 25.0f, 90000.0f, 2500000.0f, 1, &nsamp);
+        int8_t *iq8 = iq16_to_i8(iq, nsamp, 8);
+        fm_cvbs_demod_t d;
+        fm_cvbs_init(&d, 7680000u, 1);
+
+        double t0 = now_ms();
+        int fields = fm_cvbs_process_i8(&d, iq8, nsamp);
+        double dt = now_ms() - t0;
+        double psnr = compute_luma_psnr(ref_img, d.fb);
+        double ms_per_field = dt / 3.0;
+
+        printf("TEST5  7.68M HOST8 INT8 I/Q:         fields=%d hsync=%u vsync=%u color=%d psnr=%.2fdB time=%.2fms/field (%.1f fps)\n",
+               fields, d.hsync_count, d.vsync_count, d.color_locked, psnr, ms_per_field, 1000.0 / ms_per_field);
+        if (fields < 2 || d.hsync_count < 550 || d.vsync_count < 1 || psnr < 18.0) {
+            fprintf(stderr, "FAIL TEST5\n");
+            failures++;
+        }
+        free(iq8);
+        free(iq);
+    }
+
+    /* Test 6: AP8 split-block continuity — one long buffer vs 4 KiB chunks */
+    {
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_ntsc_fm_iq(ref_img, 15360000u, 3, 25.0f, 180000.0f, 4000000.0f, 1, &nsamp);
+        int8_t *ph = iq_to_fm_s8(iq, nsamp);
+        fm_cvbs_demod_t d_whole, d_split;
+        fm_cvbs_init(&d_whole, 15360000u, 1);
+        fm_cvbs_init(&d_split, 15360000u, 1);
+        int fields_w = fm_cvbs_process_phase_i8(&d_whole, ph, nsamp);
+        int fields_s = 0;
+        for (uint32_t off = 0; off < nsamp; off += 4096u) {
+            uint32_t n = nsamp - off;
+            if (n > 4096u) n = 4096u;
+            fields_s += fm_cvbs_process_phase_i8(&d_split, ph + off, n);
+        }
+        double psnr = compute_luma_psnr(ref_img, d_split.fb);
+        int same = memcmp(d_whole.fb, d_split.fb, sizeof(d_whole.fb)) == 0;
+        printf("TEST6 AP8 SPLIT 4K BLOCKS:           fields=%d/%d same_fb=%d hsync=%u psnr=%.2fdB\n",
+               fields_w, fields_s, same, d_split.hsync_count, psnr);
+        if (fields_w != fields_s || !same || d_split.hsync_count < 550 || psnr < 18.0) {
+            fprintf(stderr, "FAIL TEST6\n");
+            failures++;
+        }
+        free(ph);
         free(iq);
     }
 

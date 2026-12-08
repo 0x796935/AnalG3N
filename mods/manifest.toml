@@ -1,0 +1,402 @@
+# mods/manifest.toml — single source of truth for odji-mods
+#
+# Read by mods/host/odji_ctl.py (and odji_tui.py). This file describes WHAT a
+# mod is; user intent (which mods are on) lives on the device in
+# /data/local/tmp/odji/mods.enabled and can be changed with `odji_ctl enable`
+# / `disable`. `apply` reconciles the device markers + preload list to intent.
+#
+# Layout (authoritative 2026-12-06): loader and mods are flat files in /vendor
+# (dji_services can map vendor_file; /data .so files fail with CANNOT LINK in
+# that domain). State/logs/kill switch live in /data/local/tmp/odji.
+#
+# `so` is the DEVICE filename (dashes, as install_mods.py pushes it); `build`
+# is the local build artifact name (underscores, mods/build/).
+#
+# risk: low = observe/log only; med = changes rendering/input/behavior;
+#       high = radio, process injection, diagnostics, or unverified memory work.
+# needs_ui_restart: true when the mod only takes effect in a freshly started UI.
+#
+# Status: host-only metadata (UNVERIFIED on hardware as a manifest/manager).
+
+schema = 1
+repo_version = "0.1.0"
+
+loader = "/vendor/libodji_loader.so"
+mods_dir = "/vendor"
+state_dir = "/data/local/tmp/odji"
+preload_file = "/data/local/tmp/odji/preload.list"
+intent_file = "/data/local/tmp/odji/mods.enabled"
+index_file = "/data/local/tmp/odji/mods.index"
+
+[capabilities]
+# N3 is the first target: root on fw 0900 via the E420Z chain.
+n3 = true
+# Goggles 3 is behind an explicit capability flag. Set ODJI_ALLOW_G3=1 (or pass
+# --allow-g3) only after the G3 bench session in README-manager.md.
+g3 = false
+# How the boot hook is installed: opt-in append to the proven boot primitive.
+persist = "boot-adb.sh (opt-in, removable)"
+persist_status = "unverified"
+
+[devices.n3]
+name = "DJI Goggles N3"
+model = "ZV300"
+product = ["e3t_zv300", "zv300"]
+root = "E420Z chain, fw 0900 (FINDINGS_2026-11-30_root-method.md)"
+firmware_seen = "0900 / 10.00.59.41 / build 29024"
+mods_dir = "/vendor"
+state_dir = "/data/local/tmp/odji"
+domain_preserving_start = "odji-ui.sh from dji_services (blackbox RCE)"
+
+[devices.g3]
+name = "DJI Goggles 3"
+model = "ZV902"
+product = ["e3t_zv902", "zv902"]
+root = "toolya"
+firmware_seen = "01.00.1400 / build 32055"
+mods_dir = "/vendor"
+state_dir = "/data/local/tmp/odji"
+domain_preserving_start = "unverified on G3"
+
+# ---------------------------------------------------------------------------
+# Mod entries. Keys are stable ids; the id field must match the table key.
+# ---------------------------------------------------------------------------
+
+[mods.resource-redirect]
+id = "resource-redirect"
+name = "Resource redirect (background/font/sounds)"
+path = "mods/mods/resource-redirect"
+so = "mod_resource-redirect.so"
+build = "mod_resource_redirect.so"
+type = "preload"
+devices = ["n3", "g3"]
+deps = []
+risk = "low"
+default = true
+needs_ui_restart = true
+host_helper = "mods/host/theme_pack.py"
+log = "resource-redirect.log"
+description = "Read-only open/fopen/access/stat interposition; rewrites allowlisted stock assets to /vendor/odji/resources via a rules file. Must be in LD_PRELOAD itself."
+
+[mods.duml-probe]
+id = "duml-probe"
+name = "DUML traffic probe (in-process)"
+path = "mods/mods/duml-probe"
+so = "mod_duml-probe.so"
+build = "mod_duml_probe.so"
+type = "preload"
+devices = ["n3"]
+deps = []
+risk = "low"
+default = true
+needs_ui_restart = true
+host_helper = ""
+log = "duml-probe.log"
+description = "Syscall-only 0x55 frame validator on every byte stream in the UI process; per set/id counters. Must be in LD_PRELOAD itself."
+
+[mods.sdr-status]
+id = "sdr-status"
+name = "SDR status logger"
+path = "mods/mods/sdr-status"
+so = "mod_sdr-status.so"
+build = "mod_sdr_status.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "low"
+default = true
+needs_ui_restart = true
+host_helper = "mods/host/sdr_status.py"
+log = "sdr-status.log"
+description = "Logs the OFDM/SDR surface state from a host-written snapshot; the DUML queries themselves run host-side (sdr_status.py)."
+
+[mods.buzzer-mute]
+id = "buzzer-mute"
+name = "PWM buzzer mute"
+path = "mods/mods/buzzer-mute"
+so = "mod_buzzer-mute.so"
+build = "mod_buzzer_mute.so"
+type = "preload"
+devices = ["n3"]
+deps = []
+risk = "low"
+default = false
+needs_ui_restart = true
+host_helper = ""
+log = "buzzer-mute.log"
+description = "Interposes buzzer_play/buzzer_stop from libapp_util.so and mutes button beeps (warnings included). Owner-confirmed silent on N3 2026-12-04."
+
+[mods.display-hook]
+id = "display-hook"
+name = "Display push pass-through"
+path = "mods/mods/display-hook"
+so = "mod_display-hook.so"
+build = "mod_display_hook.so"
+type = "preload"
+devices = ["n3"]
+deps = []
+risk = "med"
+default = false
+needs_ui_restart = true
+host_helper = ""
+log = "display-hook.log"
+description = "Exports duss_hal_display_push_frame and forwards to the real symbol via dlsym(RTLD_NEXT); never suppresses a frame. Required by pc-display."
+
+[mods.capture]
+id = "capture"
+name = "Screenshot capture (ARGB dmabuf)"
+path = "mods/mods/capture"
+so = "mod_capture.so"
+build = "mod_capture.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "low"
+default = false
+needs_ui_restart = true
+host_helper = "mods/host/capture_pack.py"
+log = "capture.meta"
+description = "Dumps the live 1920x1080 ARGB dmabuf when <state>/capture-on exists. Pure read; never suppresses a frame."
+
+[mods.overlay-panel]
+id = "overlay-panel"
+name = "On-screen status panel"
+path = "mods/mods/overlay-panel"
+so = "mod_overlay-panel.so"
+build = "mod_overlay_panel.so"
+type = "ui"
+devices = ["n3"]
+deps = []
+risk = "med"
+default = false
+needs_ui_restart = true
+host_helper = "mods/host/overlay_config.py"
+log = "overlay-health"
+description = "Composites a status window into live dmabuf surfaces while <state>/overlay-on exists; never suppresses a frame; BACK restores pixels."
+
+[mods.input-guard]
+id = "input-guard"
+name = "EW input suppression while overlay is open"
+path = "mods/mods/input-guard"
+so = "mod_input-guard.so"
+build = "mod_input_guard.so"
+type = "hook"
+devices = ["n3"]
+deps = ["overlay-panel"]
+risk = "med"
+default = false
+needs_ui_restart = true
+host_helper = ""
+log = "input-guard.log"
+description = "Inline-hooks EwBspKeyEventProcess/EwBspTouchEventProcess in libew_gls.so; mutes the stock UI while overlay-on exists, otherwise trampolines to the original."
+
+[mods.compositor-hook]
+id = "compositor-hook"
+name = "Compositor postprocess hook"
+path = "mods/mods/compositor-hook"
+so = "mod_compositor-hook.so"
+build = "mod_compositor_hook.so"
+type = "hook"
+devices = ["n3"]
+deps = ["overlay-panel"]
+risk = "med"
+default = false
+needs_ui_restart = true
+host_helper = ""
+log = "compositor-hook.log"
+description = "Registers a liblw_compositor postprocess callback and resumes the compositor; per-frame path for overlay-panel (host-tested; resume=-1 in the manual UI)."
+
+[mods.pc-display]
+id = "pc-display"
+name = "PC display receiver (H.264 -> goggles)"
+path = "mods/mods/pc-display"
+so = "mod_pc-display.so"
+build = "mod_pc_display.so"
+type = "ui"
+devices = ["n3"]
+deps = ["display-hook"]
+risk = "high"
+default = false
+needs_ui_restart = true
+host_helper = "mods/host/pc_display.py"
+log = "pc-display.log"
+description = "TCP 5572 [u32le len][Annex-B AU] receiver plus the OMX vc8000d -> extra_blending tunnel. Visually confirmed on N3 2026-12-04; still needs display-hook in the same preload."
+
+[mods.hdvt-channel]
+id = "hdvt-channel"
+name = "Hdvt channel list (observe/seed)"
+path = "mods/mods/hdvt-channel"
+so = "mod_hdvt-channel.so"
+build = "mod_hdvt_channel.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "med"
+default = false
+needs_ui_restart = true
+host_helper = "mods/host/hdvt_channel.py"
+log = "hdvt-channel.log"
+description = "Reads HdvtManager's channel list and can seed the static 5.8 GHz plan on fw 0900 (incremental 29024). Read-only by default; no DUML, no TX."
+
+[mods.menu-inject]
+id = "menu-inject"
+name = "Native ODJI menu row"
+path = "mods/mods/menu-inject"
+so = "mod_menu-inject.so"
+build = "mod_menu_inject.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "high"
+default = false
+needs_ui_restart = true
+host_helper = "mods/host/menu_actions.py"
+log = "menu-inject.log"
+description = "Adds an ODJI row to the N3 stock left sidebar via MxBindableAbstractMenu slots + libew_gls vtable GOT offsets. Opt-in file menu-inject-on; fw 0900 only. Also builds as an E420Z n3mods mod."
+
+[mods.analog-menu]
+id = "analog-menu"
+name = "ODJI Analog settings menu"
+path = "mods/mods/analog-menu"
+so = "mod_analog-menu.so"
+build = "mod_analog_menu.so"
+type = "ui"
+devices = ["n3"]
+deps = []
+risk = "med"
+default = false
+needs_ui_restart = true
+host_helper = "mods/host/analog_theme.py"
+log = "analog.status"
+description = "Full analog settings UI composited into live dmabuf surfaces while <state>/analog-on exists; blades/tabs/rows, pending + 15 s trial, channel grid, stats, role themes. Host-tested, on-device hooks unverified."
+
+[mods.ftp-creds-watch]
+id = "ftp-creds-watch"
+name = "FTP creds watch"
+path = "mods/mods/ftp-creds-watch"
+so = "mod_ftp-creds-watch.so"
+build = "mod_ftp_creds_watch.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "low"
+default = false
+needs_ui_restart = true
+host_helper = "mods/host/ftp_creds_watch.py"
+log = "ftp-creds-watch.log"
+description = "Device-side marker; the actual passive DUML watcher is host-side and writes findings to a local-only 0600 file. Never echoes credentials to device logs."
+
+[mods.usb-adb-toggle]
+id = "usb-adb-toggle"
+name = "USB/ADB mode toggle (host marker)"
+path = "mods/mods/usb-adb-toggle"
+so = "mod_usb-adb-toggle.so"
+build = "mod_usb_adb_toggle.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "med"
+default = false
+needs_ui_restart = false
+host_helper = "mods/host/usb_adb_toggle.py"
+log = "usb-adb-toggle.log"
+description = "Device-side marker; the USB-mode switch is sent from the host as (6,0x3A)/(7,0xAA) DUML frames behind three explicit flags and reverts on power cycle."
+
+[mods.wms-probe]
+id = "wms-probe"
+name = "Read-only air-link table probe"
+path = "mods/mods/wms-probe"
+so = "mod_wms-probe.so"
+build = "mod_wms_probe.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "low"
+default = false
+needs_ui_restart = true
+host_helper = ""
+log = "wms-link-table.txt"
+description = "Calls dji_network get_sw_link_table and writes the 0x148-byte table. Only meaningful with an active WMS/air link."
+
+[mods.wms-bitrate]
+id = "wms-bitrate"
+name = "WMS air-link bitrate control"
+path = "mods/mods/wms-bitrate"
+so = "mod_wms-bitrate.so"
+build = "mod_wms_bitrate.so"
+type = "hook"
+devices = ["n3"]
+deps = ["wms-probe"]
+risk = "high"
+default = false
+needs_ui_restart = true
+host_helper = ""
+log = "wms-bitrate.log"
+description = "Polls wms-bitrate.conf and calls dji_network set_sw_bitrate. Load into dji_network via M1; only valid with an active air link. Radio state change."
+
+[mods.duss-probe]
+id = "duss-probe"
+name = "DUSS 0x510003 link-state probe"
+path = "mods/mods/duss-probe"
+so = "mod_duss-probe.so"
+build = "mod_duss_probe.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "med"
+default = false
+needs_ui_restart = false
+target = "dji_sys"
+host_helper = "mods/host/duss_capture.py"
+log = "duss-probe.log"
+description = "Inline-hooks duss_event_handle_one in libduml_frwk.so and dumps the 0x510003 WMS link-state payload. Target process is dji_sys (preload.dji_sys.list), not the UI."
+
+[mods.memfd-probe]
+id = "memfd-probe"
+name = "memfd/ELF-loader probe"
+path = "mods/mods/memfd-probe"
+so = "mod_memfd-probe.so"
+build = "mod_memfd_probe.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "high"
+default = false
+needs_ui_restart = true
+host_helper = ""
+log = "odji_memfd_probe.log"
+description = "Syscall-only probe for memfd+dlopen/android_dlopen_ext, SELinux labels and the userspace ELF64 loader. Writes /data/dji/odji_memfd_probe.log. Diagnostic only."
+
+[mods.mount-test]
+id = "mount-test"
+name = "Bind-mount capability probe (diagnostic)"
+path = "mods/mods/mount-test"
+so = "mod_mount-test.so"
+build = "mod_mount_test.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "high"
+default = false
+installable = false
+needs_ui_restart = true
+host_helper = ""
+log = "mount-test.log"
+description = "Diagnostic only: tries a bind mount of a silent buzzer.json over the stock file in dji_sys. Not part of the Makefile MODS list; never install by default."
+
+[mods.vendor-test]
+id = "vendor-test"
+name = "/vendor write capability probe (diagnostic)"
+path = "mods/mods/vendor-test"
+so = "mod_vendor-test.so"
+build = "mod_vendor_test.so"
+type = "hook"
+devices = ["n3"]
+deps = []
+risk = "high"
+default = false
+installable = false
+needs_ui_restart = true
+host_helper = ""
+log = "vendor-test.log"
+description = "Diagnostic only: mkdir/open probe for /vendor/odji from dji_sys. Not part of the Makefile MODS list; never install by default."

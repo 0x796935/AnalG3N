@@ -1,0 +1,9 @@
+{
+  "id": "compositor-hook",
+  "name": "DJI compositor postprocess hook",
+  "version": "0.1.0",
+  "so": "mod_compositor_hook.so",
+  "type": "app",
+  "default": false,
+  "note": "Calls liblw_compositor_wrapper.so compositor_register_postprocess_callback(cb, ctx) + compositor_resume(), and lets the callback call overlay-panel's odji_overlay_blit_frame(). This is the per-frame path for the overlay window (the push detour is rare). MIT, original code."
+}

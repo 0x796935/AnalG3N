@@ -102,6 +102,24 @@ int odji_display_hook_repush(void)
     return rc;
 }
 
+/* Atomically run a DMA-BUF blit callback AND push the display frame under
+ * g_push_mtx so live Analog video + menu writes NEVER race against
+ * dji_glasses's stock duss_hal_display_push_frame() calls. */
+__attribute__((visibility("default")))
+int odji_display_hook_push_sync(void (*blit_cb)(void *ctx), void *ctx)
+{
+    pthread_mutex_lock(&g_push_mtx);
+    if (blit_cb) blit_cb(ctx);
+    if (!g_have_args || !g_real) {
+        pthread_mutex_unlock(&g_push_mtx);
+        return -1;
+    }
+    int rc = g_real(g_last_handle, g_last_plane, g_last_buf);
+    pthread_mutex_unlock(&g_push_mtx);
+    if (rc == 0) odji_health_frame();
+    return rc;
+}
+
 #ifndef ODJI_DISPLAY_HOOK_TEST
 static void dh_log(const char *fmt, ...)
 {

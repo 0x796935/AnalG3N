@@ -430,19 +430,26 @@ static int g_pop_have[SV_MAX_SURF];
 static int g_vid_have[SV_MAX_SURF];
 static int g_nsurf = 0;
 static int (*g_repush)(void) = NULL;
+static int (*g_push_sync)(void (*)(void *), void *) = NULL;
 static void (*g_set_sdr_pre_push)(void (*)(void)) = NULL;
 static unsigned long (*g_menu_ver)(void) = NULL;
 static int (*g_menu_composite)(uint32_t *fb, int stride) = NULL;
 static int (*g_menu_composite_rect)(uint32_t *fb, int stride, int *rx, int *ry, int *rw, int *rh) = NULL;
 
-/* Cached RAM backbuffer (1920x1080 ARGB8888): ALL video upscaling and menu
- * alpha-blending happens here in L2/L3-cached RAM (ZERO DMA-BUF reads!),
- * followed by a single sequential write-only streaming memcpy to DMA-BUF. */
-static uint32_t *g_framebuf = NULL;
-static uint32_t *g_popup_fb = NULL;
-static volatile int g_framebuf_ready = 0;
+/* Lock-free double-buffered cached RAM backbuffers (2 x 1920x1080 ARGB8888):
+ * sv_worker_main upscales video + composites the menu into g_framebuf[back]
+ * with ZERO locks held, then atomically flips g_fb_front. sv_pre_push() reads
+ * g_framebuf[front] with ZERO trylock failures — eliminating ALL stock-UI and
+ * menu flicker when dji_glasses ticks on its own thread! */
+static uint32_t *g_framebuf[2] = { NULL, NULL };
+static uint32_t *g_popup_fb[2] = { NULL, NULL };
+static volatile int g_fb_front = 0;
+static volatile int g_fb_valid = 0;        /* 1 = g_framebuf[g_fb_front] has a fresh full frame */
+static volatile int g_fb_has_menu = 0;     /* 1 = g_framebuf[g_fb_front] has composited menu */
+static volatile int g_fb_direct_live = 0;  /* 1 = live video active in menu-closed fast path */
+static volatile int g_popup_front = 0;
 static volatile int g_popup_ready = 0;
-static pthread_mutex_t g_fb_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile unsigned long g_stock_push_gen = 0;
 static const sv_shm_buf_t *g_shm = NULL;
 static long g_shm_last_stat_ms = 0;
 
@@ -505,41 +512,81 @@ static void sv_blit_3x_direct_surfs(uint32_t **surfs, int nsurf, const uint32_t 
     if (is_4_3) *io_pillar_cleared = 1;
 }
 
+typedef struct {
+    const uint32_t *src;
+    size_t copy_off;
+    size_t copy_bytes;
+} sv_copy_ctx_t;
+
+static void sv_sync_copy_cb(void *arg)
+{
+    const sv_copy_ctx_t *c = (const sv_copy_ctx_t *)arg;
+    for (int i = 0; i < g_nsurf; i++) {
+        memcpy(g_surfs[i] + c->copy_off, c->src + c->copy_off, c->copy_bytes);
+    }
+}
+
+typedef struct {
+    const uint32_t *src_px;
+    int *pillar_cleared;
+} sv_direct_ctx_t;
+
+static void sv_sync_direct_cb(void *arg)
+{
+    const sv_direct_ctx_t *c = (const sv_direct_ctx_t *)arg;
+    sv_blit_3x_direct_surfs(g_surfs, g_nsurf, c->src_px, c->pillar_cleared);
+}
+
+static void sv_sync_popup_cb(void *arg)
+{
+    const uint32_t *pfb = (const uint32_t *)arg;
+    size_t row_bytes = (size_t)SV_POP_W * 4u;
+    for (int i = 0; i < g_nsurf; i++) {
+        for (int y = 0; y < SV_POP_H; y++) {
+            memcpy(g_surfs[i] + (size_t)(SV_POP_Y + y) * (size_t)SV_FRAME_W + SV_POP_X,
+                   pfb + (size_t)y * (size_t)SV_POP_W,
+                   row_bytes);
+        }
+    }
+}
+
 static void sv_pre_push(void)
 {
     if (g_nsurf <= 0) return;
-    if (g_framebuf_ready) {
-        if (pthread_mutex_trylock(&g_fb_mtx) == 0) {
-            if (g_framebuf_ready) {
-                if (g_shm && g_shm->magic == SV_SHM_MAGIC &&
-                    (g_shm->mode == 1u || g_shm->mode == 2u) &&
-                    (!g_menu_ver || g_menu_ver() == 0UL)) {
-                    int dummy = 0;
-                    uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-                    sv_blit_3x_direct_surfs(g_surfs, g_nsurf, g_shm->pixels[idx], &dummy);
-                } else if (g_framebuf) {
-                    for (int i = 0; i < g_nsurf; i++) {
-                        memcpy(g_surfs[i], g_framebuf, SV_FRAME_BYTES);
-                    }
-                }
+    __atomic_add_fetch(&g_stock_push_gen, 1UL, __ATOMIC_RELAXED);
+
+    int fb_valid = __atomic_load_n(&g_fb_valid, __ATOMIC_ACQUIRE);
+    int fb_has_menu = __atomic_load_n(&g_fb_has_menu, __ATOMIC_ACQUIRE);
+    int direct_live = __atomic_load_n(&g_fb_direct_live, __ATOMIC_ACQUIRE);
+
+    /* Case 1: Menu is open (or composited backbuffer is active) -> lock-free copy of
+     * the latest complete, already-menu-composited front buffer (ZERO trylock failure!) */
+    if (fb_valid && (fb_has_menu || !direct_live)) {
+        int front = __atomic_load_n(&g_fb_front, __ATOMIC_ACQUIRE) & 1;
+        const uint32_t *src = g_framebuf[front];
+        if (src) {
+            for (int i = 0; i < g_nsurf; i++) {
+                memcpy(g_surfs[i], src, SV_FRAME_BYTES);
             }
-            pthread_mutex_unlock(&g_fb_mtx);
+            return;
         }
+    }
+
+    /* Case 2: Live Analog video in menu-closed fast path -> direct L1-row SHM blit */
+    if (direct_live && g_shm && g_shm->magic == SV_SHM_MAGIC &&
+        (g_shm->mode == 1u || g_shm->mode == 2u)) {
+        int dummy = 0;
+        uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
+        sv_blit_3x_direct_surfs(g_surfs, g_nsurf, g_shm->pixels[idx], &dummy);
         return;
     }
-    if (g_popup_ready && g_popup_fb) {
-        if (pthread_mutex_trylock(&g_fb_mtx) == 0) {
-            if (g_popup_ready && g_popup_fb) {
-                size_t row_bytes = (size_t)SV_POP_W * 4u;
-                for (int i = 0; i < g_nsurf; i++) {
-                    for (int y = 0; y < SV_POP_H; y++) {
-                        memcpy(g_surfs[i] + (size_t)(SV_POP_Y + y) * (size_t)SV_FRAME_W + SV_POP_X,
-                               g_popup_fb + (size_t)y * (size_t)SV_POP_W,
-                               row_bytes);
-                    }
-                }
-            }
-            pthread_mutex_unlock(&g_fb_mtx);
+
+    /* Case 3: Modal RF setup / revert status popup */
+    if (__atomic_load_n(&g_popup_ready, __ATOMIC_ACQUIRE)) {
+        int pf = __atomic_load_n(&g_popup_front, __ATOMIC_ACQUIRE) & 1;
+        const uint32_t *pfb = g_popup_fb[pf];
+        if (pfb) {
+            sv_sync_popup_cb((void *)pfb);
         }
     }
 }
@@ -859,6 +906,17 @@ static void sv_poll_buttons(int *fds, int nfds,
             }
             if (n != (ssize_t)sizeof(ev)) break;
             if (ev.type != 1u) continue; /* EV_KEY */
+            /* Short-press 5D Center (KEY_ENTER = 28) while watching unobstructed live
+             * Analog video immediately opens the Analog Quick HUD (zero delay!). */
+            if (ev.code == 28u && ev.value == 1) {
+                int cooled_down = (menu_closed_ms == 0L) || ((now - menu_closed_ms) >= 350L);
+                if (video_active && !popup_active && !menu_open && cooled_down &&
+                    !sv_file_exists(SV_ANALOG_ON)) {
+                    int fd = open(SV_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                    if (fd >= 0) close(fd);
+                    sv_log("5D OK press in live analog view -> opened analog-on");
+                }
+            }
             /* Verified on Goggles 3 hardware: physical 5D stick UP emits Linux code 108 */
             if (ev.code == 108u) {
                 if (ev.value == 1) {
@@ -918,45 +976,25 @@ static void sv_poll_buttons(int *fds, int nfds,
     }
 }
 
-/* Fast partial 3x upscale for row band [dst_y0, dst_y1) when only menu UI changed */
-static void sv_blit_3x_rows(uint32_t *dst_fb, const uint32_t *src_px, int dst_y0, int dst_y1)
-{
-    int sy0 = dst_y0 / 3;
-    int sy1 = (dst_y1 + 2) / 3;
-    if (sy0 < 0) sy0 = 0;
-    if (sy1 > (int)SV_CANVAS_H) sy1 = (int)SV_CANVAS_H;
-    size_t row_bytes = (size_t)SV_FRAME_W * sizeof(uint32_t);
-    for (int y = sy0; y < sy1; y++) {
-        const uint32_t *srow = src_px + (size_t)y * (size_t)SV_CANVAS_W;
-        uint32_t *d0 = dst_fb + (size_t)(y * 3) * (size_t)SV_FRAME_W;
-        uint32_t *d1 = d0 + SV_FRAME_W;
-        uint32_t *d2 = d1 + SV_FRAME_W;
-        uint32_t *out = d0;
-        for (int x = 0; x < (int)SV_CANVAS_W; x++) {
-            uint32_t p = srow[x];
-            out[0] = p; out[1] = p; out[2] = p;
-            out += 3;
-        }
-        memcpy(d1, d0, row_bytes);
-        memcpy(d2, d0, row_bytes);
-    }
-}
-
 static void *sv_worker_main(void *arg)
 {
     (void)arg;
     sleep(3); /* allow dji_glasses + display-hook to settle */
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
+    g_push_sync = (int (*)(void (*)(void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_sync");
     g_set_sdr_pre_push = (void (*)(void (*)(void)))dlsym(RTLD_DEFAULT, "odji_display_hook_set_sdr_pre_push");
     if (g_set_sdr_pre_push) {
         g_set_sdr_pre_push(sv_pre_push);
-        sv_log("registered sdr pre-push hook (zero stock-UI flicker)");
+        sv_log("registered lock-free sdr pre-push hook (push_sync=%p)", (void *)g_push_sync);
     }
-    if (posix_memalign((void **)&g_framebuf, 64, SV_FRAME_BYTES) != 0) g_framebuf = NULL;
-    if (posix_memalign((void **)&g_popup_fb, 64, (size_t)SV_POP_W * (size_t)SV_POP_H * 4u) != 0) g_popup_fb = NULL;
+    for (int b = 0; b < 2; b++) {
+        if (posix_memalign((void **)&g_framebuf[b], 64, SV_FRAME_BYTES) != 0) g_framebuf[b] = NULL;
+        if (posix_memalign((void **)&g_popup_fb[b], 64, (size_t)SV_POP_W * (size_t)SV_POP_H * 4u) != 0) g_popup_fb[b] = NULL;
+    }
     sv_resolve_menu_api();
     int ns = sv_find_surfaces();
-    sv_log("online: surfaces=%d repush=%p framebuf=%p", ns, (void *)g_repush, (void *)g_framebuf);
+    sv_log("online: surfaces=%d repush=%p push_sync=%p fb0=%p fb1=%p",
+           ns, (void *)g_repush, (void *)g_push_sync, (void *)g_framebuf[0], (void *)g_framebuf[1]);
 
     int evfds[3] = { -1, -1, -1 };
     long last_ev_scan = 0;
@@ -979,6 +1017,7 @@ static void *sv_worker_main(void *arg)
     long perf_win_start_us = sv_now_us();
     int prev_my0 = 0, prev_my1 = 0;
     int pillar_cleared = 0;
+    unsigned long last_stock_gen = 0;
 
     while (g_run) {
         long now = sv_now_ms();
@@ -1006,41 +1045,42 @@ static void *sv_worker_main(void *arg)
         sv_popup_t pop;
         if (g_nsurf > 0 && sv_read_popup(&pop)) {
             if (video_active) {
-                g_framebuf_ready = 0;
+                __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
                 sv_restore_video_bg();
                 video_active = 0;
                 last_seq = 0;
                 last_menu_ver = 0;
+                prev_my0 = prev_my1 = 0;
             }
             if (!popup_active) {
                 sv_save_popup_bg();
                 popup_active = 1;
             }
-            /* Render popup into cached RAM first (zero DMA-BUF reads!), then write-only blit */
-            if (g_popup_fb && g_pop_have[0] && g_pop_bak[0]) {
-                pthread_mutex_lock(&g_fb_mtx);
-                memcpy(g_popup_fb, g_pop_bak[0], (size_t)SV_POP_W * (size_t)SV_POP_H * 4u);
-                sv_draw_popup(g_popup_fb, SV_POP_W, SV_POP_H, &pop);
-                g_popup_ready = 1;
-                size_t row_bytes = (size_t)SV_POP_W * 4u;
-                for (int i = 0; i < g_nsurf; i++) {
-                    for (int y = 0; y < SV_POP_H; y++) {
-                        memcpy(g_surfs[i] + (size_t)(SV_POP_Y + y) * (size_t)SV_FRAME_W + SV_POP_X,
-                               g_popup_fb + (size_t)y * (size_t)SV_POP_W,
-                               row_bytes);
-                    }
+            /* Render popup into lock-free back buffer (zero DMA-BUF reads!), then sync push */
+            int pback = (__atomic_load_n(&g_popup_front, __ATOMIC_ACQUIRE) ^ 1) & 1;
+            if (g_popup_fb[pback] && g_pop_have[0] && g_pop_bak[0]) {
+                memcpy(g_popup_fb[pback], g_pop_bak[0], (size_t)SV_POP_W * (size_t)SV_POP_H * 4u);
+                sv_draw_popup(g_popup_fb[pback], SV_POP_W, SV_POP_H, &pop);
+                __atomic_store_n(&g_popup_front, pback, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_popup_ready, 1, __ATOMIC_RELEASE);
+                if (g_push_sync) {
+                    g_push_sync(sv_sync_popup_cb, g_popup_fb[pback]);
+                } else {
+                    sv_sync_popup_cb(g_popup_fb[pback]);
+                    if (g_repush) g_repush();
                 }
-                pthread_mutex_unlock(&g_fb_mtx);
             } else {
                 for (int i = 0; i < g_nsurf; i++) {
                     sv_draw_popup(g_surfs[i], SV_FRAME_W, SV_FRAME_H, &pop);
                 }
+                if (g_repush) g_repush();
             }
-            if (g_repush) g_repush();
             usleep(30000); /* 33 Hz smooth progress bar update */
             continue;
         } else if (popup_active) {
-            g_popup_ready = 0;
+            __atomic_store_n(&g_popup_ready, 0, __ATOMIC_RELEASE);
             sv_restore_popup_bg();
             popup_active = 0;
         }
@@ -1048,22 +1088,25 @@ static void *sv_worker_main(void *arg)
         /* 2. Explicitly disabled -> restore stock surface */
         if (sv_file_exists(SV_DISABLE_FLAG)) {
             if (video_active) {
-                g_framebuf_ready = 0;
+                __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
                 sv_restore_video_bg();
                 video_active = 0;
                 last_seq = 0;
                 last_menu_ver = 0;
+                prev_my0 = prev_my1 = 0;
             }
             usleep(50000);
             continue;
         }
 
         /* 3. Live full-screen 3x NEON Analog FPV video from zero-copy mmap() SHM
-         *    + single-pass cached-RAM composited Top Quick-Drawer / Advanced Menu */
+         *    + lock-free double-buffered cached-RAM composited Quick HUD / Menu */
         int seq_changed = 0;
         uint32_t cur_seq = 0;
         uint64_t frame_ts_us = 0ULL;
-        const uint32_t *src_px = (g_nsurf > 0 && g_framebuf)
+        const uint32_t *src_px = (g_nsurf > 0 && g_framebuf[0] && g_framebuf[1])
                                      ? sv_poll_video(last_seq, &cur_seq, &frame_ts_us, &seq_changed)
                                      : NULL;
         if (src_px) {
@@ -1074,74 +1117,97 @@ static void *sv_worker_main(void *arg)
                 last_menu_ver = 0;
                 seq_changed = 1;
                 pillar_cleared = 0;
+                prev_my0 = prev_my1 = 0;
+                last_stock_gen = __atomic_load_n(&g_stock_push_gen, __ATOMIC_RELAXED);
                 perf_win_start_us = sv_now_us();
                 perf_frames = 0;
             }
             unsigned long cur_menu_ver = g_menu_ver ? g_menu_ver() : 0UL;
             if (seq_changed || cur_menu_ver != last_menu_ver) {
                 if (perf_frames == 0UL) perf_win_start_us = sv_now_us();
+                int menu_just_toggled = ((cur_menu_ver != 0UL) != (last_menu_ver != 0UL));
                 last_seq = cur_seq;
                 last_menu_ver = cur_menu_ver;
 
                 long t0 = sv_now_us();
                 long t1 = t0, t2 = t0, t3 = t0;
-                pthread_mutex_lock(&g_fb_mtx);
-                if (cur_menu_ver == 0UL && prev_my1 == 0 && seq_changed) {
+                if (cur_menu_ver == 0UL && prev_my1 == 0 && seq_changed && !menu_just_toggled) {
                     /* FAST PATH (live flying, no menu): zero-intermediate direct L1-row NEON 3x
-                     * straight to DMA-BUF (cuts 8.29 MB g_framebuf + 25% 4:3 pillarboxes!) */
-                    sv_blit_3x_direct_surfs(g_surfs, g_nsurf, src_px, &pillar_cleared);
-                    g_framebuf_ready = 1;
+                     * straight to DMA-BUF under g_push_mtx (ZERO races with dji_glasses!) */
+                    __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_fb_direct_live, 1, __ATOMIC_RELEASE);
+                    sv_direct_ctx_t dctx = { src_px, &pillar_cleared };
+                    if (g_push_sync) {
+                        g_push_sync(sv_sync_direct_cb, &dctx);
+                    } else {
+                        sv_sync_direct_cb(&dctx);
+                        if (g_repush) g_repush();
+                    }
                     t1 = t2 = t3 = sv_now_us();
                 } else {
                     pillar_cleared = 0;
-                    int dirty_y0 = 0, dirty_y1 = SV_FRAME_H;
-                    if (seq_changed || !g_framebuf_ready || prev_my1 == 0) {
-                        sv_blit_3x_fullscreen(g_framebuf, SV_FRAME_W, SV_FRAME_H,
-                                              src_px, (int)SV_CANVAS_W, (int)SV_CANVAS_H);
-                    } else {
-                        int ry0 = (prev_my1 > prev_my0) ? prev_my0 : 0;
-                        int ry1 = (prev_my1 > prev_my0) ? prev_my1 : SV_FRAME_H;
-                        sv_blit_3x_rows(g_framebuf, src_px, ry0, ry1);
-                        dirty_y0 = ry0;
-                        dirty_y1 = ry1;
-                    }
+                    int front = __atomic_load_n(&g_fb_front, __ATOMIC_ACQUIRE) & 1;
+                    int back = front ^ 1;
+                    uint32_t *dst_fb = g_framebuf[back];
+                    unsigned long cur_stock_gen = __atomic_load_n(&g_stock_push_gen, __ATOMIC_RELAXED);
+                    int stock_ticked = (cur_stock_gen != last_stock_gen);
+                    last_stock_gen = cur_stock_gen;
+
+                    /* Always build a 100% clean full 1920x1080 frame in g_framebuf[back]
+                     * (takes ~1.8 ms in cached RAM, ZERO locks held!). */
+                    sv_blit_3x_fullscreen(dst_fb, SV_FRAME_W, SV_FRAME_H,
+                                          src_px, (int)SV_CANVAS_W, (int)SV_CANVAS_H);
                     t1 = sv_now_us();
+
                     int mx = 0, my = 0, mw = 0, mh = 0;
+                    int menu_drawn = 0;
+                    int new_my0 = 0, new_my1 = 0;
                     if (cur_menu_ver != 0UL && g_menu_composite_rect) {
-                        if (g_menu_composite_rect(g_framebuf, SV_FRAME_W, &mx, &my, &mw, &mh)) {
-                            int my0 = my < 0 ? 0 : my;
-                            int my1 = my + mh > SV_FRAME_H ? SV_FRAME_H : my + mh;
-                            if (!seq_changed) {
-                                if (my0 < dirty_y0 || my1 > dirty_y1) {
-                                    int ny0 = my0 < dirty_y0 ? my0 : dirty_y0;
-                                    int ny1 = my1 > dirty_y1 ? my1 : dirty_y1;
-                                    sv_blit_3x_rows(g_framebuf, src_px, ny0, ny1);
-                                    g_menu_composite_rect(g_framebuf, SV_FRAME_W, &mx, &my, &mw, &mh);
-                                    dirty_y0 = ny0;
-                                    dirty_y1 = ny1;
-                                }
-                            }
-                            prev_my0 = my0;
-                            prev_my1 = my1;
+                        if (g_menu_composite_rect(dst_fb, SV_FRAME_W, &mx, &my, &mw, &mh)) {
+                            new_my0 = my < 0 ? 0 : my;
+                            new_my1 = my + mh > SV_FRAME_H ? SV_FRAME_H : my + mh;
+                            menu_drawn = 1;
                         }
                     } else if (cur_menu_ver != 0UL && g_menu_composite) {
-                        g_menu_composite(g_framebuf, SV_FRAME_W);
-                        prev_my0 = 0; prev_my1 = SV_FRAME_H;
-                        dirty_y0 = 0; dirty_y1 = SV_FRAME_H;
-                    } else {
-                        prev_my0 = 0; prev_my1 = 0;
+                        if (g_menu_composite(dst_fb, SV_FRAME_W)) {
+                            new_my0 = 0;
+                            new_my1 = SV_FRAME_H;
+                            menu_drawn = 1;
+                        }
                     }
                     t2 = sv_now_us();
-                    g_framebuf_ready = 1;
-                    size_t copy_off = (size_t)dirty_y0 * (size_t)SV_FRAME_W;
-                    size_t copy_bytes = (size_t)(dirty_y1 - dirty_y0) * (size_t)SV_FRAME_W * 4u;
-                    for (int i = 0; i < g_nsurf; i++) {
-                        memcpy(g_surfs[i] + copy_off, g_framebuf + copy_off, copy_bytes);
+
+                    /* Publish completed frame atomically BEFORE DMA-BUF copy so sv_pre_push()
+                     * immediately sees the fresh composited frame with ZERO locks! */
+                    __atomic_store_n(&g_fb_front, back, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_fb_has_menu, menu_drawn, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_fb_direct_live, menu_drawn ? 0 : 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_fb_valid, 1, __ATOMIC_RELEASE);
+
+                    /* Choose DMA-BUF copy span:
+                     * - Full frame when video changed, menu opened/closed, or dji_glasses ticked
+                     * - Union of old+new menu band ONLY for pure menu-key updates between video frames */
+                    int copy_y0 = 0, copy_y1 = SV_FRAME_H;
+                    if (!seq_changed && !menu_just_toggled && !stock_ticked &&
+                        prev_my1 > prev_my0 && new_my1 > new_my0) {
+                        copy_y0 = (new_my0 < prev_my0) ? new_my0 : prev_my0;
+                        copy_y1 = (new_my1 > prev_my1) ? new_my1 : prev_my1;
+                    }
+                    prev_my0 = new_my0;
+                    prev_my1 = new_my1;
+
+                    sv_copy_ctx_t cctx;
+                    cctx.src = dst_fb;
+                    cctx.copy_off = (size_t)copy_y0 * (size_t)SV_FRAME_W;
+                    cctx.copy_bytes = (size_t)(copy_y1 - copy_y0) * (size_t)SV_FRAME_W * 4u;
+                    if (g_push_sync) {
+                        g_push_sync(sv_sync_copy_cb, &cctx);
+                    } else {
+                        sv_sync_copy_cb(&cctx);
+                        if (g_repush) g_repush();
                     }
                     t3 = sv_now_us();
                 }
-                pthread_mutex_unlock(&g_fb_mtx);
-                if (g_repush) g_repush();
                 long t4 = sv_now_us();
 
                 long tot = t4 - t0;
@@ -1172,26 +1238,33 @@ static void *sv_worker_main(void *arg)
                 }
             }
         } else if (video_active) {
-            g_framebuf_ready = 0;
+            __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
             sv_restore_video_bg();
             sv_unmap_shm();
             video_active = 0;
             last_seq = 0;
             last_menu_ver = 0;
+            prev_my0 = prev_my1 = 0;
         }
 
         usleep(video_active ? 1000 : 8000);
     }
 
-    g_framebuf_ready = 0;
-    g_popup_ready = 0;
+    __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_popup_ready, 0, __ATOMIC_RELEASE);
     sv_unmap_shm();
     if (g_set_sdr_pre_push) g_set_sdr_pre_push(NULL);
     if (popup_active) sv_restore_popup_bg();
     if (video_active) sv_restore_video_bg();
     sv_free_backups();
-    free(g_framebuf); g_framebuf = NULL;
-    free(g_popup_fb); g_popup_fb = NULL;
+    for (int b = 0; b < 2; b++) {
+        free(g_framebuf[b]); g_framebuf[b] = NULL;
+        free(g_popup_fb[b]); g_popup_fb[b] = NULL;
+    }
     for (int i = 0; i < 3; i++) {
         if (evfds[i] >= 0) close(evfds[i]);
     }

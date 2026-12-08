@@ -1,0 +1,22 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: mod control-plane tests
+        run: python3 -m unittest discover -s mods/tests -p 'test_odji_ctl.py' -v
+      - name: sdr host tests
+        run: |
+          cd sdr
+          gcc -O2 -Wall analog_routes.c test_analog_routes.c -o /tmp/t_ar && /tmp/t_ar
+          gcc -O2 -Wall test_fm_s8_ap.c -lm -o /tmp/t_fm && /tmp/t_fm

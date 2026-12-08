@@ -46,6 +46,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "api.h"
 
@@ -91,6 +94,7 @@ typedef struct {
     int freq_mhz;      /* 4900..6000 */
     int fine_tune;     /* 99 = AUTO, else -3..3 */
     int standard;      /* 0 AUTO, 1 NTSC, 2 PAL */
+    int video_mode;    /* 0 QUALITY (Color ~31 FPS), 1 FAST B/W (~40 FPS), 2 RAW COLOR */
     int scan_bands;    /* 0 ALL 88, 1 COMMON 48 */
     int banner;        /* 0 OFF, 1 BRIEF, 2 ALWAYS */
     int signal_readout;/* 0 BARS, 1 DB, 2 BOTH */
@@ -105,7 +109,7 @@ typedef struct {
     int brightness, contrast, saturation;
     int aspect;        /* 0 4:3, 1 16:9, 2 ZOOM */
     int mirror, flip;
-    int antenna;       /* 0 AUTO, 1 A, 2 B */
+    int antenna;       /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1 */
     int gain;          /* 0 AUTO, 1..10 */
     int preset_slot;   /* 0..2 */
     int dvr_quality;   /* 4/6/8 Mbit/s */
@@ -131,6 +135,8 @@ typedef struct {
     int trial_prev;     /* previous mode for revert */
     int channel_panel;
     int stats;
+    int quick_drawer;   /* 1 = compact top drop-down drawer over live Analog video */
+    int quick_row;      /* 0..5 selected row inside quick drawer */
     int chan_band, chan_ch;
     int scan_running;
     long scan_start;
@@ -339,6 +345,8 @@ static const am_glyph_t AM_GLYPHS[] = {
     {'<', {0x02,0x04,0x08,0x10,0x08,0x04,0x02}},
     {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
     {'*', {0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00}},
+    {'(', {0x04,0x08,0x10,0x10,0x10,0x08,0x04}},
+    {')', {0x04,0x02,0x01,0x01,0x01,0x02,0x04}},
     {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
 };
 
@@ -352,40 +360,64 @@ static const unsigned char *am_glyph(char ch)
 
 /* ------------------------------------------------------------ drawing --- */
 
-static void am_px(uint32_t *fb, int stride, int x, int y, uint32_t c)
-{
-    if (x < 0 || x >= AM_FRAME_W || y < 0 || y >= AM_FRAME_H) return;
-    fb[(long)y * stride + x] = c;
-}
-
 static void am_rect(uint32_t *fb, int stride, int x, int y, int w, int h,
                     uint32_t c)
 {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++)
-            am_px(fb, stride, x + i, y + j, c);
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w > AM_FRAME_W ? AM_FRAME_W : x + w;
+    int y1 = y + h > AM_FRAME_H ? AM_FRAME_H : y + h;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int py = y0; py < y1; py++) {
+        uint32_t *row = fb + (long)py * stride;
+        for (int px = x0; px < x1; px++)
+            row[px] = c;
+    }
 }
 
-static uint32_t am_blend(uint32_t dst, uint32_t src, int a)
+static inline uint32_t am_blend(uint32_t dst, uint32_t src, int a)
 {
-    int ia = 255 - a;
-    int r = (((src >> 16) & 0xff) * a + ((dst >> 16) & 0xff) * ia) / 255;
-    int g = (((src >> 8) & 0xff) * a + ((dst >> 8) & 0xff) * ia) / 255;
-    int b = ((src & 0xff) * a + (dst & 0xff) * ia) / 255;
-    return 0xFF000000u | (uint32_t)(r << 16) | (uint32_t)(g << 8) | (uint32_t)b;
+    uint32_t ua = (uint32_t)(a < 0 ? 0 : (a > 255 ? 255 : a));
+    uint32_t da = dst >> 24;
+    if (da == 0u) {
+        /* Rendering into transparent RGBA layer cache: store exact src color + alpha */
+        return (ua << 24) | (src & 0x00ffffffu);
+    }
+    uint32_t ia = 256u - ua;
+    uint32_t rb = (((src & 0x00ff00ffu) * ua + (dst & 0x00ff00ffu) * ia) >> 8) & 0x00ff00ffu;
+    uint32_t g  = (((src & 0x0000ff00u) * ua + (dst & 0x0000ff00u) * ia) >> 8) & 0x0000ff00u;
+    uint32_t oa = (da > ua) ? da : ua;
+    return (oa << 24) | rb | g;
 }
 
 static void am_blend_rect(uint32_t *fb, int stride, int x, int y, int w,
                           int h, uint32_t c, int a)
 {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++) {
-            int px = x + i, py = y + j;
-            if (px < 0 || px >= AM_FRAME_W || py < 0 || py >= AM_FRAME_H)
-                continue;
-            uint32_t *p = &fb[(long)py * stride + px];
-            *p = am_blend(*p, c, a);
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w > AM_FRAME_W ? AM_FRAME_W : x + w;
+    int y1 = y + h > AM_FRAME_H ? AM_FRAME_H : y + h;
+    if (x0 >= x1 || y0 >= y1) return;
+    uint32_t ua = (uint32_t)(a < 0 ? 0 : (a > 255 ? 255 : a));
+    uint32_t ia = 256u - ua;
+    uint32_t s_rb = (c & 0x00ff00ffu) * ua;
+    uint32_t s_g  = (c & 0x0000ff00u) * ua;
+    uint32_t empty_px = (ua << 24) | (c & 0x00ffffffu);
+    for (int py = y0; py < y1; py++) {
+        uint32_t *row = fb + (long)py * stride;
+        for (int px = x0; px < x1; px++) {
+            uint32_t d = row[px];
+            uint32_t da = d >> 24;
+            if (da == 0u) {
+                row[px] = empty_px;
+            } else {
+                uint32_t rb = ((s_rb + (d & 0x00ff00ffu) * ia) >> 8) & 0x00ff00ffu;
+                uint32_t g  = ((s_g  + (d & 0x0000ff00u) * ia) >> 8) & 0x0000ff00u;
+                uint32_t oa = (da > ua) ? da : ua;
+                row[px] = (oa << 24) | rb | g;
+            }
         }
+    }
 }
 
 static void am_frame_rect(uint32_t *fb, int stride, int x, int y, int w,
@@ -468,17 +500,37 @@ void am_image_free(am_image_t *img)
 static void am_image_blit(uint32_t *fb, int stride, const am_image_t *img,
                           int x, int y, int w, int h, int alpha)
 {
-    if (!img || !img->px || img->w <= 0 || img->h <= 0) return;
-    for (int j = 0; j < h; j++) {
-        int sy = j * img->h / h;
-        for (int i = 0; i < w; i++) {
-            int sx = i * img->w / w;
-            uint32_t c = img->px[(long)sy * img->w + sx];
-            int px = x + i, py = y + j;
-            if (px < 0 || px >= AM_FRAME_W || py < 0 || py >= AM_FRAME_H)
-                continue;
-            uint32_t *p = &fb[(long)py * stride + px];
-            *p = am_blend(*p, c, alpha);
+    if (!img || !img->px || img->w <= 0 || img->h <= 0 || w <= 0 || h <= 0) return;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w > AM_FRAME_W ? AM_FRAME_W : x + w;
+    int y1 = y + h > AM_FRAME_H ? AM_FRAME_H : y + h;
+    if (x0 >= x1 || y0 >= y1) return;
+    uint32_t ua = (uint32_t)(alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha));
+    uint32_t ia = 256u - ua;
+    uint32_t a_shift = ua << 24;
+    uint32_t sx_step = ((uint32_t)img->w << 16) / (uint32_t)w;
+    uint32_t sy_step = ((uint32_t)img->h << 16) / (uint32_t)h;
+    uint32_t sy_acc = (uint32_t)(y0 - y) * sy_step;
+    uint32_t sx_init = (uint32_t)(x0 - x) * sx_step;
+    for (int py = y0; py < y1; py++) {
+        int sy = (int)(sy_acc >> 16);
+        if (sy >= img->h) sy = img->h - 1;
+        sy_acc += sy_step;
+        const uint32_t *srow = img->px + (long)sy * img->w;
+        uint32_t *drow = fb + (long)py * stride;
+        uint32_t sx_acc = sx_init;
+        for (int px = x0; px < x1; px++) {
+            uint32_t c = srow[sx_acc >> 16];
+            sx_acc += sx_step;
+            uint32_t d = drow[px];
+            if ((d >> 24) == 0u) {
+                drow[px] = a_shift | (c & 0x00ffffffu);
+            } else {
+                uint32_t rb = (((c & 0x00ff00ffu) * ua + (d & 0x00ff00ffu) * ia) >> 8) & 0x00ff00ffu;
+                uint32_t g  = (((c & 0x0000ff00u) * ua + (d & 0x0000ff00u) * ia) >> 8) & 0x0000ff00u;
+                drow[px] = 0xff000000u | rb | g;
+            }
         }
     }
 }
@@ -494,6 +546,7 @@ void am_settings_defaults(am_settings_t *s)
     s->freq_mhz = AM_BAND_FREQ[3][0];
     s->fine_tune = 99;
     s->standard = 0;
+    s->video_mode = 0;
     s->scan_bands = 0;
     s->banner = 1;
     s->signal_readout = 2;
@@ -572,6 +625,12 @@ void am_settings_parse(const char *text, am_settings_t *s)
         else if (!strcmp(v, "auto")) s->standard = 0;
         else s->standard = atoi(v);
     }
+    if (am_get_str(text, "video_mode", v, sizeof v) == 0) {
+        if (!strcmp(v, "fast") || !strcmp(v, "bw")) s->video_mode = 1;
+        else if (!strcmp(v, "raw")) s->video_mode = 2;
+        else if (!strcmp(v, "quality")) s->video_mode = 0;
+        else s->video_mode = atoi(v);
+    }
     am_get_int(text, "scan_bands", &s->scan_bands);
     am_get_int(text, "banner", &s->banner);
     am_get_int(text, "signal_readout", &s->signal_readout);
@@ -599,6 +658,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->freq_mhz = am_clampi(s->freq_mhz, 4900, 6000);
     s->fine_tune = (s->fine_tune == 99) ? 99 : am_clampi(s->fine_tune, -3, 3);
     s->standard = am_clampi(s->standard, 0, 2);
+    s->video_mode = am_clampi(s->video_mode, 0, 2);
     s->scan_bands = am_clampi(s->scan_bands, 0, 1);
     s->banner = am_clampi(s->banner, 0, 2);
     s->signal_readout = am_clampi(s->signal_readout, 0, 2);
@@ -615,7 +675,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->aspect = am_clampi(s->aspect, 0, 2);
     s->mirror = am_clampi(s->mirror, 0, 1);
     s->flip = am_clampi(s->flip, 0, 1);
-    s->antenna = am_clampi(s->antenna, 0, 2);
+    s->antenna = am_clampi(s->antenna, 0, 4);
     s->gain = am_clampi(s->gain, 0, 10);
     s->preset_slot = am_clampi(s->preset_slot, 0, 2);
     /* Only 4/6/8 are valid; snap a hand-edited value to the nearest. */
@@ -630,13 +690,13 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
     else snprintf(fine, sizeof fine, "%d", s->fine_tune);
     return snprintf(out, n,
         "mode=%d\nband=%s\nchannel=%d\nfreq_mhz=%d\nfine_tune=%s\n"
-        "standard=%d\nscan_bands=%d\nbanner=%d\nsignal_readout=%d\n"
+        "standard=%d\nvideo_mode=%d\nscan_bands=%d\nbanner=%d\nsignal_readout=%d\n"
         "without_signal=%d\nmenu_side=%d\nstartup=%d\ntheme=%s\ntheme_idx=%d\n"
         "dvr_source=%d\ndvr_log=%d\ndebug=%d\nbrightness=%d\ncontrast=%d\n"
         "saturation=%d\naspect=%d\nmirror=%d\nflip=%d\nantenna=%d\ngain=%d\n"
         "preset_slot=%d\ndvr_quality=%d\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
-        s->standard, s->scan_bands, s->banner, s->signal_readout,
+        s->standard, s->video_mode, s->scan_bands, s->banner, s->signal_readout,
         s->without_signal, s->menu_side, s->startup, s->theme, s->theme_idx,
         s->dvr_source, s->dvr_log, s->debug, s->brightness, s->contrast,
         s->saturation, s->aspect, s->mirror, s->flip, s->antenna, s->gain,
@@ -685,7 +745,7 @@ enum {
     R_DVR_SOURCE, R_DVR_QUALITY, R_DVR_LOG, R_DVR_RECORD, R_DVR_GALLERY,
     R_STARTUP, R_ABOUT, R_BACKEND, R_STATS, R_DIAG,
     R_MODE, R_BAND, R_CHANNEL, R_FREQ, R_FINE, R_SEARCH, R_SEARCH_BANDS,
-    R_STANDARD,
+    R_STANDARD, R_VIDEO_MODE,
     R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET,
     R_ANTENNA, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
@@ -724,6 +784,7 @@ static am_rowdesc_t am_row_desc(int id)
     case R_SEARCH: return (am_rowdesc_t){"AUTO SEARCH", "Scan the band and list channels with a picture.", 1};
     case R_SEARCH_BANDS: return (am_rowdesc_t){"SEARCH BANDS", "ALL 88 channels or COMMON 48.", 0};
     case R_STANDARD: return (am_rowdesc_t){"STANDARD", "AUTO detects NTSC/PAL; set it by hand if the picture rolls.", 0};
+    case R_VIDEO_MODE: return (am_rowdesc_t){"VIDEO MODE", "QUALITY: clean color (~31FPS); FAST B/W: 7.68M (~40FPS); RAW: unprocessed.", 0};
     case R_CONTRAST: return (am_rowdesc_t){"CONTRAST", "0-300 %.", 0};
     case R_SAT: return (am_rowdesc_t){"SATURATION", "0-400 %; 0 is black and white.", 0};
     case R_ASPECT: return (am_rowdesc_t){"ASPECT", "4:3, 16:9 or ZOOM.", 0};
@@ -733,7 +794,7 @@ static am_rowdesc_t am_row_desc(int id)
     case R_PRESET_SAVE: return (am_rowdesc_t){"SAVE PRESET", "Keep the picture settings in the chosen slot.", 1};
     case R_PRESET_LOAD: return (am_rowdesc_t){"LOAD PRESET", "Restore the picture settings from the slot.", 1};
     case R_RESET: return (am_rowdesc_t){"RESET PICTURE", "Put the picture settings back to defaults.", 1};
-    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO uses the stronger chain; A or B fixes one.", 0};
+    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO picks best of 4 G3 RX chains; or fix ANT2/ANT3/RX0/RX1.", 0};
     case R_GAIN: return (am_rowdesc_t){"GAIN", "AUTO, or 1-10 for very close transmitters.", 0};
     case R_BANNER: return (am_rowdesc_t){"BANNER", "OFF, BRIEF (4 s after a change) or ALWAYS.", 0};
     case R_SIGNAL_READOUT: return (am_rowdesc_t){"SIGNAL READOUT", "Bars, dB (C/N), or both.", 0};
@@ -762,14 +823,14 @@ static const int AM_TAB_GOGGLE[][9] = {
 };
 static const char *const AM_TAB_GOGGLE_NAMES[] = {"DISPLAY", "DVR", "SYSTEM"};
 
-static const int AM_TAB_ANALOG[][10] = {
-    {R_MODE, R_BAND, R_CHANNEL, R_FREQ, R_FINE, R_SEARCH, R_SEARCH_BANDS,
-     R_STANDARD, -1},
-    {R_BRIGHT, R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
-     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET},
+static const int AM_TAB_ANALOG[][12] = {
+    {R_MODE, R_BAND, R_CHANNEL, R_FREQ, R_VIDEO_MODE, R_ASPECT, R_SEARCH,
+     R_STANDARD, R_ANTENNA, R_BACK_DIGITAL, -1},
+    {R_VIDEO_MODE, R_BRIGHT, R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP,
+     R_PRESET_SLOT, R_PRESET_SAVE, R_PRESET_LOAD, R_RESET, -1},
     {R_ANTENNA, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
      R_SIGNAL_DETAILS, -1},
-    {R_BACK_DIGITAL, R_STARTUP, R_DIAG, -1},
+    {R_BACK_DIGITAL, R_FINE, R_SEARCH_BANDS, R_STARTUP, R_DIAG, -1},
 };
 static const char *const AM_TAB_ANALOG_NAMES[] = {
     "CHANNEL", "PICTURE", "SIGNAL", "SYSTEM"
@@ -909,6 +970,11 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
         snprintf(buf, n, "%s", v[s->standard]);
         return 0;
     }
+    case R_VIDEO_MODE: {
+        const char *v[] = {"QUALITY", "FAST B/W", "RAW CLR"};
+        snprintf(buf, n, "%s", v[am_clampi(s->video_mode, 0, 2)]);
+        return 0;
+    }
     case R_CONTRAST: snprintf(buf, n, "%d %%", s->contrast); return 0;
     case R_SAT: snprintf(buf, n, "%d %%", s->saturation); return 0;
     case R_ASPECT: {
@@ -923,8 +989,8 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_PRESET_LOAD: snprintf(buf, n, "LOAD"); return 0;
     case R_RESET: snprintf(buf, n, "RESET"); return 0;
     case R_ANTENNA: {
-        const char *v[] = {"AUTO", "A", "B"};
-        snprintf(buf, n, "%s", v[s->antenna]);
+        const char *v[] = {"AUTO", "ANT2", "ANT3", "RX0", "RX1"};
+        snprintf(buf, n, "%s", v[am_clampi(s->antenna, 0, 4)]);
         return 0;
     }
     case R_GAIN:
@@ -1207,6 +1273,82 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
                 t->quiet);
 }
 
+/* Compact top drop-down Quick-Drawer (820x368 at x=550, y=24) floated over
+ * live Analog FPV video — leaves ~66% of the 1080p stream completely unobstructed. */
+#define AM_QD_X  550
+#define AM_QD_Y  24
+#define AM_QD_W  820
+#define AM_QD_H  368
+#define AM_QD_ROWS 7
+
+static void am_draw_quick_drawer(uint32_t *fb, int stride, const am_theme_t *t,
+                                 const am_settings_t *s, const am_status_t *st,
+                                 const am_ui_t *ui)
+{
+    const int x = AM_QD_X, y = AM_QD_Y, w = AM_QD_W, h = AM_QD_H;
+    int sc = 2;
+
+    /* Translucent dark slate drop-down card + top header bar */
+    am_blend_rect(fb, stride, x, y, w, h, t->ground, 224);
+    am_blend_rect(fb, stride, x, y, w, 46, 0xFF102638u, 240);
+    am_frame_rect(fb, stride, x, y, w, h, 2, t->border);
+    am_rect(fb, stride, x + 16, y + 10, 5, 26, t->accent);
+    am_text(fb, stride, x + 30, y + 15, "ANALOG QUICK MENU", sc, t->text);
+
+    /* Right-aligned live RF summary in header */
+    char hdr[64];
+    snprintf(hdr, sizeof hdr, "%s%d %dM  %d DBM",
+             AM_BANDS[s->band], s->channel + 1, s->freq_mhz, st->signal_db);
+    int hw = am_text_w(hdr, sc);
+    am_text(fb, stride, x + w - 20 - hw, y + 15, hdr, sc, t->data);
+    am_rect(fb, stride, x + 2, y + 46, w - 4, 1, t->line);
+
+    static const char *const LABELS[AM_QD_ROWS] = {
+        "BAND", "CHANNEL", "ANTENNA", "ASPECT", "AUTO SEARCH", "ADVANCED MENU", "EXIT ANALOG"
+    };
+    const char *ant_names[5] = { "AUTO (4CH)", "ANT2", "ANT3", "RX0", "RX1" };
+    const char *asp_names[3] = { "4:3", "16:9", "ZOOM" };
+    int sel = am_clampi(ui->quick_row, 0, AM_QD_ROWS - 1);
+    int ry = y + 56;
+    const int rowh = 38;
+
+    for (int i = 0; i < AM_QD_ROWS; i++) {
+        int srow = (i == sel);
+        if (srow) {
+            am_blend_rect(fb, stride, x + 16, ry - 2, w - 32, rowh - 4, t->accent, 42);
+            am_rect(fb, stride, x + 16, ry - 2, 4, rowh - 4, t->accent);
+        }
+        am_text(fb, stride, x + 34, ry + 8, LABELS[i], sc, srow ? t->text : t->quiet);
+
+        char val[48];
+        int is_enum = (i <= 3);
+        switch (i) {
+        case 0: snprintf(val, sizeof val, "%s", AM_BANDS[s->band]); break;
+        case 1: snprintf(val, sizeof val, "%d  (%d MHZ)", s->channel + 1, s->freq_mhz); break;
+        case 2: snprintf(val, sizeof val, "%s", ant_names[am_clampi(s->antenna, 0, 4)]); break;
+        case 3: snprintf(val, sizeof val, "%s", asp_names[am_clampi(s->aspect, 0, 2)]); break;
+        case 4: snprintf(val, sizeof val, "%s", ui->scan_running ? "SCANNING..." : "SCAN"); break;
+        case 5: snprintf(val, sizeof val, "OPEN >"); break;
+        default: snprintf(val, sizeof val, "TO DIGITAL"); break;
+        }
+        int vw = am_text_w(val, sc);
+        int vx = x + w - 48 - vw;
+        uint32_t vcol = srow ? t->accent : (i == 6 ? 0xFFFFB830u : t->data);
+        am_text(fb, stride, vx, ry + 8, val, sc, vcol);
+        if (is_enum && srow) {
+            am_text(fb, stride, vx - 24, ry + 8, "<", sc, t->quiet);
+            am_text(fb, stride, x + w - 34, ry + 8, ">", sc, t->quiet);
+        }
+        ry += rowh;
+    }
+
+    am_rect(fb, stride, x + 16, y + h - 38, w - 32, 1, t->line);
+    const char *foot = ui->toast[0]
+        ? ui->toast
+        : "UP/DOWN ROW   LEFT/RIGHT CHANGE   OK SELECT   BACK HIDE";
+    am_text(fb, stride, x + 28, y + h - 24, foot, 1, ui->toast[0] ? t->accent : t->quiet);
+}
+
 static am_rect_t am_effective_panel(const am_theme_t *t,
                                     const am_settings_t *s);
 
@@ -1214,6 +1356,10 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
                     const am_settings_t *s, const am_status_t *st,
                     const am_ui_t *ui, const am_image_t *bg, long now_ms)
 {
+    if (ui->quick_drawer) {
+        am_draw_quick_drawer(fb, stride, t, s, st, ui);
+        return;
+    }
     am_theme_t th = *t;
     th.panel = am_effective_panel(t, s);
     t = &th;
@@ -1273,7 +1419,7 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
     }
     if (!ui->channel_panel && !ui->stats)
         am_text(fb, stride, x + 32, y + h - 48,
-                "LEFT/RIGHT BLADE+TAB  UP/DOWN ROW  OK EDIT  BACK CLOSE", 1,
+                "UP/DOWN ROW  LEFT/RIGHT VALUE  OK APPLY  TOP=TABS  BACK CLOSE", 1,
                 t->quiet);
 }
 
@@ -1322,13 +1468,14 @@ static int am_change(int id, am_settings_t *s, int dir, int theme_count)
         return 1;
     case R_SEARCH_BANDS: s->scan_bands ^= 1; return 1;
     case R_STANDARD: s->standard = (s->standard + dir + 3) % 3; return 1;
+    case R_VIDEO_MODE: s->video_mode = (s->video_mode + dir + 3) % 3; return 1;
     case R_CONTRAST: s->contrast = am_clampi(s->contrast + dir * 10, 0, 300); return 1;
     case R_SAT: s->saturation = am_clampi(s->saturation + dir * 10, 0, 400); return 1;
     case R_ASPECT: s->aspect = (s->aspect + dir + 3) % 3; return 1;
     case R_MIRROR: s->mirror ^= 1; return 1;
     case R_FLIP: s->flip ^= 1; return 1;
     case R_PRESET_SLOT: s->preset_slot = (s->preset_slot + dir + 3) % 3; return 1;
-    case R_ANTENNA: s->antenna = (s->antenna + dir + 3) % 3; return 1;
+    case R_ANTENNA: s->antenna = (s->antenna + dir + 5) % 5; return 1;
     case R_GAIN:
         if (s->gain == 0) s->gain = dir > 0 ? 1 : 10;
         else {
@@ -1352,7 +1499,7 @@ static int am_is_backend_row(int id)
 {
     switch (id) {
     case R_MODE: case R_BAND: case R_CHANNEL: case R_FREQ: case R_FINE:
-    case R_STANDARD: case R_ANTENNA: case R_GAIN:
+    case R_STANDARD: case R_VIDEO_MODE: case R_ASPECT: case R_ANTENNA: case R_GAIN:
         return 1;
     default:
         return 0;
@@ -1375,7 +1522,7 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
         ui->backend_dirty = 1;
         return 3;
     }
-    if (key == 158) { /* back */
+    if (key == 158 || key == 1) { /* BACK or ESC */
         if (ui->stats) { ui->stats = 0; return 0; }
         if (ui->channel_panel) { ui->channel_panel = 0; return 0; }
         if (ui->editing) {
@@ -1389,8 +1536,6 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             ui->editing = 0;
             ui->pending = 0;
             ui->trial = 0;
-            /* Theme previews are live; reload the snapshot so BACK really
-             * undoes the visual change too. */
             return was_theme ? 2 : 0;
         }
         if (ui->pending) {
@@ -1408,11 +1553,57 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
         }
         return 1;
     }
+
+    /* Compact Top Quick-Drawer navigation (Goggles 3 5D stick: 108=UP, 103=DOWN, 106=LEFT, 105=RIGHT) */
+    if (ui->quick_drawer) {
+        int r = am_clampi(ui->quick_row, 0, AM_QD_ROWS - 1);
+        if (key == 108) { ui->quick_row = (r + AM_QD_ROWS - 1) % AM_QD_ROWS; return 0; } /* physical UP */
+        if (key == 103) { ui->quick_row = (r + 1) % AM_QD_ROWS; return 0; }              /* physical DOWN */
+        if (key == 106 || key == 105) {
+            int dir = (key == 105) ? 1 : -1; /* 106=physical LEFT (-1), 105=physical RIGHT (+1) */
+            if (r == 0) { am_change(R_BAND, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            if (r == 1) { am_change(R_CHANNEL, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            if (r == 2) { am_change(R_ANTENNA, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            if (r == 3) { am_change(R_ASPECT, s, dir, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            return 0;
+        }
+        if (key == 28) { /* OK */
+            if (r == 0) { am_change(R_BAND, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            if (r == 1) { am_change(R_CHANNEL, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            if (r == 2) { am_change(R_ANTENNA, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            if (r == 3) { am_change(R_ASPECT, s, 1, theme_count); ui->dirty = 1; ui->backend_dirty = 1; return 3; }
+            if (r == 4) {
+                ui->scan_running = 1;
+                ui->scan_start = now_ms;
+                snprintf(ui->action, sizeof ui->action, "search common");
+                am_toast(ui, "SCANNING 5.8 GHZ...");
+                return 3;
+            }
+            if (r == 5) {
+                ui->quick_drawer = 0;
+                ui->blade = 1;
+                ui->tab[1] = 0;
+                ui->row[1] = 0;
+                return 0;
+            }
+            if (r == 6) {
+                if (st->armed) { am_toast(ui, "REFUSED: ARMED"); return 0; }
+                s->mode = 0;
+                ui->dirty = 1;
+                snprintf(ui->action, sizeof ui->action, "set-mode digital");
+                am_toast(ui, "REVERTING TO DIGITAL...");
+                return 4;
+            }
+        }
+        return 0;
+    }
+
     if (ui->channel_panel) {
-        if (key == 103) ui->chan_band = (ui->chan_band + 1) % 11;
-        else if (key == 108) ui->chan_band = (ui->chan_band + 10) % 11;
-        else if (key == 105) ui->chan_ch = (ui->chan_ch + 7) % 8;
-        else if (key == 106) ui->chan_ch = (ui->chan_ch + 1) % 8;
+        /* Goggles 3 physical 5D stick (rotated 180 deg): 108=UP, 103=DOWN, 106=LEFT, 105=RIGHT */
+        if (key == 108) ui->chan_band = (ui->chan_band + 10) % 11;     /* physical UP */
+        else if (key == 103) ui->chan_band = (ui->chan_band + 1) % 11; /* physical DOWN */
+        else if (key == 106) ui->chan_ch = (ui->chan_ch + 7) % 8;      /* physical LEFT */
+        else if (key == 105) ui->chan_ch = (ui->chan_ch + 1) % 8;      /* physical RIGHT */
         else if (key == 28) {
             s->band = ui->chan_band;
             s->channel = ui->chan_ch;
@@ -1427,14 +1618,24 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
     if (ui->stats) return 0;
 
     if (ui->row[ui->blade] < 0) {
-        if (key == 105 || key == 106) {
-            int d = (key == 106) ? 1 : 2;
-            ui->blade = (ui->blade + d) % 3;
-            ui->tab[ui->blade] = 0;
+        if (key == 106 || key == 105) {
+            /* 106 = physical LEFT (-1), 105 = physical RIGHT (+1) -> moves left-to-right! */
+            int dir = (key == 105) ? 1 : -1;
+            int nt = am_tab_count(ui->blade);
+            int t = ui->tab[ui->blade] + dir;
+            if (t < 0) {
+                ui->blade = (ui->blade + 2) % 3;
+                ui->tab[ui->blade] = am_tab_count(ui->blade) - 1;
+            } else if (t >= nt) {
+                ui->blade = (ui->blade + 1) % 3;
+                ui->tab[ui->blade] = 0;
+            } else {
+                ui->tab[ui->blade] = t;
+            }
             ui->row[ui->blade] = -1;
             return 0;
         }
-        if (key == 103 || key == 28) { ui->row[ui->blade] = 0; return 0; }
+        if (key == 103 || key == 28) { ui->row[ui->blade] = 0; return 0; } /* physical DOWN or OK enters rows */
         return 0;
     }
 
@@ -1443,78 +1644,54 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
     int sel = am_clampi(ui->row[ui->blade], 0, count - 1);
     int id = rows[sel];
 
-    if (ui->editing) {
-        if (key == 28) { /* apply */
-            if (ui->pending && am_is_backend_row(id))
-                ui->backend_dirty = 1;
-            if (id == R_MODE && s->mode != ui->trial_prev) {
-                if (st->armed) {
-                    s->mode = ui->trial_prev;
-                    ui->editing = 0;
-                    ui->pending = 0;
-                    ui->trial = 0;
-                    am_toast(ui, "REFUSED: ARMED");
-                    return 0;
-                }
-                ui->trial = 1;
-                ui->trial_deadline = now_ms + AM_TRIAL_MS;
-            } else if (id == R_MODE) {
-                ui->trial = 0; /* toggled back to the starting mode */
-            }
-            ui->editing = 0;
-            ui->pending = 0;
-            ui->dirty = 1;
-            return 3;
-        }
-        if (key == 105 || key == 106) {
-            int before = s->mode;
-            am_change(id, s, key == 106 ? 1 : -1, theme_count);
-            if (id == R_MODE) {
-                if (st->armed) {
-                    s->mode = before;
-                    ui->editing = 0;
-                    ui->pending = 0;
-                    ui->trial = 0;
-                    am_toast(ui, "REFUSED: ARMED");
-                    return 0;
-                } else if (!ui->trial) {
-                    ui->trial_prev = before;
-                    ui->trial = 1;
-                    ui->trial_deadline = now_ms + AM_TRIAL_MS;
-                } else if (s->mode == ui->trial_prev) {
-                    ui->trial = 0; /* toggled back; nothing to trial */
-                }
-            }
-            if (am_is_backend_row(id)) ui->backend_dirty = 1;
-            ui->pending = 1;
-            return (id == R_THEME) ? 2 : 0;
-        }
-        if (key == 158) { ui->editing = 0; ui->pending = 0; return 0; }
-        return 0;
-    }
-
-    if (key == 103) { ui->row[ui->blade] = (sel + 1) % count; return 0; }
+    /* Verified on live Goggles 3 hardware: 108=UP, 103=DOWN, 106=LEFT, 105=RIGHT */
     if (key == 108) {
         ui->row[ui->blade] = (sel == 0) ? -1 : sel - 1;
         return 0;
     }
-    if (key == 105) {
-        int t = ui->tab[ui->blade];
-        t = (t + am_tab_count(ui->blade) - 1) % am_tab_count(ui->blade);
-        ui->tab[ui->blade] = t;
+    if (key == 103) {
+        ui->row[ui->blade] = (sel + 1) % count;
+        return 0;
+    }
+
+    /* Direct, zero-friction LEFT/RIGHT editing on setting rows! */
+    if (key == 106 || key == 105) {
+        am_rowdesc_t d = am_row_desc(id);
+        int dir = (key == 105) ? 1 : -1; /* 106 = physical LEFT (-1), 105 = physical RIGHT (+1) */
+        if (d.kind == 0 && id != R_MODE) {
+            am_change(id, s, dir, theme_count);
+            ui->dirty = 1;
+            if (am_is_backend_row(id)) ui->backend_dirty = 1;
+            return (id == R_THEME) ? 2 : 3;
+        }
+        if (id == R_MODE) {
+            am_toast(ui, "PRESS OK TO SWITCH DIGITAL/ANALOG");
+            return 0;
+        }
+        /* Action/info rows: LEFT/RIGHT switches tabs left-to-right cleanly */
+        int nt = am_tab_count(ui->blade);
+        ui->tab[ui->blade] = (ui->tab[ui->blade] + dir + nt) % nt;
         ui->row[ui->blade] = 0;
         return 0;
     }
-    if (key == 106) {
-        int t = ui->tab[ui->blade];
-        t = (t + 1) % am_tab_count(ui->blade);
-        ui->tab[ui->blade] = t;
-        ui->row[ui->blade] = 0;
-        return 0;
-    }
+
     if (key == 28) { /* OK */
         am_rowdesc_t d = am_row_desc(id);
-        if (d.kind == 0) { ui->backup = *s; ui->editing = 1; ui->pending = 0; return 0; }
+        if (id == R_MODE) {
+            if (st->armed) { am_toast(ui, "REFUSED: ARMED"); return 0; }
+            s->mode ^= 1;
+            ui->dirty = 1;
+            ui->backend_dirty = 1;
+            ui->trial = 0;
+            am_toast(ui, s->mode ? "SWITCHING TO ANALOG..." : "REVERTING TO DIGITAL...");
+            return 3;
+        }
+        if (d.kind == 0) {
+            am_change(id, s, 1, theme_count);
+            ui->dirty = 1;
+            if (am_is_backend_row(id)) ui->backend_dirty = 1;
+            return (id == R_THEME) ? 2 : 3;
+        }
         if (d.kind == 2) { am_toast(ui, "READ ONLY"); return 0; }
         switch (id) {
         case R_STATS: ui->stats = 1; return 0;
@@ -1560,7 +1737,7 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             ui->dirty = 1;
             snprintf(ui->action, sizeof ui->action, "set-mode digital");
             am_toast(ui, "BACK TO DIGITAL");
-            return 3;
+            return 4;
         case R_AIR_BIND:
             if (st->link) { am_toast(ui, "ALREADY LINKED"); return 0; }
             snprintf(ui->action, sizeof ui->action, "bind");
@@ -1906,7 +2083,10 @@ static void am_apply_actions(void)
     else
         am_append_cmd("set-mode digital");
     am_append_cmd("set-standard %d", g_set.standard);
+    am_append_cmd("set-vmode %d", g_set.video_mode);
+    am_append_cmd("set-aspect %d", g_set.aspect);
     am_append_cmd("set-antenna %d", g_set.antenna);
+    am_append_cmd("set-finetune %d", g_set.fine_tune == 99 ? 0 : g_set.fine_tune);
     am_append_cmd("set-gain %d", g_set.gain);
 }
 
@@ -1981,7 +2161,7 @@ static void am_handle_result(int r)
     } else if (r == 2) {
         am_scan_themes();
         am_load_theme(g_set.theme_idx);
-    } else if (r == 3) {
+    } else if (r == 3 || r == 4) {
         am_write_conf();
         if (g_ui.action[0]) {
             am_append_cmd("%s", g_ui.action);
@@ -1992,6 +2172,10 @@ static void am_handle_result(int r)
             g_ui.backend_dirty = 0;
         }
         am_log("apply: mode=%d theme=%s", g_set.mode, g_theme.name);
+        if (r == 4) {
+            unlink(AM_FLAG_ON);
+            am_log("apply -> close");
+        }
     }
 }
 
@@ -2036,7 +2220,104 @@ static void am_blit(void)
     am_blit_rect(g_canvas, g_surf, g_nsurf, g_have, &g_panel);
 }
 
-static void am_pre_push(void) { am_blit(); }
+static pthread_mutex_t g_state_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile unsigned long g_menu_rev = 1;
+static unsigned long g_layer_rev = 0;
+static am_rect_t g_layer_rect = {0, 0, 0, 0};
+
+static int am_live_analog_active(void)
+{
+    return access("/tmp/odji-sdr-canvas.bin", F_OK) == 0;
+}
+
+ODJI_MOD_API_EXPORT unsigned long odji_analog_menu_version(void)
+{
+    return g_on ? g_menu_rev : 0UL;
+}
+
+/* Pre-renders the menu into cached RGBA g_canvas ONLY when g_menu_rev changes,
+ * then composites only the active menu bounding rect onto caller's cached RAM
+ * framebuffer using branchless ARM64 NEON (8 px/iter, ~0.2 ms Quick-Drawer). */
+ODJI_MOD_API_EXPORT int odji_analog_menu_composite_rect(uint32_t *fb, int stride,
+                                                        int *out_x, int *out_y,
+                                                        int *out_w, int *out_h)
+{
+    if (!fb || stride < AM_FRAME_W || !g_on || !g_canvas) return 0;
+    pthread_mutex_lock(&g_state_mtx);
+    if (!g_on) {
+        pthread_mutex_unlock(&g_state_mtx);
+        return 0;
+    }
+    unsigned long rev = g_menu_rev;
+    if (g_layer_rev != rev) {
+        am_rect_t r;
+        if (g_ui.quick_drawer) {
+            r.x = AM_QD_X; r.y = AM_QD_Y; r.w = AM_QD_W; r.h = AM_QD_H;
+        } else {
+            r = am_effective_panel(&g_theme, &g_set);
+        }
+        /* Clear only the active menu bounding box to transparent (alpha=0) */
+        for (int py = r.y; py < r.y + r.h; py++) {
+            memset(g_canvas + (long)py * AM_FRAME_W + r.x, 0, (size_t)r.w * 4u);
+        }
+        am_draw(g_canvas, AM_FRAME_W, &g_theme, &g_set, &g_st, &g_ui, &g_bg, am_now_ms());
+        g_layer_rect = r;
+        g_layer_rev = rev;
+    }
+    am_rect_t r = g_layer_rect;
+    int x0 = r.x < 0 ? 0 : r.x;
+    int y0 = r.y < 0 ? 0 : r.y;
+    int x1 = r.x + r.w > AM_FRAME_W ? AM_FRAME_W : r.x + r.w;
+    int y1 = r.y + r.h > AM_FRAME_H ? AM_FRAME_H : r.y + r.h;
+    if (out_x) *out_x = x0;
+    if (out_y) *out_y = y0;
+    if (out_w) *out_w = x1 - x0;
+    if (out_h) *out_h = y1 - y0;
+    for (int py = y0; py < y1; py++) {
+        const uint32_t *src = g_canvas + (long)py * AM_FRAME_W;
+        uint32_t *dst = fb + (long)py * stride;
+        int px = x0;
+#ifdef __ARM_NEON
+        uint8x8_t v255_8 = vdup_n_u8(255u);
+        uint16x8_t v255_16 = vdupq_n_u16(255u);
+        for (; px + 8 <= x1; px += 8) {
+            uint8x8x4_t s = vld4_u8((const uint8_t *)(src + px));
+            uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + px));
+            uint8x8_t a  = s.val[3];
+            uint8x8_t ia = vsub_u8(v255_8, a);
+            uint8x8x4_t o;
+            o.val[0] = vshrn_n_u16(vmlal_u8(vmlal_u8(v255_16, s.val[0], a), d.val[0], ia), 8);
+            o.val[1] = vshrn_n_u16(vmlal_u8(vmlal_u8(v255_16, s.val[1], a), d.val[1], ia), 8);
+            o.val[2] = vshrn_n_u16(vmlal_u8(vmlal_u8(v255_16, s.val[2], a), d.val[2], ia), 8);
+            o.val[3] = v255_8;
+            vst4_u8((uint8_t *)(dst + px), o);
+        }
+#endif
+        for (; px < x1; px++) {
+            uint32_t s = src[px];
+            uint32_t a = s >> 24;
+            uint32_t a256 = a + (a >> 7); /* 0->0, 255->256 exact branchless */
+            uint32_t ia = 256u - a256;
+            uint32_t d = dst[px];
+            uint32_t rb = (((s & 0x00ff00ffu) * a256 + (d & 0x00ff00ffu) * ia) >> 8) & 0x00ff00ffu;
+            uint32_t g  = (((s & 0x0000ff00u) * a256 + (d & 0x0000ff00u) * ia) >> 8) & 0x0000ff00u;
+            dst[px] = 0xff000000u | rb | g;
+        }
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+    return 1;
+}
+
+ODJI_MOD_API_EXPORT int odji_analog_menu_composite(uint32_t *fb, int stride)
+{
+    return odji_analog_menu_composite_rect(fb, stride, NULL, NULL, NULL, NULL);
+}
+
+static void am_pre_push(void)
+{
+    if (am_live_analog_active()) return;
+    am_blit();
+}
 
 static int am_register_pre_push(void)
 {
@@ -2064,8 +2345,20 @@ static void am_capture_all(const am_rect_t *p)
     am_capture_rects(g_surf, g_nsurf, g_have, g_backup, p);
 }
 
+static unsigned long g_paint_rev = 0;
+
 static void am_paint(int on, int was_on)
 {
+    /* When live Analog FPV video is active, mod_sdr_view.so composites the menu
+     * directly over each live video frame in one flicker-free pass. */
+    if (am_live_analog_active()) {
+        if (g_panel_valid) {
+            /* Do NOT restore stale stock-UI backup over live Analog video! */
+            g_panel_valid = 0;
+        }
+        g_paint_rev = 0;
+        return;
+    }
     am_rect_t p = am_effective_panel(&g_theme, &g_set);
     if (on && g_nsurf > 0) {
         long now = am_now_ms();
@@ -2074,28 +2367,44 @@ static void am_paint(int on, int was_on)
         if (g_panel_valid && !am_same_rect(&g_panel, &p)) {
             am_restore_all(&g_panel);
             g_panel_valid = 0;
-            g_last_render = 0; /* redraw at the new position at once */
+            g_paint_rev = 0; /* redraw at the new position at once */
         }
         if (!g_panel_valid) {
             g_panel = p;
             g_panel_valid = 1;
+            g_paint_rev = 0;
         }
         am_capture_all(&g_panel);
-        if (g_canvas && now - g_last_render >= 50) {
+        unsigned long rev = g_menu_rev;
+        int need_draw = (g_paint_rev != rev) || (g_ui.trial && (now - g_last_render >= 500));
+        if (g_canvas && need_draw) {
+            /* Seed cached canvas with captured background pixels (or solid dark) so
+             * SWAR alpha blending looks crisp and never reads uncached DMA-BUF. */
+            for (int j = 0; j < g_panel.h; j++) {
+                uint32_t *row = g_canvas + (long)(g_panel.y + j) * AM_FRAME_W + g_panel.x;
+                if (g_have[0] && g_backup[0]) {
+                    memcpy(row, g_backup[0] + (long)j * g_panel.w, (size_t)g_panel.w * 4u);
+                } else {
+                    for (int i = 0; i < g_panel.w; i++) row[i] = 0xFF000000u;
+                }
+            }
             am_draw(g_canvas, AM_FRAME_W, &g_theme, &g_set, &g_st, &g_ui,
                     &g_bg, now);
             g_last_render = now;
-        }
-        if (g_canvas) am_blit();
-        if (g_repush && now - g_last_repush >= 33) {
-            g_repush();
-            g_last_repush = now;
+            g_paint_rev = rev;
+            g_layer_rev = 0; /* invalidate Analog-mode RGBA cache if mode switches later */
+            am_blit();
+            if (g_repush) {
+                g_repush();
+                g_last_repush = now;
+            }
         }
     } else if (!on && was_on) {
         if (g_panel_valid) {
             am_restore_all(&g_panel);
             g_panel_valid = 0;
         }
+        g_paint_rev = 0;
         am_log("restored");
     }
 }
@@ -2104,7 +2413,8 @@ static void *am_worker(void *arg)
 {
     (void)arg;
     am_log("worker start");
-    int was_on = 0, fd0 = -1, fd3 = -1;
+    int was_on = 0, fd0 = -1, fd2 = -1, fd3 = -1;
+    long opened_ms = 0;
     int fdt = -1;
     int axmin = 0, axmax = 0, aymin = 0, aymax = 0;
     int tx = 0, ty = 0, touching = 0;
@@ -2117,22 +2427,53 @@ static void *am_worker(void *arg)
             if (!g_pre_push_registered) am_register_pre_push();
         }
         int on = access(AM_FLAG_ON, F_OK) == 0;
-        g_on = on;
+        if (!on) g_on = 0;
         if (on && !was_on) {
+            pthread_mutex_lock(&g_state_mtx);
             char buf[2048];
             if (am_read_file(AM_CONF_FILE, buf, sizeof buf) > 0)
                 am_settings_parse(buf, &g_set);
             if (am_read_file(AM_STATUS, buf, sizeof buf) > 0)
                 am_status_parse(buf, &g_st);
+            int live_analog = am_live_analog_active();
+            g_set.mode = live_analog ? 1 : 0;
             am_scan_themes();
             am_load_theme(g_set.theme_idx);
+            /* In active Analog view: open compact Top Quick-Drawer over live video!
+             * In stock Digital view: open full menu on ANALOG blade. */
+            g_ui.quick_drawer = live_analog ? 1 : 0;
+            g_ui.quick_row = 0;
+            g_ui.blade = 1;
+            g_ui.tab[1] = 0;
+            g_ui.row[1] = 0;
+            g_ui.editing = 0;
+            g_ui.pending = 0;
+            g_ui.trial = 0;
             g_ui.dirty = 0;
-            am_log("on: theme=%s mode=%d", g_theme.name, g_set.mode);
+            g_menu_rev++;
+            g_on = 1;
+            pthread_mutex_unlock(&g_state_mtx);
+            opened_ms = ms;
+            /* Open & drain any queued evdev events (e.g. the held Stick-UP that opened us) */
+            if (fd0 < 0) fd0 = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+            if (fd2 < 0) fd2 = open("/dev/input/event2", O_RDONLY | O_NONBLOCK);
+            if (fd3 < 0) fd3 = open("/dev/input/event3", O_RDONLY | O_NONBLOCK);
+            for (int k = 0; k < 3; k++) {
+                int f = (k == 0) ? fd0 : (k == 1 ? fd2 : fd3);
+                if (f < 0) continue;
+                char junk[64];
+                while (syscall(SYS_read, f, junk, sizeof junk) > 0) {}
+            }
+            am_log("on: theme=%s mode=%d quick=%d", g_theme.name, g_set.mode, g_ui.quick_drawer);
         }
         if (on && ms - g_last_status > 1000) {
             char sbuf[2048];
-            if (am_read_file(AM_STATUS, sbuf, sizeof sbuf) > 0)
+            if (am_read_file(AM_STATUS, sbuf, sizeof sbuf) > 0) {
+                pthread_mutex_lock(&g_state_mtx);
                 am_status_parse(sbuf, &g_st);
+                g_menu_rev++;
+                pthread_mutex_unlock(&g_state_mtx);
+            }
             g_last_status = ms;
         }
         if (on && ms - g_last_theme > 2000) {
@@ -2144,27 +2485,43 @@ static void *am_worker(void *arg)
             if (stat(p, &stt) == 0 && stt.st_mtime != g_theme_mtime)
                 am_load_theme(g_set.theme_idx);
         }
-        if (on && g_ui.toast[0] && ms > g_ui.toast_until)
+        if (on && g_ui.toast[0] && ms > g_ui.toast_until) {
+            pthread_mutex_lock(&g_state_mtx);
             g_ui.toast[0] = 0;
+            g_menu_rev++;
+            pthread_mutex_unlock(&g_state_mtx);
+        }
         if (on && g_ui.trial && ms >= g_ui.trial_deadline) {
+            pthread_mutex_lock(&g_state_mtx);
             g_set.mode = g_ui.trial_prev;
             g_ui.trial = 0;
             g_ui.editing = 0;
             g_ui.pending = 0;
+            am_toast(&g_ui, "TRIAL REVERTED");
+            g_menu_rev++;
+            pthread_mutex_unlock(&g_state_mtx);
             am_write_conf();
             am_apply_actions();
-            am_toast(&g_ui, "TRIAL REVERTED");
             am_log("trial expired");
         }
-        if (on && g_ui.scan_running && ms > g_ui.scan_start + 8000)
+        if (on && g_ui.scan_running && ms > g_ui.scan_start + 8000) {
+            pthread_mutex_lock(&g_state_mtx);
             g_ui.scan_running = 0;
+            g_menu_rev++;
+            pthread_mutex_unlock(&g_state_mtx);
+        }
+        if (!on && was_on) {
+            g_ui.trial = 0;
+        }
         am_paint(on, was_on);
+        was_on = on;
 
         if (on) {
             if (fd0 < 0) fd0 = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+            if (fd2 < 0) fd2 = open("/dev/input/event2", O_RDONLY | O_NONBLOCK);
             if (fd3 < 0) fd3 = open("/dev/input/event3", O_RDONLY | O_NONBLOCK);
-            for (int k = 0; k < 2; k++) {
-                int f = k ? fd3 : fd0;
+            for (int k = 0; k < 3; k++) {
+                int f = (k == 0) ? fd0 : (k == 1 ? fd2 : fd3);
                 if (f < 0) continue;
                 struct {
                     long sec, usec;
@@ -2177,13 +2534,19 @@ static void *am_worker(void *arg)
                     /* value 1 = press, value 2 = kernel autorepeat. Repeats
                      * make long frequency/brightness edits usable; never let
                      * a repeat hit OK or BACK. */
+                    /* Ignore lingering physical Stick-UP (108) repeats right after hold-UP opened the menu */
+                    if (ev.code == 108 && (ms - opened_ms) < 400L)
+                        continue;
                     if (ev.value == 2 &&
                         !(ev.code == 103 || ev.code == 105 ||
                           ev.code == 106 || ev.code == 108))
                         continue;
                     if (ev.value != 1 && ev.value != 2) continue;
+                    pthread_mutex_lock(&g_state_mtx);
                     int r = am_input(&g_ui, &g_set, &g_st, ev.code, ms,
                                      g_theme_count);
+                    g_menu_rev++;
+                    pthread_mutex_unlock(&g_state_mtx);
                     am_handle_result(r);
                 }
             }

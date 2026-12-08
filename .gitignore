@@ -31,3 +31,8 @@ bootarea_goggles_*
 **/flight_record/
 **/*.DAT
 **/DJIFlightRecord*
+
+# Prebuilt open-source installer payload (MIT OpenDJI binaries only; zero DJI blobs)
+!installer/payload/**
+installer/backups/*
+!installer/backups/.gitkeep

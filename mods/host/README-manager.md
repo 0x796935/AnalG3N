@@ -220,7 +220,7 @@ account/device-lock bypass.
 | Adapter | Detects | Invocation |
 |---|---|---|
 | `e420z` | `/vendor/n3mods.so`, `n3mods.list`, logs, buzzer/redirect libs | reports the exact `LD_PRELOAD` command; refuses to run it from `su` because it must come from `dji_services`; `--stop` restores stock |
-| `companion` | local companion companion (`~/.config/...`, `artifacts/companion/...`) | none: plugins are server-delivered and device-locked; status is `unknown` with an evidence path |
+| `companion` | a closed-source third-party companion install on the host | none: its plugins are server-delivered and device-locked; reports presence only |
 | `fpvos` | local fpvOS/Kestrel checkout | none: other hardware; flashing is out of scope. `not_applicable` unless an artifact exists |
 
 `status=unknown`/`not_applicable` is scoped to the check on this host and

@@ -1,10 +1,11 @@
-# Ecosystem Comparison: Open Tools vs Proprietary Stack
+# Ecosystem Comparison: Open Tools for Goggles 3 / N3
 
-Comparison of public open-source DJI Goggles 3 / N3 tools against proprietary companion Companion mechanics (verified against live checks and static RE of `companionexe`).
+What the public open-source projects provide, verified against their source and against
+live checks on both goggles.
 
 ---
 
-## 1. Open-Source Projects
+## Open-source projects
 
 | Project | Target | License | What It Provides |
 |---|---|---|---|
@@ -16,10 +17,9 @@ Comparison of public open-source DJI Goggles 3 / N3 tools against proprietary co
 
 ---
 
-## 2. Proprietary companion Companion (Static RE Findings)
+## Position on closed ecosystems
 
-Static analysis of `companion` and `0.1.25` revealed how the commercial closed-source tool operates:
-- **Thin relay architecture:** The outer executable is a GUI shell embedding the actual DUML/DCS relay binary at offset `0x51691` (plus `libusb0.dll` at `0x2c269c`). It contains zero RF/SDR DSP code.
-- **Installation path:** Uses DJI's own **DCS import** (`dji_config_store` `0x50/0x10`) to extract a server-delivered bundle into `/blackbox/upgrade/companion-upload-*`, executing a SHA-256-pinned root launcher.
-- **Core evidence packet:** Validated at `0x14014b338` (`32–63` bytes, fixed magic `59 97 ?? ?? 80 00 AA`); payload is delivered server-side after account pairing.
-- **Why OpenDJI does not use companion:** Device-locked proprietary binaries, paid per-plugin licensing, and account requirements conflict with OpenDJI's goal of 100% open-source, owner-controlled hardware access.
+OpenDJI is MIT and owner-controlled end to end. It does not integrate device-locked,
+account-gated plugin platforms, and it redistributes no vendor binaries: everything in this
+repository is either original code or public protocol documentation, and mods run through
+the loader described in `mods/README.md`.

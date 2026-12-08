@@ -35,7 +35,6 @@ Newest first. Status: ✅ live-verified on hardware · ⚠️ static / host-veri
 |---|---|---|
 | **`UNR0` dual-copy format & A/B slot switcher decoded:** Head/items CRC-32 verified live on `env` (`@0x0`/`@0x800000`, `generation` = commit ordinal); `dji_update_engine` switches slots via `unrd` + `MMC_IOC_CMD` (`EXT_CSD[179]`). | ✅ live+static | [bootchain-ab-and-recovery](root-and-security/bootchain-ab-and-recovery.md) |
 | **`libew_gls.so`, `CompositorPriv` & `disp_agent` mapped:** `1,820` debug symbols, `664` `__ew_mw_pushes` slots, `PrivThread` 20 ms `doComposing`, display-thread postprocess callbacks. | ✅ static | [display-compositor-and-ui](mods-and-ui/display-compositor-and-ui.md) |
-| **companion installation mechanism mapped:** Windows Companion embeds relay at `0x51691`, checks `59 97 ?? ?? 80 00 AA` Core evidence packet, installs server-delivered bundle via DCS import. | ✅ static | [ecosystem-comparison](mods-and-ui/ecosystem-comparison.md) |
 
 ## 2026-12-04
 

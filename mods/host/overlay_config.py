@@ -23,7 +23,7 @@ Examples:
       --set mode=PC --out /tmp/overlay.conf
   python3 mods/host/overlay_config.py --schema
 
-MIT, original code (no E420Z/tinkerglass/companion code copied).
+MIT, original code (nothing copied from other mod projects).
 """
 from __future__ import annotations
 

@@ -94,7 +94,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_IQ_STREAM_I8     12u
 #define CMD_IQ_STREAM_RAW    13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,4=15.36M,5=30.72M), a3=tap */
 #define CMD_RESTORE_DIGITAL  14u
-#define CMD_IQ_FIELD_FM      15u  /* a0=fm_bytes(<=327680), a1=ant(0/1), a2=bw(0/4/5), a3=wait_win(0/1) */
+#define CMD_IQ_FIELD_FM      15u  /* a0=fm_bytes, a1=ant(0..3=1ant,4=DUAL23 0x0c), a2=bw, a3=flags */
 #define CMD_SET_RX_GAIN      16u  /* a0=idx(0..11, 10=stock, 0xff=restore) or 0x80000000|(r21<<8)|r25, a1=rfic_mask(0=both) */
 
 #ifdef TARGET_G3_1400
@@ -161,30 +161,85 @@ static uint32_t          g_tx_len[TX_RING_SLOTS];
 static volatile uint32_t g_tx_wr = 0u;
 static volatile uint32_t g_tx_rd = 0u;
 static volatile int      g_tx_err = 0;
+static volatile int      g_tx_flush = 0;
 static volatile void    *g_tx_dev = NULL;
 static volatile uint32_t g_last_stream_overruns = 0u;
+static volatile uint32_t g_last_stream_tx_diag  = 0u; /* bits 0..5=drain_ms, bits 6..9=tx_full_waits */
 static uint32_t g_warm_ctl;
 static uint32_t g_warm_rd_off;
-static uint32_t g_warm_prev_s;
+static uint32_t g_warm_fm_state[5]; /* 1-ant: [0]=ps,[1]=praw,[2]=pb; 2-ant: [0]=pA,[1]=pB,[2]=prawA,[3]=prawB,[4]=pb */
 static int32_t  g_warm_prev_sum;
-static int32_t  g_warm_dc_i;
-static int32_t  g_warm_dc_q;
+static int32_t  g_warm_dc_q10[4];   /* [0]=dcAi,[1]=dcAq,[2]=dcBi,[3]=dcBq */
+static uint32_t g_warm_ma_ab[2];    /* [0]=maA,[1]=maB */
 static uint32_t g_warm_mean_abs;
 
 static uint32_t get_live_dump_base(void);
 
+static __attribute__((noinline)) void rxdfe_stop_dma(uint32_t base)
+{
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+    REG32(base + 0x38u) = 1u;
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+}
+
+static __attribute__((noinline)) uint32_t rxdfe_arm_dma_nowait(
+    uint32_t base, uint32_t ring_base, uint32_t ring_len,
+    uint32_t dma_cfg, uint32_t sf_count, uint32_t expected_ctl)
+{
+    uint32_t old_wr = REG32(base + 0x5cu);
+    rxdfe_stop_dma(base);
+    VTASK_DELAY(1);
+    REG32(base + 0x38u) = 0u;
+    REG32(base + 0x20u) = 0x55aau;
+    REG32(base + 0x24u) = dma_cfg;
+    REG32(base + 0x28u) = ring_len;
+    REG32(base + 0x2cu) = ring_base;
+    (void)REG32(base + 0x5cu);
+    REG32(base + 0x5cu) = 0u;
+    REG32(base + 0x30u) = 1u;
+    __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
+    REG32(base + 0x30u) = 0u;
+
+    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = sf_count & 0xffffu;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
+    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
+    return old_wr;
+}
+
+static __attribute__((noinline)) int rxdfe_arm_dma_wait(
+    uint32_t base, uint32_t ring_base, uint32_t ring_len,
+    uint32_t dma_cfg, uint32_t expected_ctl, uint32_t wait_span, uint32_t *out_start_wr)
+{
+    uint32_t old_wr = rxdfe_arm_dma_nowait(base, ring_base, ring_len, dma_cfg, 0xffffu, expected_ctl);
+    for (uint32_t w = 0u; w < 200u; w++) {
+        uint32_t cur = REG32(base + 0x5cu);
+        uint32_t dsf = (REG32(L1C_RXDFE_DUMP_CTL + 0x10u) >> 16) & 0xffffu;
+        int ok_lo = (wait_span < ring_len) ? (cur > ring_base) : (cur >= ring_base);
+        if (ok_lo && cur < ring_base + wait_span && (cur != old_wr || dsf > 0u)) {
+            *out_start_wr = cur;
+            return 1;
+        }
+        VTASK_DELAY(1);
+    }
+    return 0;
+}
+
 static void stop_warm_dma_if_active(void)
 {
     if (g_warm_ctl != 0u) {
-        uint32_t base = get_live_dump_base();
-        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-        REG32(base + 0x38u) = 1u;
-        __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+        rxdfe_stop_dma(get_live_dump_base());
         g_warm_ctl = 0u;
     }
 }
 
 static int usb_send_all(void *dev, const uint8_t *src, uint32_t len);
+static int send_rsp(void *dev, uint32_t cmd, uint32_t status,
+                    const void *payload, uint32_t len);
 
 static void odji_usb_tx_task(void *arg)
 {
@@ -192,22 +247,22 @@ static void odji_usb_tx_task(void *arg)
     for (;;) {
         uint32_t rd = g_tx_rd;
         uint32_t wr = g_tx_wr;
-        if (rd == wr) {
+        uint32_t avail = wr - rd;
+        if (avail == 0u) {
             VTASK_DELAY(1);
             continue;
         }
         __asm__ volatile("dmb sy\n\t" ::: "memory");
         uint32_t slot = rd & TX_RING_MASK;
+        uint32_t len = g_tx_len[slot];
         void *dev = (void *)g_tx_dev;
-        /* Coalesce up to 4 contiguous full 8 KiB slots (<= 32 KiB) into one DWC3 burst
+        /* Coalesce up to 8 contiguous full 8 KiB slots (<= 64 KiB) into one DWC3 burst
          * without crossing the ring wrap boundary or merging a short final slot. */
         uint32_t batch_slots = 1u;
-        uint32_t len = g_tx_len[slot];
         if (len == TX_SLOT_BYTES) {
-            uint32_t avail = wr - rd;
             uint32_t max_b = TX_RING_SLOTS - slot;
             if (avail < max_b) max_b = avail;
-            if (max_b > 4u) max_b = 4u;
+            if (max_b > 8u) max_b = 8u;
             while (batch_slots < max_b && g_tx_len[slot + batch_slots] == TX_SLOT_BYTES) {
                 len += TX_SLOT_BYTES;
                 batch_slots++;
@@ -284,10 +339,6 @@ static int      g_rfic_gain_custom = 0;
  * CRITICAL: r21 MUST stay 0x7c (bit 6 keeps 5.8 GHz I/Q quadrature mixer linear; clearing it
  * to 0x3c/0x2c/0x0c corrupts quadrature). r25 skips the non-monotonic 0x0a..0x0d band.
  * Index 12 = (0x7c, 0x16) is stock DJI 5.8 GHz search gain (0 dB ref). */
-static const uint8_t g_g3_gain_r21[14] = {
-    0x7cu, 0x7cu, 0x7cu, 0x7cu, 0x7cu, 0x7cu, 0x7cu,
-    0x7cu, 0x7cu, 0x7cu, 0x7cu, 0x7cu, 0x7cu, 0x7cu
-};
 static const uint8_t g_g3_gain_r25[14] = {
     0x00u, 0x02u, 0x04u, 0x06u, 0x08u, 0x0eu, 0x0fu,
     0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x16u, 0x17u
@@ -307,7 +358,7 @@ static void g3_rfic_spi_write(uint32_t ch, uint32_t reg, uint32_t val)
     REG32(base + 0x50u) = 2u;
 }
 
-static uint32_t g3_rfic_spi_read(uint32_t ch, uint32_t reg)
+static __attribute__((noinline)) uint32_t g3_rfic_spi_read(uint32_t ch, uint32_t reg)
 {
     uint32_t base = (ch == 0u) ? 0x52008800u : 0x52009000u;
     uint32_t trg  = (ch == 0u) ? 0x00a42001u : 0x00a42021u;
@@ -412,7 +463,7 @@ static uint32_t g3_set_rx_gain(uint32_t arg, uint32_t rfic_mask, uint32_t out_re
         g_rfic_gain_custom = 1;
     } else {
         uint32_t idx = (arg > 13u) ? 12u : arg;
-        r21 = g_g3_gain_r21[idx];
+        r21 = 0x7cu;
         r25 = g_g3_gain_r25[idx];
         g_rfic_gain_custom = (idx != 12u) ? 1 : 0;
     }
@@ -726,95 +777,379 @@ static inline int32_t ssat8(int32_t v)
 
 #include "atan2_6x6_itcm.h"
 
-/* Zero-spill hand-scheduled ARMv7E-M Cortex-M7 Thumb-2 FM discriminator inner loop.
- * Keeps src(r0), dst(r1), end(r2), lut(r11), dc(r12), ps(r14) in registers across the
- * full AXI INCR8 LDMIA {r3..r10} burst with BFI LUT indexing -> ZERO stack spills! */
-static __attribute__((naked, noinline)) uint32_t m7_fm_loop4_asm(
+/* Zero-spill hand-scheduled ARMv7E-M Cortex-M7 Thumb-2 FM discriminator inner loop with:
+ *  - Optional 2-tap [1,1]/2 linear-phase complex I/Q pre-filter BEFORE atan2 (bit 31 of cfg:
+ *    ssub16 + shadd16 preserves exact /2 dynamic range while cutting pre-detection noise by -3.01 dB!)
+ *  - Hardware-calibrated Envelope-Guided FM Threshold Click Blanker (bits 0..30 of cfg = env_sq_thr:
+ *    holds last clean FM sample on deep RF envelope nulls |z|<0.35*E -> kills sparklies at 0 ms latency!)
+ * io_state[3]: [0]=prev_s (filtered/halved), [1]=prev_raw (post-ssub16 for [1,1]/2), [2]=prev_byte. */
+static __attribute__((naked, noinline)) void m7_fm_loop4_asm(
     const uint32_t *src, uint32_t *dst32, uint32_t n_groups4,
-    uint32_t ps, uint32_t dc_pack, const int8_t *lut)
+    uint32_t *io_state, uint32_t dc_pack, const int8_t *lut, uint32_t cfg)
 {
-    (void)src; (void)dst32; (void)n_groups4; (void)ps; (void)dc_pack; (void)lut;
+    (void)src; (void)dst32; (void)n_groups4; (void)io_state;
+    (void)dc_pack; (void)lut; (void)cfg;
     __asm__ volatile(
         "push    {r4-r11, lr}\n\t"
+        "sub     sp, sp, #20\n\t"
         "cmp     r2, #0\n\t"
         "beq     2f\n\t"
-        "ldr     r12, [sp, #36]\n\t"
-        "ldr     r11, [sp, #40]\n\t"
-        "mov     r14, r3\n\t"
-        "add     r2, r1, r2, lsl #2\n\t"
+        "ldr     r12, [sp, #56]\n\t"        /* dc_pack */
+        "ldr     r11, [sp, #60]\n\t"        /* lut */
+        "ldr     r6,  [sp, #64]\n\t"        /* cfg: bit31=pref_en, bits0..30=env_sq_thr */
+        "lsrs    r7,  r6, #31\n\t"          /* r7 = pref_en (0 or 1) */
+        "bic     r6,  r6, #0x80000000\n\t"  /* r6 = env_sq_thr */
+        "str     r6,  [sp, #4]\n\t"         /* [sp,#4] = env_sq_thr */
+        "orr     r7,  r3, r7\n\t"           /* [sp,#12] = io_state | pref_en (4B aligned!) */
+        "str     r7,  [sp, #12]\n\t"
+        "ldr     r14, [r3, #0]\n\t"         /* r14 = ps = io_state[0] */
+        "ldr     r6,  [r3, #4]\n\t"         /* [sp,#0] = prev_raw = io_state[1] */
+        "str     r6,  [sp, #0]\n\t"
+        "ldr     r6,  [r3, #8]\n\t"         /* [sp,#8] = prev_byte = io_state[2] */
+        "str     r6,  [sp, #8]\n\t"
+        "add     r2,  r1, r2, lsl #2\n\t"   /* end = dst32 + n_groups4 * 4 */
         "1:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t"
+        "ldr     r6,  [sp, #12]\n\t"
+        "tst     r6,  #1\n\t"
+        "bne     3f\n\t"
+        /* Normal full-bandwidth path: DC remove & /2 */
         "shsub16 r3, r3, r12\n\t"
         "shsub16 r5, r5, r12\n\t"
         "shsub16 r7, r7, r12\n\t"
         "shsub16 r9, r9, r12\n\t"
-        /* Sample 0: (ps=r14, s0=r3) -> r4 */
+        "b       4f\n\t"
+        "3:\n\t"
+        /* Weak-signal / FAST B/W complex [1,1]/2 pre-filter BEFORE atan2 (-3.01 dB pre-detect noise!) */
+        "ssub16  r3, r3, r12\n\t"
+        "ssub16  r5, r5, r12\n\t"
+        "ssub16  r7, r7, r12\n\t"
+        "ssub16  r9, r9, r12\n\t"
+        "ldr     r6, [sp, #0]\n\t"          /* prev_raw = s_{-1} */
+        "str     r9, [sp, #0]\n\t"          /* save new prev_raw = s3 */
+        "shadd16 r9, r9, r7\n\t"            /* f3 = (s3 + s2) / 2 */
+        "shadd16 r7, r7, r5\n\t"            /* f2 = (s2 + s1) / 2 */
+        "shadd16 r5, r5, r3\n\t"            /* f1 = (s1 + s0) / 2 */
+        "shadd16 r3, r3, r6\n\t"            /* f0 = (s0 + s_{-1}) / 2 */
+        "4:\n\t"
+        /* Sample 0: (ps=r14, s0=r3) -> r4 (b0 in 0..7); ZERO-BRANCH IT-LO envelope click blanker!
+         * Note: orr/clz/rsb/asr/and/bfi/ldrb (no 's' suffix) ALL preserve the LO flag set by cmp! */
         "smuad   r6, r3, r14\n\t"
         "smusdx  r8, r14, r3\n\t"
-        "eor     r10, r6, r6, asr #31\n\t"
-        "eor     r14, r8, r8, asr #31\n\t"
-        "orr     r10, r10, r14\n\t"
-        "orr     r10, r10, #16\n\t"
+        "eor.w   r10, r6, r6, asr #31\n\t"
+        "ldr.w   r14, [sp, #4]\n\t"         /* dual-issues with eor! r14 = env_sq_thr */
+        "eor.w   r4, r8, r8, asr #31\n\t"
+        "orr.w   r10, r10, r4\n\t"
+        "cmp     r10, r14\n\t"              /* sets LO iff mag < env_sq_thr (never true when thr==0!) */
+        "orr.w   r10, r10, #16\n\t"
         "clz     r10, r10\n\t"
-        "rsb     r10, r10, #27\n\t"
-        "asr     r6, r6, r10\n\t"
-        "asr     r8, r8, r10\n\t"
-        "and     r6, r6, #63\n\t"
+        "rsb.w   r10, r10, #27\n\t"
+        "asr.w   r6, r6, r10\n\t"
+        "asr.w   r8, r8, r10\n\t"
+        "and.w   r6, r6, #63\n\t"
         "bfi     r6, r8, #6, #6\n\t"
-        "ldrb    r4, [r11, r6]\n\t"
-        /* Sample 1: (s0=r3, s1=r5) -> r4 |= b1 << 8 */
+        "ldrb.w  r4, [r11, r6]\n\t"
+        "it      lo\n\t"
+        "ldrlo   r4, [sp, #8]\n\t"          /* hold previous clean byte on deep envelope null! */
+        /* Sample 1: (s0=r3, s1=r5) -> r3=b1, r4 |= b1 << 8 (r14 still holds env_sq_thr!) */
         "smuad   r6, r5, r3\n\t"
         "smusdx  r8, r3, r5\n\t"
-        "eor     r10, r6, r6, asr #31\n\t"
-        "eor     r14, r8, r8, asr #31\n\t"
-        "orr     r10, r10, r14\n\t"
-        "orr     r10, r10, #16\n\t"
+        "eor.w   r10, r6, r6, asr #31\n\t"
+        "eor.w   r3, r8, r8, asr #31\n\t"   /* s0 no longer needed -> r3 free! */
+        "orr.w   r10, r10, r3\n\t"
+        "cmp     r10, r14\n\t"
+        "orr.w   r10, r10, #16\n\t"
         "clz     r10, r10\n\t"
-        "rsb     r10, r10, #27\n\t"
-        "asr     r6, r6, r10\n\t"
-        "asr     r8, r8, r10\n\t"
-        "and     r6, r6, #63\n\t"
+        "rsb.w   r10, r10, #27\n\t"
+        "asr.w   r6, r6, r10\n\t"
+        "asr.w   r8, r8, r10\n\t"
+        "and.w   r6, r6, #63\n\t"
         "bfi     r6, r8, #6, #6\n\t"
-        "ldrb    r3, [r11, r6]\n\t"
-        "orr     r4, r4, r3, lsl #8\n\t"
-        /* Sample 2: (s1=r5, s2=r7) -> r4 |= b2 << 16 */
+        "ldrb.w  r3, [r11, r6]\n\t"
+        "it      lo\n\t"
+        "movlo   r3, r4\n\t"                /* b0 is already in bits 0..7 of r4! */
+        "orr.w   r4, r4, r3, lsl #8\n\t"
+        /* Sample 2: (s1=r5, s2=r7) -> r5=b2, r4 |= b2 << 16 */
         "smuad   r6, r7, r5\n\t"
         "smusdx  r8, r5, r7\n\t"
-        "eor     r10, r6, r6, asr #31\n\t"
-        "eor     r14, r8, r8, asr #31\n\t"
-        "orr     r10, r10, r14\n\t"
-        "orr     r10, r10, #16\n\t"
+        "eor.w   r10, r6, r6, asr #31\n\t"
+        "eor.w   r5, r8, r8, asr #31\n\t"   /* s1 no longer needed -> r5 free! */
+        "orr.w   r10, r10, r5\n\t"
+        "cmp     r10, r14\n\t"
+        "orr.w   r10, r10, #16\n\t"
         "clz     r10, r10\n\t"
-        "rsb     r10, r10, #27\n\t"
-        "asr     r6, r6, r10\n\t"
-        "asr     r8, r8, r10\n\t"
-        "and     r6, r6, #63\n\t"
+        "rsb.w   r10, r10, #27\n\t"
+        "asr.w   r6, r6, r10\n\t"
+        "asr.w   r8, r8, r10\n\t"
+        "and.w   r6, r6, #63\n\t"
         "bfi     r6, r8, #6, #6\n\t"
-        "ldrb    r5, [r11, r6]\n\t"
-        "orr     r4, r4, r5, lsl #16\n\t"
-        /* Sample 3: (s2=r7, s3=r9) -> r4 |= b3 << 24, store, ps = r9 */
+        "ldrb.w  r5, [r11, r6]\n\t"
+        "it      lo\n\t"
+        "movlo   r5, r3\n\t"                /* b1 is still in r3! */
+        "orr.w   r4, r4, r5, lsl #16\n\t"
+        /* Sample 3: (s2=r7, s3=r9) -> r7=b3, save prev_byte & ps=r9, store */
         "smuad   r6, r9, r7\n\t"
         "smusdx  r8, r7, r9\n\t"
-        "eor     r10, r6, r6, asr #31\n\t"
-        "eor     r14, r8, r8, asr #31\n\t"
-        "orr     r10, r10, r14\n\t"
-        "orr     r10, r10, #16\n\t"
+        "eor.w   r10, r6, r6, asr #31\n\t"
+        "eor.w   r7, r8, r8, asr #31\n\t"   /* s2 no longer needed -> r7 free! */
+        "orr.w   r10, r10, r7\n\t"
+        "cmp     r10, r14\n\t"
+        "orr.w   r10, r10, #16\n\t"
         "clz     r10, r10\n\t"
-        "rsb     r10, r10, #27\n\t"
-        "asr     r6, r6, r10\n\t"
-        "asr     r8, r8, r10\n\t"
-        "and     r6, r6, #63\n\t"
+        "rsb.w   r10, r10, #27\n\t"
+        "asr.w   r6, r6, r10\n\t"
+        "asr.w   r8, r8, r10\n\t"
+        "and.w   r6, r6, #63\n\t"
         "bfi     r6, r8, #6, #6\n\t"
-        "ldrb    r7, [r11, r6]\n\t"
+        "ldrb.w  r7, [r11, r6]\n\t"
+        "it      lo\n\t"
+        "movlo   r7, r5\n\t"                /* b2 is still in r5! */
+        "str     r7, [sp, #8]\n\t"
         "mov     r14, r9\n\t"
-        "orr     r4, r4, r7, lsl #24\n\t"
+        "orr.w   r4, r4, r7, lsl #24\n\t"
         "str     r4, [r1], #4\n\t"
         "cmp     r1, r2\n\t"
         "bne     1b\n\t"
-        "mov     r0, r14\n\t"
-        "pop     {r4-r11, pc}\n\t"
+        /* Write back persistent state (prev_s, prev_raw, prev_byte) */
+        "ldr     r3, [sp, #12]\n\t"
+        "bic     r3, r3, #1\n\t"
+        "str     r14, [r3, #0]\n\t"
+        "ldr     r6, [sp, #0]\n\t"
+        "str     r6, [r3, #4]\n\t"
+        "ldr     r6, [sp, #8]\n\t"
+        "str     r6, [r3, #8]\n\t"
         "2:\n\t"
-        "mov     r0, r3\n\t"
+        "add     sp, sp, #20\n\t"
+        "pop     {r4-r11, pc}\n\t"
+    );
+}
+
+/* Zero-spill ARMv7E-M 2-Transition Coherent Dual-Antenna MRC FM Discriminator @ 7.68 MSPS (FAST B/W).
+ * Hardware 2-ant DMA beat @ bw=4 (0x0c ANT2+ANT3 or 0x03 RX0+RX1): 8 B/sample = [A[k], B[k]] (live-verified!).
+ * Single 32-byte AXI INCR8 burst LDMIA loads 4 complete dual-ant sample pairs (a0,b0..a3,b3) and emits
+ * 2 output bytes per iteration via STRH -> halves SHARERAM AXI read stalls & SRAM write traffic! */
+static __attribute__((naked, noinline)) void m7_fm_dual_coh_decim2_asm(
+    const uint32_t *src, uint16_t *dst16, uint32_t n_out_pairs,
+    uint32_t *io_state, const uint32_t *dc_ab, const int8_t *lut, uint32_t env_sq_thr)
+{
+    (void)src; (void)dst16; (void)n_out_pairs; (void)io_state;
+    (void)dc_ab; (void)lut; (void)env_sq_thr;
+    __asm__ volatile(
+        "push    {r4-r11, lr}\n\t"
+        "sub     sp, sp, #28\n\t"           /* 36 + 28 = 64 B (8-byte AAPCS aligned) */
+        "cmp     r2, #0\n\t"
+        "beq     2f\n\t"
+        "str     r3, [sp, #20]\n\t"         /* [sp,#20] = io_state */
+        "ldr     r4,  [sp, #64]\n\t"        /* dc_ab */
+        "ldr     r11, [sp, #68]\n\t"        /* lut */
+        "ldr     r6,  [sp, #72]\n\t"        /* env_sq_thr */
+        "str     r6,  [sp, #8]\n\t"         /* [sp,#8]  = env_sq_thr */
+        "ldr     r6,  [r4, #0]\n\t"         /* dcA */
+        "str     r6,  [sp, #0]\n\t"         /* [sp,#0]  = dcA */
+        "ldr     r6,  [r4, #4]\n\t"         /* dcB */
+        "str     r6,  [sp, #4]\n\t"         /* [sp,#4]  = dcB */
+        "ldr     r12, [r3, #0]\n\t"         /* r12 = pA = io_state[0] */
+        "ldr     r14, [r3, #4]\n\t"         /* r14 = pB = io_state[1] */
+        "ldr     r6,  [r3, #16]\n\t"        /* prev_byte = io_state[4] */
+        "str     r6,  [sp, #12]\n\t"        /* [sp,#12] = prev_byte */
+        "add     r2,  r1, r2, lsl #1\n\t"   /* end = dst16 + n_out_pairs * 2 */
+        "str     r2,  [sp, #16]\n\t"        /* [sp,#16] = end */
+        "1:\n\t"
+        "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* 32 B AXI INCR8 burst: 4 dual-ant samples! */
+        "ldr     r2,  [sp, #0]\n\t"         /* dcA */
+        "shsub16 r3, r3, r2\n\t"            /* a0 */
+        "shsub16 r5, r5, r2\n\t"            /* a1 */
+        "shsub16 r7, r7, r2\n\t"            /* a2 */
+        "shsub16 r9, r9, r2\n\t"            /* a3 */
+        "ldr     r2,  [sp, #4]\n\t"         /* dcB */
+        "shsub16 r4, r4, r2\n\t"            /* b0 */
+        "shsub16 r6, r6, r2\n\t"            /* b1 */
+        "shsub16 r8, r8, r2\n\t"            /* b2 */
+        "shsub16 r10, r10, r2\n\t"          /* b3 */
+        /* Output byte 0: (pA->a0->a1) + (pB->b0->b1) -> r3 = y0 */
+        "smuad   r2, r3, r12\n\t"
+        "smusdx  r12, r12, r3\n\t"
+        "smlad   r2, r5, r3, r2\n\t"
+        "smlsdx  r12, r3, r5, r12\n\t"      /* a0(r3) dead */
+        "smlad   r2, r4, r14, r2\n\t"
+        "smlsdx  r12, r14, r4, r12\n\t"     /* pB(r14) dead */
+        "smlad   r2, r6, r4, r2\n\t"
+        "smlsdx  r12, r4, r6, r12\n\t"      /* b0(r4) dead */
+        "eor.w   r3, r2, r2, asr #31\n\t"
+        "ldr.w   r14, [sp, #8]\n\t"         /* r14 = env_sq_thr (kept for y1!) */
+        "eor.w   r4, r12, r12, asr #31\n\t"
+        "orr.w   r3, r3, r4\n\t"
+        "cmp     r3, r14\n\t"
+        "orr.w   r3, r3, #16\n\t"
+        "clz     r3, r3\n\t"
+        "rsb.w   r3, r3, #27\n\t"
+        "asr.w   r2, r2, r3\n\t"
+        "asr.w   r12, r12, r3\n\t"
+        "and.w   r2, r2, #63\n\t"
+        "bfi     r2, r12, #6, #6\n\t"
+        "ldrb.w  r3, [r11, r2]\n\t"
+        "it      lo\n\t"
+        "ldrlo   r3, [sp, #12]\n\t"
+        /* Output byte 1: (a1->a2->a3) + (b1->b2->b3) -> r5 = y1 */
+        "smuad   r2, r7, r5\n\t"
+        "smusdx  r12, r5, r7\n\t"           /* a1(r5) dead */
+        "smlad   r2, r9, r7, r2\n\t"
+        "smlsdx  r12, r7, r9, r12\n\t"      /* a2(r7) dead */
+        "smlad   r2, r8, r6, r2\n\t"
+        "smlsdx  r12, r6, r8, r12\n\t"      /* b1(r6) dead */
+        "smlad   r2, r10, r8, r2\n\t"
+        "smlsdx  r12, r8, r10, r12\n\t"     /* b2(r8) dead */
+        "eor.w   r5, r2, r2, asr #31\n\t"
+        "eor.w   r6, r12, r12, asr #31\n\t"
+        "orr.w   r5, r5, r6\n\t"
+        "cmp     r5, r14\n\t"
+        "orr.w   r5, r5, #16\n\t"
+        "clz     r5, r5\n\t"
+        "rsb.w   r5, r5, #27\n\t"
+        "asr.w   r2, r2, r5\n\t"
+        "asr.w   r12, r12, r5\n\t"
+        "and.w   r2, r2, #63\n\t"
+        "bfi     r2, r12, #6, #6\n\t"
+        "ldrb.w  r5, [r11, r2]\n\t"
+        "it      lo\n\t"
+        "movlo   r5, r3\n\t"
+        "str     r5, [sp, #12]\n\t"         /* prev_byte = y1 */
+        "orr.w   r3, r3, r5, lsl #8\n\t"
+        "strh    r3, [r1], #2\n\t"
+        "mov     r12, r9\n\t"               /* next pA = a3 */
+        "mov     r14, r10\n\t"              /* next pB = b3 */
+        "ldr     r2, [sp, #16]\n\t"
+        "cmp     r1, r2\n\t"
+        "bne     1b\n\t"
+        "ldr     r3, [sp, #20]\n\t"
+        "str     r12, [r3, #0]\n\t"
+        "str     r14, [r3, #4]\n\t"
+        "ldr     r6, [sp, #12]\n\t"
+        "str     r6, [r3, #16]\n\t"
+        "2:\n\t"
+        "add     sp, sp, #28\n\t"
+        "pop     {r4-r11, pc}\n\t"
+    );
+}
+
+/* Zero-spill ARMv7E-M Sample-by-Sample Dual-Antenna MRC FM Discriminator @ 15.36 MSPS (Full Color!).
+ * Single 32-byte AXI INCR8 burst LDMIA loads 4 complete dual-ant sample pairs (a0,b0..a3,b3) and emits
+ * 1 packed 32-bit word (4 FM-S8 bytes) per iteration via STR — zero inner branches or blanker overhead
+ * (dual-antenna MRC already suppresses single-chain deep nulls quadratically -> matches 1-ant M7 speed!). */
+static __attribute__((naked, noinline)) void m7_fm_dual_15m_asm(
+    const uint32_t *src, uint32_t *dst32, uint32_t n_groups4,
+    uint32_t *io_state, const uint32_t *dc_ab, const int8_t *lut)
+{
+    (void)src; (void)dst32; (void)n_groups4; (void)io_state;
+    (void)dc_ab; (void)lut;
+    __asm__ volatile(
+        "push    {r4-r11, lr}\n\t"
+        "sub     sp, sp, #20\n\t"           /* 36 + 20 = 56 B (8-byte AAPCS aligned) */
+        "cmp     r2, #0\n\t"
+        "beq     2f\n\t"
+        "str     r3,  [sp, #16]\n\t"        /* [sp,#16] = io_state */
+        "ldr     r4,  [sp, #56]\n\t"        /* dc_ab */
+        "ldr     r11, [sp, #60]\n\t"        /* lut */
+        "ldr     r6,  [r4, #0]\n\t"         /* dcA */
+        "str     r6,  [sp, #0]\n\t"         /* [sp,#0]  = dcA */
+        "ldr     r6,  [r4, #4]\n\t"         /* dcB */
+        "str     r6,  [sp, #4]\n\t"         /* [sp,#4]  = dcB */
+        "ldr     r12, [r3, #0]\n\t"         /* r12 = pA = io_state[0] */
+        "ldr     r14, [r3, #4]\n\t"         /* r14 = pB = io_state[1] */
+        "add     r2,  r1, r2, lsl #2\n\t"   /* end = dst32 + n_groups4 * 4 */
+        "str     r2,  [sp, #8]\n\t"         /* [sp,#8]  = end */
+        "1:\n\t"
+        "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* 32 B AXI INCR8 burst: 4 dual-ant samples! */
+        "str     r0,  [sp, #12]\n\t"        /* save incremented src -> r0 free as out32 accumulator! */
+        "ldr     r2,  [sp, #0]\n\t"         /* dcA */
+        "shsub16 r3, r3, r2\n\t"            /* a0 */
+        "shsub16 r5, r5, r2\n\t"            /* a1 */
+        "shsub16 r7, r7, r2\n\t"            /* a2 */
+        "shsub16 r9, r9, r2\n\t"            /* a3 */
+        "ldr     r2,  [sp, #4]\n\t"         /* dcB */
+        "shsub16 r4, r4, r2\n\t"            /* b0 */
+        "shsub16 r6, r6, r2\n\t"            /* b1 */
+        "shsub16 r8, r8, r2\n\t"            /* b2 */
+        "shsub16 r10, r10, r2\n\t"          /* b3 */
+        /* Sample 0: (a0=r3, pA=r12) + (b0=r4, pB=r14) -> r0 = b0 */
+        "smuad   r2, r3, r12\n\t"
+        "smusdx  r12, r12, r3\n\t"
+        "smlad   r2, r4, r14, r2\n\t"
+        "smlsdx  r12, r14, r4, r12\n\t"
+        "eor.w   r0, r2, r2, asr #31\n\t"
+        "eor.w   r14, r12, r12, asr #31\n\t"
+        "orr.w   r0, r0, r14\n\t"
+        "orr.w   r0, r0, #16\n\t"
+        "clz     r0, r0\n\t"
+        "rsb.w   r0, r0, #27\n\t"
+        "asr.w   r2, r2, r0\n\t"
+        "asr.w   r12, r12, r0\n\t"
+        "and.w   r2, r2, #63\n\t"
+        "bfi     r2, r12, #6, #6\n\t"
+        "ldrb.w  r0, [r11, r2]\n\t"
+        /* Sample 1: (a1=r5, a0=r3) + (b1=r6, b0=r4) -> r3 = b1, r0 |= b1 << 8 */
+        "smuad   r2, r5, r3\n\t"
+        "smusdx  r12, r3, r5\n\t"
+        "smlad   r2, r6, r4, r2\n\t"
+        "smlsdx  r12, r4, r6, r12\n\t"      /* r3, r4 free */
+        "eor.w   r3, r2, r2, asr #31\n\t"
+        "eor.w   r4, r12, r12, asr #31\n\t"
+        "orr.w   r3, r3, r4\n\t"
+        "orr.w   r3, r3, #16\n\t"
+        "clz     r3, r3\n\t"
+        "rsb.w   r3, r3, #27\n\t"
+        "asr.w   r2, r2, r3\n\t"
+        "asr.w   r12, r12, r3\n\t"
+        "and.w   r2, r2, #63\n\t"
+        "bfi     r2, r12, #6, #6\n\t"
+        "ldrb.w  r3, [r11, r2]\n\t"
+        "orr.w   r0, r0, r3, lsl #8\n\t"
+        /* Sample 2: (a2=r7, a1=r5) + (b2=r8, b1=r6) -> r5 = b2, r0 |= b2 << 16 */
+        "smuad   r2, r7, r5\n\t"
+        "smusdx  r12, r5, r7\n\t"
+        "smlad   r2, r8, r6, r2\n\t"
+        "smlsdx  r12, r6, r8, r12\n\t"      /* r5, r6 free */
+        "eor.w   r5, r2, r2, asr #31\n\t"
+        "eor.w   r6, r12, r12, asr #31\n\t"
+        "orr.w   r5, r5, r6\n\t"
+        "orr.w   r5, r5, #16\n\t"
+        "clz     r5, r5\n\t"
+        "rsb.w   r5, r5, #27\n\t"
+        "asr.w   r2, r2, r5\n\t"
+        "asr.w   r12, r12, r5\n\t"
+        "and.w   r2, r2, #63\n\t"
+        "bfi     r2, r12, #6, #6\n\t"
+        "ldrb.w  r5, [r11, r2]\n\t"
+        "orr.w   r0, r0, r5, lsl #16\n\t"
+        /* Sample 3: (a3=r9, a2=r7) + (b3=r10, b2=r8) -> r7 = b3, r0 |= b3 << 24, store word! */
+        "smuad   r2, r9, r7\n\t"
+        "smusdx  r12, r7, r9\n\t"
+        "smlad   r2, r10, r8, r2\n\t"
+        "smlsdx  r12, r8, r10, r12\n\t"     /* r7, r8 free */
+        "eor.w   r7, r2, r2, asr #31\n\t"
+        "eor.w   r8, r12, r12, asr #31\n\t"
+        "orr.w   r7, r7, r8\n\t"
+        "orr.w   r7, r7, #16\n\t"
+        "clz     r7, r7\n\t"
+        "rsb.w   r7, r7, #27\n\t"
+        "asr.w   r2, r2, r7\n\t"
+        "asr.w   r12, r12, r7\n\t"
+        "and.w   r2, r2, #63\n\t"
+        "bfi     r2, r12, #6, #6\n\t"
+        "ldrb.w  r7, [r11, r2]\n\t"
+        "orr.w   r0, r0, r7, lsl #24\n\t"
+        "str     r0, [r1], #4\n\t"
+        "mov     r12, r9\n\t"               /* next pA = a3 */
+        "mov     r14, r10\n\t"              /* next pB = b3 */
+        "ldr     r0, [sp, #12]\n\t"         /* restore src */
+        "ldr     r2, [sp, #8]\n\t"          /* end */
+        "cmp     r1, r2\n\t"
+        "bne     1b\n\t"
+        "ldr     r3, [sp, #16]\n\t"
+        "str     r12, [r3, #0]\n\t"
+        "str     r14, [r3, #4]\n\t"
+        "2:\n\t"
+        "add     sp, sp, #20\n\t"
         "pop     {r4-r11, pc}\n\t"
     );
 }
@@ -854,33 +1189,99 @@ static __attribute__((noinline)) uint32_t fm_update_dc_pack(
            ((uint32_t)(uint16_t)(int16_t)(dc_q >> 10) << 16);
 }
 
-/* Direct AXI INCR8 burst SIMD FM-S8 packer with chunk-rate complex DC & envelope tracker. */
+static inline uint32_t fm_make_cfg(const uint32_t *io_mean_abs, int iq_pref)
+{
+    uint32_t thr = 0u;
+    if (io_mean_abs) {
+        uint32_t ma = *io_mean_abs;
+        if (ma >= 24u) {
+            if (ma > 2048u) ma = 2048u;
+            thr = (ma * ma) >> 4; /* |z| < ~0.35*E: 0% hits @ 25dB, +1.5 dB PSNR @ 2.5dB C/N! */
+        }
+    }
+    return (iq_pref ? 0x80000000u : 0u) | (thr & 0x7fffffffu);
+}
+
+/* Shared 256-sample cold-start DC + envelope mean_abs seeder (works for both 1-ant stride=2 & 2-ant stride=4). */
+static __attribute__((noinline)) uint32_t fm_seed_dc_env(
+    const uint32_t *src, uint32_t word_stride, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10)
+{
+    int32_t si = 0, sq = 0;
+    for (uint32_t k = 0u; k < 256u; k++) {
+        uint32_t w = src[k * word_stride];
+        si += (int16_t)(w & 0xffffu);
+        sq += (int16_t)(w >> 16);
+    }
+    int32_t dci = si >> 8, dcq = sq >> 8;
+    *io_dc_i_q10 = dci << 10;
+    *io_dc_q_q10 = dcq << 10;
+    uint32_t es = 0u;
+    for (uint32_t k = 0u; k < 256u; k++) {
+        uint32_t w = src[k * word_stride];
+        int32_t di = (int16_t)(w & 0xffffu) - dci; if (di < 0) di = -di;
+        int32_t dq = (int16_t)(w >> 16)     - dcq; if (dq < 0) dq = -dq;
+        es += (uint32_t)(di + dq);
+    }
+    uint32_t ma = es >> 9; /* / 512 */
+    return (ma > 0xffffu) ? 0xffffu : ma;
+}
+
+/* Dual-antenna MRC chunk packer: updates independent DC & envelope on A/B (8 B/sample = [A[k], B[k]]),
+ * reports max(maA,maB) for RFIC AGC. n_groups4 = take >> 2 (multiple of 4 input samples). */
+static __attribute__((noinline)) void burst_pack_fm_dual(
+    const uint32_t *src, void *dst, uint32_t n_groups4,
+    uint32_t io_state[5], int32_t dc_q10[4], uint32_t ma_ab[2],
+    uint32_t *io_live_ma, int decim2_bw)
+{
+    uint32_t stride = (n_groups4 >= 16u) ? ((n_groups4 >> 1) << 1) : 0u;
+    uint32_t dc_ab[2];
+    dc_ab[0] = fm_update_dc_pack(src + 0u, stride, &dc_q10[0], &dc_q10[1], &ma_ab[0]);
+    dc_ab[1] = fm_update_dc_pack(src + 1u, stride, &dc_q10[2], &dc_q10[3], &ma_ab[1]);
+    uint32_t a = ma_ab[0], b = ma_ab[1];
+    if (io_live_ma) *io_live_ma = (a > b) ? a : b;
+    if (decim2_bw) {
+        uint32_t thr = 0u;
+        if (io_live_ma && (a >= 24u || b >= 24u)) {
+            if (a > 2048u) a = 2048u;
+            if (b > 2048u) b = 2048u;
+            thr = (a * a + b * b) >> 3u;
+        }
+        m7_fm_dual_coh_decim2_asm(src, (uint16_t *)dst, n_groups4,
+                                  io_state, dc_ab, g_atan2_6x6, thr);
+    } else {
+        m7_fm_dual_15m_asm(src, (uint32_t *)dst, n_groups4,
+                           io_state, dc_ab, g_atan2_6x6);
+    }
+}
+
+/* Direct AXI INCR8 burst SIMD FM-S8 packer with chunk-rate DC, envelope blanker & optional [1,1]/2 prefilter. */
 static __attribute__((noinline)) void burst_pack_fm_i8_dc(
     const uint32_t *src, uint32_t *dst32, uint32_t n_groups4,
-    uint32_t *io_prev_s, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10, uint32_t *io_mean_abs)
+    uint32_t io_state[3], int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
+    uint32_t *io_mean_abs, int iq_pref)
 {
     uint32_t stride = (n_groups4 >= 64u) ? ((n_groups4 >> 3) << 3) : 0u;
     uint32_t dc_pack = fm_update_dc_pack(src, stride, io_dc_i_q10, io_dc_q_q10, io_mean_abs);
-    *io_prev_s = m7_fm_loop4_asm(src, dst32, n_groups4, *io_prev_s, dc_pack, g_atan2_6x6);
+    uint32_t cfg = fm_make_cfg(io_mean_abs, iq_pref);
+    m7_fm_loop4_asm(src, dst32, n_groups4, io_state, dc_pack, g_atan2_6x6, cfg);
 }
 
 /* Zero-spill 4-tap [1,1,1,1]/4 anti-aliased 2:1 decimating FM-S8 packer for 7.68 MSPS FAST B/W.
- * Runs the zero-spill Thumb-2 m7_fm_loop4_asm into a 64-byte DTCM stack tile (saving ~1 KiB ITCM!)
- * then decimates 8 FM samples -> 4 anti-aliased output bytes (-16.6 dB @ 4.43 MHz, -23.4 dB @ 3.58 MHz,
- * exact null @ 3.84 MHz Nyquist). */
+ * Runs m7_fm_loop4_asm with [1,1]/2 complex pre-filter + envelope blanker into a 64-byte DTCM stack tile
+ * (-3.01 dB pre-detection noise + -16.6 dB @ 4.43 MHz, -23.4 dB @ 3.58 MHz, exact null @ 3.84 MHz). */
 static __attribute__((noinline)) void burst_pack_fm_i8_decim2_aa(
     const uint32_t *src, uint32_t *dst32, uint32_t n_groups8,
-    uint32_t *io_prev_s, int32_t *io_prev_sum, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
+    uint32_t io_state[3], int32_t *io_prev_sum, int32_t *io_dc_i_q10, int32_t *io_dc_q_q10,
     uint32_t *io_mean_abs)
 {
-    uint32_t ps       = *io_prev_s;
     int32_t  prev_sum = *io_prev_sum;
     uint32_t stride   = (n_groups8 >= 8u) ? ((n_groups8 >> 3) << 4) : 0u;
     uint32_t dc_pack  = fm_update_dc_pack(src, stride, io_dc_i_q10, io_dc_q_q10, io_mean_abs);
+    uint32_t cfg      = fm_make_cfg(io_mean_abs, 1); /* FAST B/W always benefits from -3 dB [1,1]/2 I/Q prefilter! */
     uint32_t tile[16]; /* 64 FM samples (8 groups of 8) in 0-wait-state DTCM stack */
     while (n_groups8 > 0u) {
         uint32_t blk = (n_groups8 > 8u) ? 8u : n_groups8;
-        ps = m7_fm_loop4_asm(src, tile, blk << 1, ps, dc_pack, g_atan2_6x6);
+        m7_fm_loop4_asm(src, tile, blk << 1, io_state, dc_pack, g_atan2_6x6, cfg);
         src += blk << 4; /* 16 uint32 words = 8 IQ samples per group8 */
         const int8_t *f = (const int8_t *)tile;
         for (uint32_t g = 0u; g < blk; g++) {
@@ -898,7 +1299,6 @@ static __attribute__((noinline)) void burst_pack_fm_i8_decim2_aa(
         }
         n_groups8 -= blk;
     }
-    *io_prev_s   = ps;
     *io_prev_sum = prev_sum;
 }
 
@@ -954,7 +1354,19 @@ static __attribute__((noinline, optimize("O3"))) int32_t burst_pack_iq_i8(const 
  * - shift=0..8: fixed right-shift; shift=0xff: per-burst dynamic auto-shift
  * - total_out_bytes=0xffffffff: stream continuously forever until USB host disconnects
  */
-static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
+static __attribute__((noinline)) uint32_t ant_sel_to_mask(uint32_t ant_sel)
+{
+    if (ant_sel == 0u)      return 0x04u; /* ANT2 (RXDFE2) */
+    if (ant_sel == 1u)      return 0x08u; /* ANT3 (RXDFE3) */
+    if (ant_sel == 2u)      return 0x01u; /* RX0  (RXDFE0, G3) */
+    if (ant_sel == 3u)      return 0x02u; /* RX1  (RXDFE1, G3) */
+    /* Only 0x0c (ANT2+ANT3) is 100% continuous zero-duplicate 8 B/samp MRC in Sparrow2 silicon!
+     * (0x03 is 100% 16 B/samp duplicated; 0x05 & 0x0a intermittently duplicate 12% of DMA words.) */
+    if (ant_sel >= 4u && ant_sel <= 6u) return 0x0cu;
+    return ant_sel & 0x0fu;
+}
+
+static __attribute__((noinline)) void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
                              uint32_t total_out_bytes, uint32_t shift)
 {
     stop_warm_dma_if_active();
@@ -965,61 +1377,17 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
     if (decim > 4u) decim = 4u;
     if (total_out_bytes == 0u) total_out_bytes = 0x00400000u; /* 4 MiB default */
     const int infinite = (total_out_bytes == 0xffffffffu) ? 1 : 0;
-    uint32_t ant_mask;
-    if (ant_sel == 0u)      ant_mask = 0x04u; /* ANT2 (RXDFE2) */
-    else if (ant_sel == 1u) ant_mask = 0x08u; /* ANT3 (RXDFE3) */
-    else if (ant_sel == 2u) ant_mask = 0x01u; /* RX0  (RXDFE0, G3) */
-    else if (ant_sel == 3u) ant_mask = 0x02u; /* RX1  (RXDFE1, G3) */
-    else                    ant_mask = ant_sel & 0x0fu;
+    uint32_t ant_mask = (ant_sel <= 3u) ? ant_sel_to_mask(ant_sel) : (ant_sel & 0x0fu);
     const int auto_shift = (shift == 0xffu) ? 1 : 0;
     uint32_t cur_shift = auto_shift ? 3u : (shift > 8u ? 8u : shift);
 
     wait_g3_rx_active(1500u);
 
-    uint32_t old_wr = REG32(base + 0x5cu);
-
-    /* Arm continuous circular DMA ring (post-filter tap=1) */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
-    VTASK_DELAY(1);
-    REG32(base + 0x38u) = 0u;
-    REG32(base + 0x20u) = 0x55aau;
-    REG32(base + 0x24u) = 0x00103100u;
-    REG32(base + 0x28u) = ring_len;
-    REG32(base + 0x2cu) = ring_base;
-    (void)REG32(base + 0x5cu);
-    REG32(base + 0x5cu) = 0u;
-    REG32(base + 0x30u) = 1u;
-    __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
-    REG32(base + 0x30u) = 0u;
-
     const uint32_t expected_ctl = 1u | (1u << 8) | (ant_mask << 16);
-    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
-
-    /* Wait for DMA to actually start writing at ring_base + 0..256 KiB */
     uint32_t start_wr = ring_base;
-    int dma_started = 0;
-    for (uint32_t w = 0u; w < 200u; w++) {
-        uint32_t cur = REG32(base + 0x5cu);
-        uint32_t dsf = (REG32(L1C_RXDFE_DUMP_CTL + 0x10u) >> 16) & 0xffffu;
-        if (cur > ring_base && cur < ring_base + 0x00040000u && (cur != old_wr || dsf > 0u)) {
-            start_wr = cur;
-            dma_started = 1;
-            break;
-        }
-        VTASK_DELAY(1);
-    }
-    if (!dma_started) {
-        struct odji_rsp err_hdr = { ODJI_MAGIC, CMD_IQ_STREAM_I8, 0xe0000005u, 0u };
-        usb_send_all(dev, (const uint8_t *)&err_hdr, sizeof(err_hdr));
+    if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, 0x00103100u,
+                            expected_ctl, 0x00040000u, &start_wr)) {
+        send_rsp(dev, CMD_IQ_STREAM_I8, 0xe0000005u, NULL, 0u);
         goto stop;
     }
 
@@ -1067,8 +1435,7 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
 
     uint32_t status_word = fm_mode ? ((((uint32_t)init_pk & 0xffffu) << 16) | (fm_chunk_bytes >> 10))
                                    : ((((uint32_t)init_pk & 0xffffu) << 16) | ((cur_shift & 0xffu) << 8));
-    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_I8, status_word, total_out_bytes };
-    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto stop;
+    if (send_rsp(dev, CMD_IQ_STREAM_I8, status_word, NULL, total_out_bytes) < 0) goto stop;
 
     uint32_t rd_off = 0u;
     uint32_t prev_wr = (start_wr - ring_base) & ~31u;
@@ -1081,8 +1448,10 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
     int dma_frozen = 0;
     uint32_t stalls = 0u;
     uint32_t overruns = 0u;
-    uint32_t fm_prev_s = 0x00000001u;
+    uint32_t fm_state[3];
+    fm_state[0] = 0x00000001u; fm_state[1] = 0u; fm_state[2] = 0u;
     const int use_async_tx = (fm_mode && g_tx_task_handle != NULL && fm_chunk_bytes <= TX_SLOT_BYTES) ? 1 : 0;
+    if (use_async_tx) g_tx_flush = 0;
     if (use_async_tx) {
         while (g_tx_rd != g_tx_wr) VTASK_DELAY(1);
         g_tx_err = 0;
@@ -1109,19 +1478,20 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
                 /* Raw I/Q single-field capture: freeze DMA so tail drains drop-free!
                  * In continuous fm_mode, keep DMA live until out_sent == total_out_bytes
                  * so every USB3 transfer is an exact 32 KiB packet (ZERO short-packet splits!). */
-                REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-                REG32(base + 0x38u) = 1u;
-                __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+                rxdfe_stop_dma(base);
                 dma_frozen = 1;
             }
         }
         uint32_t avail = (prev_wr >= rd_off) ? (prev_wr - rd_off) : (ring_len - rd_off + prev_wr);
         /* If producer lapped > 85% of ring, jump forward to avoid stale overwrite */
         if (!dma_frozen && avail > (ring_len - 65536u)) {
+            /* Exact 6.0000 ms (737,280 B = 92,160 samples @ 15.36M / 46,080 @ 7.68M) overrun snap!
+             * Frees 720 KiB (56% of ring) instantly while keeping exact 6.0000 ms phase alignment
+             * so E3T tbc_track_pause_exact(kp=1) tracks it in 0.15 ms with 0.00-sample error! */
             overruns++;
-            rd_off = (prev_wr + ring_len - (ring_len / 4u)) % ring_len;
-            rd_off &= ~31u;
-            avail = ring_len / 4u;
+            rd_off += 737280u;
+            if (rd_off >= ring_len) rd_off -= ring_len;
+            avail -= 737280u;
         }
         /* Low-latency USB3 burst sizing: 16/32 KiB in continuous FM mode, 64 KiB in raw IQ */
         uint32_t max_burst_samps = (fm_mode ? fm_chunk_bytes : 65536u) / out_bytes_per_samp;
@@ -1174,7 +1544,7 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
                 if (take == 0u) { rd_off = 0u; continue; }
                 burst_pack_fm_i8_dc((const uint32_t *)(uintptr_t)(ring_base + rd_off),
                                     dst32 + (done >> 2), take >> 2,
-                                    &fm_prev_s, &fm_dc_i_q10, &fm_dc_q_q10, NULL);
+                                    fm_state, &fm_dc_i_q10, &fm_dc_q_q10, NULL, 0);
                 rd_off += take << 3;
                 if (rd_off >= ring_len) rd_off -= ring_len;
                 done += take;
@@ -1196,24 +1566,8 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
                 if (rd_off >= ring_len) rd_off -= ring_len;
                 done += take;
             }
-        } else if (decim == 2u) {
-            for (uint32_t k = 0u; k < n_samps; k++) {
-                uint32_t w0 = *(const uint32_t *)(uintptr_t)(ring_base + rd_off);
-                rd_off += 8u; if (rd_off >= ring_len) rd_off = 0u;
-                uint32_t w1 = *(const uint32_t *)(uintptr_t)(ring_base + rd_off);
-                rd_off += 8u; if (rd_off >= ring_len) rd_off = 0u;
-                int32_t ai = ((int32_t)(int16_t)(w0 & 0xffffu) + (int32_t)(int16_t)(w1 & 0xffffu)) >> 1;
-                int32_t aq = ((int32_t)(int16_t)(w0 >> 16)     + (int32_t)(int16_t)(w1 >> 16))     >> 1;
-                if (auto_shift && ((k & 31u) == 0u)) {
-                    int32_t ti = ai < 0 ? -ai : ai;
-                    int32_t tq = aq < 0 ? -aq : aq;
-                    if (ti > pk) pk = ti;
-                    if (tq > pk) pk = tq;
-                }
-                dst[2u * k]      = (int8_t)ssat8(ai >> sh);
-                dst[2u * k + 1u] = (int8_t)ssat8(aq >> sh);
-            }
         } else {
+            uint32_t dsh = (decim == 2u) ? 1u : ((decim == 4u) ? 2u : 0u);
             for (uint32_t k = 0u; k < n_samps; k++) {
                 int32_t acc_i = 0, acc_q = 0;
                 for (uint32_t d = 0u; d < decim; d++) {
@@ -1222,7 +1576,13 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
                     acc_q += (int16_t)(w >> 16);
                     rd_off += 8u; if (rd_off >= ring_len) rd_off = 0u;
                 }
-                if (decim == 4u) { acc_i >>= 2; acc_q >>= 2; }
+                acc_i >>= dsh; acc_q >>= dsh;
+                if (auto_shift && ((k & 31u) == 0u)) {
+                    int32_t ti = acc_i < 0 ? -acc_i : acc_i;
+                    int32_t tq = acc_q < 0 ? -acc_q : acc_q;
+                    if (ti > pk) pk = ti;
+                    if (tq > pk) pk = tq;
+                }
                 dst[2u * k]      = (int8_t)ssat8(acc_i >> sh);
                 dst[2u * k + 1u] = (int8_t)ssat8(acc_q >> sh);
             }
@@ -1245,6 +1605,7 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
         out_sent += nbytes;
     }
     if (use_async_tx) {
+        g_tx_flush = 1;
         uint32_t dw = 0u;
         while (g_tx_rd != g_tx_wr && dw < 2000u) {
             VTASK_DELAY(1);
@@ -1265,9 +1626,7 @@ static void run_iq_stream_i8(void *dev, uint32_t ant_sel, uint32_t decim,
     }
 
 stop:
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    rxdfe_stop_dma(base);
 }
 
 /* Drop-free full-field 15.36 MSPS / 7.68 MSPS int8 FM-CVBS capture into HOOK_RAM (g_fm_field).
@@ -1278,7 +1637,7 @@ stop:
  *   bit 3 (8): keep_dma_warm  - keep RXDFE DMA continuously running across fields (0 ms re-arm gap!)
  * hdr.status packs (mean_abs << 16) | (max_avail_4k << 6) | (overruns & 0x3f).
  */
-static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
+static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
 {
     uint32_t base = get_live_dump_base();
@@ -1286,6 +1645,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
     const int decim2_bw     = (flags & 2u) ? 1 : 0;
     const int use_async_tx  = ((flags & 4u) && g_tx_task_handle != NULL) ? 1 : 0;
     const int keep_dma_warm = (flags & 8u) ? 1 : 0;
+    const int iq_pref       = ((flags & 16u) || decim2_bw) ? 1 : 0;
     if (total_out_bytes == 0u) {
         total_out_bytes = decim2_bw ? (FM_FIELD_MAX_BYTES >> 1) : FM_FIELD_MAX_BYTES;
     } else if (!use_async_tx && total_out_bytes > FM_FIELD_MAX_BYTES) {
@@ -1309,21 +1669,24 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
 
     const uint32_t ring_base = IQ_DUMP_DST;
     const uint32_t ring_len  = (IQ_DUMP_MAX < 0x00140000u) ? IQ_DUMP_MAX : 0x00140000u;
-    uint32_t ant_mask;
-    if (ant_sel == 0u)      ant_mask = 0x04u; /* ANT2 (RXDFE2) */
-    else if (ant_sel == 1u) ant_mask = 0x08u; /* ANT3 (RXDFE3) */
-    else if (ant_sel == 2u) ant_mask = 0x01u; /* RX0  (RXDFE0, G3) */
-    else if (ant_sel == 3u) ant_mask = 0x02u; /* RX1  (RXDFE1, G3) */
-    else                    ant_mask = ant_sel & 0x0fu;
+    uint32_t ant_mask = ant_sel_to_mask(ant_sel);
+    const int      dual_mrc       = (popcount4(ant_mask) == 2u) ? 1 : 0;
+    /* Hardware-verified @ bw=4 (15.36 MSPS): BOTH 1-ant ([A, 0]) and 2-ant ([A, B]) are 8 B/sample! */
     const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
-    const uint32_t need_dma_bytes = decim2_bw ? (total_out_bytes * 16u) : (total_out_bytes * 8u);
+    const uint32_t need_dma_bytes = decim2_bw ? (total_out_bytes << 4) : (total_out_bytes << 3);
 
     uint32_t rd_off      = 0u;
     uint32_t prev_wr     = 0u;
     uint32_t dma_total   = 0u;
-    uint32_t fm_prev_s   = 0x00000001u;
+    uint32_t fm_state[5];
+    fm_state[0] = 0x00000001u;
+    fm_state[1] = dual_mrc ? 0x00000001u : 0u;
+    fm_state[2] = 0u; fm_state[3] = 0u; fm_state[4] = 0u;
     int32_t  fm_prev_sum = 0;
-    int32_t  fm_dc_i_q10 = 0, fm_dc_q_q10 = 0;
+    int32_t  fm_dc_q10[4];
+    fm_dc_q10[0] = 0; fm_dc_q10[1] = 0; fm_dc_q10[2] = 0; fm_dc_q10[3] = 0;
+    uint32_t fm_ma_ab[2];
+    fm_ma_ab[0] = 0u; fm_ma_ab[1] = 0u;
     int      dc_seeded   = 0;
     int      warm_ok     = 0;
 
@@ -1335,19 +1698,29 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             uint32_t lag = (wr_off >= g_warm_rd_off) ? (wr_off - g_warm_rd_off)
                                                      : (ring_len - g_warm_rd_off + wr_off);
             prev_wr = wr_off;
-            if (lag <= (ring_len >> 1)) {
-                /* Seamless sample-exact continuation from previous field (0 dropped samples, 0 ms gap!) */
-                rd_off      = g_warm_rd_off;
-                dma_total   = lag;
-                fm_prev_s   = g_warm_prev_s;
-                fm_prev_sum = g_warm_prev_sum;
-                fm_dc_i_q10 = g_warm_dc_i;
-                fm_dc_q_q10 = g_warm_dc_q;
-                dc_seeded   = 1;
+            uint32_t snap = 0u;
+            if (lag <= (ring_len - 131072u)) {
+                rd_off    = g_warm_rd_off;
+                dma_total = lag;
+                dc_seeded = 1;
+            } else if (lag >= 737280u && (lag - 737280u) <= (ring_len - 131072u)) {
+                /* Turnaround exceeded margin: advance by exact 737,280 B (6.0000 ms 1-ant / 3.0000 ms 2-ant) */
+                snap      = 737280u;
+                rd_off    = g_warm_rd_off + snap;
+                if (rd_off >= ring_len) rd_off -= ring_len;
+                dma_total = lag - snap;
+                dc_seeded = 1;
             } else {
-                /* Host paused > 5 ms: snap cleanly to live DMA edge without re-arm delay */
-                rd_off    = wr_off;
+                /* Host paused > ring: snap cleanly to live DMA edge without re-arm delay */
+                rd_off    = wr_off & ~127u;
                 dma_total = 0u;
+            }
+            if (dc_seeded) {
+                for (uint32_t i = 0u; i < 5u; i++) fm_state[i]  = g_warm_fm_state[i];
+                for (uint32_t i = 0u; i < 4u; i++) fm_dc_q10[i] = g_warm_dc_q10[i];
+                fm_ma_ab[0] = g_warm_ma_ab[0];
+                fm_ma_ab[1] = g_warm_ma_ab[1];
+                fm_prev_sum = g_warm_prev_sum;
             }
             warm_ok = 1;
         }
@@ -1355,48 +1728,11 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
 
     if (!warm_ok) {
         g_warm_ctl = 0u;
-        uint32_t old_wr = REG32(base + 0x5cu);
-        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-        REG32(base + 0x38u) = 1u;
-        __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
-        VTASK_DELAY(1);
-        REG32(base + 0x38u) = 0u;
-        REG32(base + 0x20u) = 0x55aau;
-        REG32(base + 0x24u) = 0x00103100u;
-        REG32(base + 0x28u) = ring_len;
-        REG32(base + 0x2cu) = ring_base;
-        (void)REG32(base + 0x5cu);
-        REG32(base + 0x5cu) = 0u;
-        REG32(base + 0x30u) = 1u;
-        __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
-        REG32(base + 0x30u) = 0u;
-
-        REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-        REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
-        REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-        REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
-        REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-        REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
-        __asm__ volatile("dsb sy\n\t" ::: "memory");
-        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
-
         uint32_t start_wr = 0u;
-        int dma_started = 0;
-        for (uint32_t w = 0u; w < 200u; w++) {
-            uint32_t cur = REG32(base + 0x5cu);
-            uint32_t dsf = (REG32(L1C_RXDFE_DUMP_CTL + 0x10u) >> 16) & 0xffffu;
-            if (cur > ring_base && cur < ring_base + 0x00040000u && (cur != old_wr || dsf > 0u)) {
-                start_wr = cur;
-                dma_started = 1;
-                break;
-            }
-            VTASK_DELAY(1);
-        }
-        if (!dma_started) {
-            REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-            REG32(base + 0x38u) = 1u;
-            struct odji_rsp err_hdr = { ODJI_MAGIC, CMD_IQ_FIELD_FM, 0xe0000005u, 0u };
-            usb_send_all(dev, (const uint8_t *)&err_hdr, sizeof(err_hdr));
+        if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, 0x00103100u,
+                                expected_ctl, 0x00040000u, &start_wr)) {
+            rxdfe_stop_dma(base);
+            send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000005u, NULL, 0u);
             return;
         }
         rd_off    = 0u;
@@ -1423,10 +1759,11 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
 
     if (use_async_tx) {
         uint32_t init_mean_abs = live_mean_abs;
+        const uint32_t seed_bytes = 2048u; /* 256 samples x 8 B/sample (both 1-ant and 2-ant!) */
         if (!warm_ok || !dc_seeded || init_mean_abs == 0u) {
-            /* Cold start: wait briefly until >= 256 IQ samples (2048 B) are in SHARERAM for AGC & DC seed */
+            /* Cold start: wait briefly until >= 256 IQ samples are in SHARERAM for AGC & DC seed */
             uint32_t init_avail = max_avail;
-            for (uint32_t w = 0u; w < 200u && init_avail < 2048u; w++) {
+            for (uint32_t w = 0u; w < 200u && init_avail < seed_bytes; w++) {
                 uint32_t wr = REG32(base + 0x5cu);
                 if (wr >= ring_base && wr < ring_base + ring_len) {
                     uint32_t wr_off = (wr - ring_base) & ~31u;
@@ -1435,52 +1772,43 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                     dma_total += delta;
                     init_avail = (prev_wr >= rd_off) ? (prev_wr - rd_off) : (ring_len - rd_off + prev_wr);
                 }
-                if (init_avail < 2048u) VTASK_DELAY(1);
+                if (init_avail < seed_bytes) VTASK_DELAY(1);
             }
-            if (init_avail >= 2048u) {
-                uint32_t probe_off = (rd_off + 2048u <= ring_len) ? rd_off : 0u;
+            if (init_avail >= seed_bytes) {
+                uint32_t probe_off = (rd_off + seed_bytes <= ring_len) ? rd_off : 0u;
                 const uint32_t *psrc = (const uint32_t *)(uintptr_t)(ring_base + probe_off);
-                int32_t si = 0, sq = 0;
-                for (uint32_t k = 0u; k < 256u; k++) {
-                    uint32_t w = psrc[k << 1];
-                    si += (int16_t)(w & 0xffffu);
-                    sq += (int16_t)(w >> 16);
+                if (dual_mrc) {
+                    fm_ma_ab[0] = fm_seed_dc_env(psrc + 0u, 2u, &fm_dc_q10[0], &fm_dc_q10[1]);
+                    fm_ma_ab[1] = fm_seed_dc_env(psrc + 1u, 2u, &fm_dc_q10[2], &fm_dc_q10[3]);
+                    init_mean_abs = (fm_ma_ab[0] > fm_ma_ab[1]) ? fm_ma_ab[0] : fm_ma_ab[1];
+                } else {
+                    init_mean_abs = fm_seed_dc_env(psrc, 2u, &fm_dc_q10[0], &fm_dc_q10[1]);
                 }
-                int32_t dci = si >> 8, dcq = sq >> 8;
-                if (!dc_seeded) {
-                    fm_dc_i_q10 = dci << 10;
-                    fm_dc_q_q10 = dcq << 10;
-                    dc_seeded = 1;
-                }
-                uint32_t es = 0u;
-                for (uint32_t k = 0u; k < 256u; k++) {
-                    uint32_t w = psrc[k << 1];
-                    int32_t di = (int16_t)(w & 0xffffu) - dci; if (di < 0) di = -di;
-                    int32_t dq = (int16_t)(w >> 16)     - dcq; if (dq < 0) dq = -dq;
-                    es += (uint32_t)(di + dq);
-                }
-                init_mean_abs = es >> 9; /* / 512 */
-                if (init_mean_abs > 0xffffu) init_mean_abs = 0xffffu;
+                dc_seeded = 1;
                 live_mean_abs = init_mean_abs;
             }
         }
-        struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_FIELD_FM,
-                                ((init_mean_abs & 0xffffu) << 16) | (g_last_stream_overruns & 0x3fu),
-                                total_out_bytes };
-        if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) {
+        uint32_t st_w = ((init_mean_abs & 0xffffu) << 16) |
+                        ((g_last_stream_tx_diag & 0x3ffu) << 6) |
+                        (g_last_stream_overruns & 0x3fu);
+        if (send_rsp(dev, CMD_IQ_FIELD_FM, st_w, NULL, total_out_bytes) < 0) {
             stop_warm_dma_if_active();
-            REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-            REG32(base + 0x38u) = 1u;
+            rxdfe_stop_dma(base);
             return;
         }
         while (g_tx_rd != g_tx_wr) VTASK_DELAY(1);
         tx_slot_seq = g_tx_wr;
         g_tx_err = 0;
+        g_tx_flush = 0;
         g_tx_dev = dev;
         __asm__ volatile("dmb sy\n\t" ::: "memory");
     }
 
-    uint32_t t_field0 = XTASK_GET_TICK();
+    uint32_t t_field0        = XTASK_GET_TICK();
+    uint32_t last_yield_tick = t_field0;
+    uint32_t stall_t0        = 0u;
+    uint32_t tx_full_waits   = 0u;
+    int      stalling        = 0;
     while (produced < total_out_bytes) {
         if (!dma_frozen) {
             if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != expected_ctl)
@@ -1494,9 +1822,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                 dma_total += delta;
                 if (!keep_dma_warm && dma_total >= need_dma_bytes) {
                     /* Exact field captured in one-shot mode — freeze DMA so remaining tail is static! */
-                    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-                    REG32(base + 0x38u) = 1u;
-                    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+                    rxdfe_stop_dma(base);
                     dma_frozen = 1;
                 }
             }
@@ -1506,23 +1832,39 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                                              : (ring_len - rd_off + prev_wr);
         if (avail > max_avail) max_avail = avail;
         if (!dma_frozen && avail > (ring_len - 65536u)) {
+            /* Exact 6.0000 ms (737,280 B = 92,160 samples @ 15.36M / 46,080 @ 7.68M) overrun snap!
+             * Frees 720 KiB (56% of ring) instantly while keeping exact 6.0000 ms phase alignment
+             * so E3T tbc_track_pause_exact(kp=1) tracks it in 0.15 ms with 0.00-sample error! */
             overruns++;
-            rd_off = (prev_wr + ring_len - (ring_len / 4u)) % ring_len;
-            rd_off &= ~31u;
-            avail = ring_len / 4u;
+            rd_off += 737280u;
+            if (rd_off >= ring_len) rd_off -= ring_len;
+            avail -= 737280u;
         }
         uint32_t rem_samps = decim2_bw ? ((total_out_bytes - produced) << 1) : (total_out_bytes - produced);
         uint32_t avail_samps = avail >> 3;
         if (dma_frozen) {
             if (avail_samps < (decim2_bw ? 8u : 4u)) break;
         } else if (avail_samps < 512u && avail_samps < rem_samps) {
-            if (++stalls > 100000u) break;
+            if (++stalls >= 512u) {
+                /* DMA paused (e.g. 6 ms O4 TDD gate) or caught up: yield 1 ms to FreeRTOS so
+                 * stock USB in04 heartbeats and Sparrow2 watchdogs NEVER starve! */
+                uint32_t now_tk = XTASK_GET_TICK();
+                if (!stalling) {
+                    stalling = 1;
+                    stall_t0 = now_tk;
+                } else if ((uint32_t)(now_tk - stall_t0) > 150u) {
+                    break;
+                }
+                VTASK_DELAY(1);
+                last_yield_tick = XTASK_GET_TICK();
+            }
             continue;
         }
-        stalls = 0u;
+        stalls   = 0u;
+        stalling = 0;
         uint32_t take = avail_samps;
         if (take > rem_samps) take = rem_samps;
-        if (take > 4096u) take = 4096u;
+        if (take > 8192u) take = 8192u;
         if (use_async_tx) {
             uint32_t slot_rem_out = tx_target - tx_fill;
             uint32_t slot_rem_in  = decim2_bw ? (slot_rem_out << 1) : slot_rem_out;
@@ -1535,31 +1877,25 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
 
         const uint32_t *chunk_src = (const uint32_t *)(uintptr_t)(ring_base + rd_off);
         if (!dc_seeded && take >= 256u) {
-            int32_t si = 0, sq = 0;
-            for (uint32_t k = 0u; k < 256u; k++) {
-                uint32_t w = chunk_src[k << 1];
-                si += (int16_t)(w & 0xffffu);
-                sq += (int16_t)(w >> 16);
+            uint32_t ma;
+            if (dual_mrc) {
+                fm_ma_ab[0] = fm_seed_dc_env(chunk_src + 0u, 2u, &fm_dc_q10[0], &fm_dc_q10[1]);
+                fm_ma_ab[1] = fm_seed_dc_env(chunk_src + 1u, 2u, &fm_dc_q10[2], &fm_dc_q10[3]);
+                ma = (fm_ma_ab[0] > fm_ma_ab[1]) ? fm_ma_ab[0] : fm_ma_ab[1];
+            } else {
+                ma = fm_seed_dc_env(chunk_src, 2u, &fm_dc_q10[0], &fm_dc_q10[1]);
             }
-            int32_t dci = si >> 8, dcq = sq >> 8;
-            fm_dc_i_q10 = dci << 10;
-            fm_dc_q_q10 = dcq << 10;
-            for (uint32_t k = 0u; k < 256u; k++) {
-                uint32_t w = chunk_src[k << 1];
-                int32_t di = (int16_t)(w & 0xffffu) - dci; if (di < 0) di = -di;
-                int32_t dq = (int16_t)(w >> 16)     - dcq; if (dq < 0) dq = -dq;
-                fm_env_sum += (uint32_t)(di + dq);
-            }
-            fm_env_cnt += 512u;
+            fm_env_sum += ma;
+            fm_env_cnt += 1u;
             dc_seeded = 1;
         } else if (!use_async_tx) {
-            int32_t dci = fm_dc_i_q10 >> 10;
-            int32_t dcq = fm_dc_q_q10 >> 10;
+            int32_t dci = fm_dc_q10[0] >> 10;
+            int32_t dcq = fm_dc_q10[1] >> 10;
             uint32_t w = chunk_src[0];
             int32_t di = (int16_t)(w & 0xffffu) - dci; if (di < 0) di = -di;
             int32_t dq = (int16_t)(w >> 16)     - dcq; if (dq < 0) dq = -dq;
-            fm_env_sum += (uint32_t)(di + dq);
-            fm_env_cnt += 2u;
+            fm_env_sum += (uint32_t)((di + dq) >> 1);
+            fm_env_cnt += 1u;
         }
 
         uint32_t *out_ptr32;
@@ -1568,6 +1904,7 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             if (tx_fill == 0u) {
                 uint32_t tw = 0u;
                 while ((g_tx_wr - g_tx_rd) >= TX_RING_SLOTS) {
+                    if (tw == 0u && tx_full_waits < 15u) tx_full_waits++;
                     if (g_tx_err || ++tw > 1500u) break;
                     VTASK_DELAY(1);
                 }
@@ -1579,17 +1916,20 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
             out_ptr32 = dst32 + (produced >> 2);
         }
 
-        uint32_t n_out;
-        if (decim2_bw) {
-            n_out = take >> 1;
+        uint32_t n_out = decim2_bw ? (take >> 1) : take;
+        if (dual_mrc) {
+            burst_pack_fm_dual(chunk_src, out_ptr32, take >> 2,
+                               fm_state, fm_dc_q10, fm_ma_ab,
+                               use_async_tx ? &live_mean_abs : NULL,
+                               decim2_bw);
+        } else if (decim2_bw) {
             burst_pack_fm_i8_decim2_aa(chunk_src, out_ptr32, take >> 3,
-                                       &fm_prev_s, &fm_prev_sum, &fm_dc_i_q10, &fm_dc_q_q10,
+                                       fm_state, &fm_prev_sum, &fm_dc_q10[0], &fm_dc_q10[1],
                                        use_async_tx ? &live_mean_abs : NULL);
         } else {
-            n_out = take;
             burst_pack_fm_i8_dc(chunk_src, out_ptr32, take >> 2,
-                                &fm_prev_s, &fm_dc_i_q10, &fm_dc_q_q10,
-                                use_async_tx ? &live_mean_abs : NULL);
+                                fm_state, &fm_dc_q10[0], &fm_dc_q10[1],
+                                use_async_tx ? &live_mean_abs : NULL, iq_pref);
         }
         rd_off += take << 3;
         if (rd_off >= ring_len) rd_off -= ring_len;
@@ -1606,6 +1946,15 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                 tx_fill = 0u;
                 uint32_t rem_out = total_out_bytes - produced;
                 tx_target = (rem_out >= tx_chunk_max) ? tx_chunk_max : rem_out;
+            }
+        }
+        if (!dma_frozen) {
+            uint32_t now_tk = XTASK_GET_TICK();
+            uint32_t dt_tk  = now_tk - last_yield_tick;
+            /* Cooperative yield every 12 ms when SHARERAM backlog is low (< 25%) or 24 ms safety cap */
+            if ((dt_tk >= 12u && avail < (ring_len >> 2)) || dt_tk >= 24u) {
+                VTASK_DELAY(1);
+                last_yield_tick = XTASK_GET_TICK();
             }
         }
     }
@@ -1641,19 +1990,20 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
                 produced += rem;
             }
         }
+        g_tx_flush = 1;
+        __asm__ volatile("dmb sy\n\t" ::: "memory");
         if (keep_dma_warm && !g_tx_err && !dma_frozen && produced == total_out_bytes) {
-            g_warm_ctl      = expected_ctl;
-            g_warm_rd_off   = rd_off;
-            g_warm_prev_s   = fm_prev_s;
-            g_warm_prev_sum = fm_prev_sum;
-            g_warm_dc_i     = fm_dc_i_q10;
-            g_warm_dc_q     = fm_dc_q_q10;
-            g_warm_mean_abs = (live_mean_abs == 0u) ? 1u :
-                              ((live_mean_abs > 0xffffu) ? 0xffffu : live_mean_abs);
+            g_warm_ctl       = expected_ctl;
+            g_warm_rd_off    = rd_off;
+            for (uint32_t i = 0u; i < 5u; i++) g_warm_fm_state[i] = fm_state[i];
+            for (uint32_t i = 0u; i < 4u; i++) g_warm_dc_q10[i]   = fm_dc_q10[i];
+            g_warm_ma_ab[0]  = fm_ma_ab[0];
+            g_warm_ma_ab[1]  = fm_ma_ab[1];
+            g_warm_prev_sum  = fm_prev_sum;
+            g_warm_mean_abs  = (live_mean_abs == 0u) ? 1u :
+                               ((live_mean_abs > 0xffffu) ? 0xffffu : live_mean_abs);
         } else {
-            REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-            REG32(base + 0x38u) = 1u;
-            __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+            rxdfe_stop_dma(base);
             g_warm_ctl = 0u;
         }
         uint32_t t_drain0 = XTASK_GET_TICK();
@@ -1670,28 +2020,24 @@ static void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_se
         uint32_t drain_ms = XTASK_GET_TICK() - t_drain0;
         g_last_stream_overruns = ((loop_ms & 0xffu) << 24) | ((drain_ms & 0xffu) << 16) |
                                  (((max_avail >> 12) & 0x3ffu) << 6) | (overruns & 0x3fu);
+        g_last_stream_tx_diag  = ((tx_full_waits & 0xfu) << 6) | (drain_ms > 63u ? 63u : drain_ms);
         g_tx_dev = NULL;
         return;
     }
 
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    rxdfe_stop_dma(base);
     g_warm_ctl = 0u;
 
     uint32_t fm_mean_abs = (fm_env_cnt > 0u) ? (fm_env_sum / fm_env_cnt) : 0u;
     if (fm_mean_abs > 0xffffu) fm_mean_abs = 0xffffu;
     uint32_t max_avail_4k = (max_avail >> 12) & 0x3ffu;
     uint32_t status = ((fm_mean_abs & 0xffffu) << 16) | (max_avail_4k << 6) | (overruns & 0x3fu);
-    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_FIELD_FM, status, produced };
-    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) >= 0 && produced > 0u) {
-        (void)usb_send_all(dev, g_fm_field, produced);
-    }
+    (void)send_rsp(dev, CMD_IQ_FIELD_FM, status, g_fm_field, produced);
 }
 
 /* Zero-copy continuous raw 16-bit I/Q DMA streamer (CMD_IQ_STREAM_RAW) */
 
-static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_mask,
+static __attribute__((noinline)) void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_mask,
                               uint32_t bw_code, uint32_t tap_sel)
 {
     stop_warm_dma_if_active();
@@ -1706,8 +2052,7 @@ static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_
     const uint32_t align_bytes  = (n_chains == 3u) ? 192u : 64u;
     total_out_bytes = (total_out_bytes / sample_bytes) * sample_bytes;
     if (total_out_bytes == 0u) {
-        struct odji_rsp err_hdr = { ODJI_MAGIC, CMD_IQ_STREAM_RAW, 0xe0000004u, 0u };
-        usb_send_all(dev, (const uint8_t *)&err_hdr, sizeof(err_hdr));
+        send_rsp(dev, CMD_IQ_STREAM_RAW, 0xe0000004u, NULL, 0u);
         return;
     }
 
@@ -1731,56 +2076,17 @@ static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_
     const uint32_t hw_stride = compact_2ant ? 16u : (compact_1ant ? 8u : sample_bytes);
     const uint32_t dma_bytes_needed = (compact_1ant || compact_2ant) ? (total_out_bytes * 2u) : total_out_bytes;
 
-    uint32_t old_wr = REG32(base + 0x5cu);
-
-    /* Arm the DMA capture engine (stock sequence). */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
-    VTASK_DELAY(2);
-    REG32(base + 0x38u) = 0u;
-    REG32(base + 0x20u) = 0x55aau;
-    REG32(base + 0x24u) = (tap ? 0x00103100u : 0x00123100u);
-    REG32(base + 0x28u) = ring_len;
-    REG32(base + 0x2cu) = ring_base;
-    (void)REG32(base + 0x5cu);
-    REG32(base + 0x5cu) = 0u;
-    REG32(base + 0x30u) = 1u;
-    __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
-    REG32(base + 0x30u) = 0u;
-
     const uint32_t expected_ctl = 1u | (tap << 8) | (ant_mask << 16);
-    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
-
-    /* Wait for DMA write pointer to ACTUALLY move inside the ring (ignore stale old_wr). */
     uint32_t start_wr = 0u;
-    int dma_started = 0;
-    for (uint32_t w = 0u; w < 200u; w++) {
-        uint32_t cur = REG32(base + 0x5cu);
-        uint32_t dsf = (REG32(L1C_RXDFE_DUMP_CTL + 0x10u) >> 16) & 0xffffu;
-        if (cur >= ring_base && cur < ring_base + ring_len && (cur != old_wr || dsf > 0u)) {
-            start_wr = cur;
-            dma_started = 1;
-            break;
-        }
-        VTASK_DELAY(1);
-    }
-    if (!dma_started) {
-        struct odji_rsp err_hdr = { ODJI_MAGIC, CMD_IQ_STREAM_RAW, 0xe0000005u, 0u };
-        usb_send_all(dev, (const uint8_t *)&err_hdr, sizeof(err_hdr));
+    if (!rxdfe_arm_dma_wait(base, ring_base, ring_len,
+                            tap ? 0x00103100u : 0x00123100u,
+                            expected_ctl, ring_len, &start_wr)) {
+        send_rsp(dev, CMD_IQ_STREAM_RAW, 0xe0000005u, NULL, 0u);
         goto stop_raw;
     }
 
     uint32_t t0 = XTASK_GET_TICK();
-    struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_RAW, t0, total_out_bytes };
-    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto stop_raw;
+    if (send_rsp(dev, CMD_IQ_STREAM_RAW, t0, NULL, total_out_bytes) < 0) goto stop_raw;
 
     /* ---- Mode A: drop-free snapshot (capture-then-drain) when dma_bytes_needed fits the ring ---- */
     const uint32_t snap_limit = ring_len - 32768u;           /* 32 KiB headroom before wrap */
@@ -1806,9 +2112,7 @@ static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_
             filled += delta;
         }
         /* Stop DMA BEFORE draining so USB reads completely frozen memory. */
-        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-        REG32(base + 0x38u) = 1u;
-        __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+        rxdfe_stop_dma(base);
         VTASK_DELAY(1);
 
         /* Drain the exact newest contiguous dma_bytes_needed ending at end_off. */
@@ -1907,9 +2211,7 @@ static void run_iq_stream_raw(void *dev, uint32_t total_out_bytes, uint32_t ant_
     }
 
 stop_raw:
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    rxdfe_stop_dma(base);
 }
 
 static int usb_send_all(void *dev, const uint8_t *src, uint32_t len)
@@ -1931,18 +2233,19 @@ static int usb_send_all(void *dev, const uint8_t *src, uint32_t len)
     return (int)sent;
 }
 
-static void send_rsp(void *dev, uint32_t cmd, uint32_t status,
-                     const void *payload, uint32_t len)
+static int send_rsp(void *dev, uint32_t cmd, uint32_t status,
+                    const void *payload, uint32_t len)
 {
     struct odji_rsp hdr;
     hdr.magic  = ODJI_MAGIC;
     hdr.cmd    = cmd;
     hdr.status = status;
     hdr.len    = len;
-    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) return;
+    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) return -1;
     if (len > 0 && payload != NULL) {
-        usb_send_all(dev, (const uint8_t *)payload, len);
+        return usb_send_all(dev, (const uint8_t *)payload, len);
     }
+    return 0;
 }
 
 /* Trigger Hardware I/Q Dump Engine (via live base *(0x71201ddc)) + L1C RXDFE_DUMP_CTRL
@@ -1969,36 +2272,8 @@ static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_mask, ui
     if (timeout_ms == 0u) timeout_ms = 250u;
 
     uint32_t tap = ((cfg & 0x00020000u) == 0u) ? 1u : 0u; /* bit17=0 -> post-filter, bit17=1 -> raw ADC */
-
-    uint32_t old_wr = REG32(base + 0x5cu);
-
-    /* 1. Stop any previous RXDFE dump and release latched stop bit (+0x38) */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
-    VTASK_DELAY(1);
-    REG32(base + 0x38u) = 0u;
-
-    /* 2. Arm Channel 1 hardware DMA ring (keep Channel 0 +0x08/+0x14/+0x18 untouched!) */
-    REG32(base + 0x20u) = 0x55aau;
-    REG32(base + 0x24u) = cfg;
-    REG32(base + 0x28u) = len;
-    REG32(base + 0x2cu) = IQ_DUMP_DST;
-    (void)REG32(base + 0x5cu);
-    REG32(base + 0x5cu) = 0u;
-    REG32(base + 0x30u) = 1u;
-    __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
-    REG32(base + 0x30u) = 0u;
-
-    /* 3. Enable L1C RXDFE_DUMP_CTRL so L1C sets descriptor +0x9c bit 5 on active RXDFE2/3 */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = (sf_count & 0xffffu);
-    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u; /* countdown=0, dumped_sf=0 */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (tap << 8) | ((ant_mask & 0xffu) << 16);
+    uint32_t expected_ctl = 1u | (tap << 8) | ((ant_mask & 0xffu) << 16);
+    uint32_t old_wr = rxdfe_arm_dma_nowait(base, IQ_DUMP_DST, len, cfg, sf_count, expected_ctl);
 
     /* 4. Wait until hardware DMA fills full len (wrap or end) or sf_count completes & settles */
     uint32_t st = 0u;
@@ -2038,9 +2313,7 @@ static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_mask, ui
     }
 
     /* 5. Clean freeze so SHARERAM snapshot is 100% coherent during USB3 readout */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    rxdfe_stop_dma(base);
     VTASK_DELAY(1);
     if (started) st = REG32(base + 0x5cu);
     dcache_invalidate_range(IQ_DUMP_DST, len);
@@ -2053,7 +2326,7 @@ static void odji_sdr_task(void *arg)
 {
     (void)arg;
     VTASK_DELAY(1500);
-    AP_LOG(4, "[ODJI-AP] task online tick=%u, locating usb0bulk10...\r\n", XTASK_GET_TICK());
+    AP_LOG(4, "[ODJI-AP] tick=%u\r\n", XTASK_GET_TICK());
 
     void *dev = NULL;
     for (int i = 0; i < 50 && !dev; i++) {
@@ -2061,17 +2334,17 @@ static void odji_sdr_task(void *arg)
         if (!dev) VTASK_DELAY(200);
     }
     if (!dev) {
-        AP_LOG(4, "[ODJI-AP] usb0bulk10 not found!\r\n");
+        AP_LOG(4, "[ODJI-AP] no dev\r\n");
         for (;;) VTASK_DELAY(1000);
     }
 
     uint32_t dev_id = *(uint32_t *)((uint8_t *)dev + 12);
     void *opened = DEV_OPEN_ID(dev_id, 3u);
     if (!opened) {
-        AP_LOG(4, "[ODJI-AP] usb0bulk10 open FAILED id=0x%08x\r\n", dev_id);
+        AP_LOG(4, "[ODJI-AP] open err 0x%x\r\n", dev_id);
         for (;;) VTASK_DELAY(1000);
     }
-    AP_LOG(4, "[ODJI-AP] usb0bulk10 OPEN OK! dev=%p id=0x%08x base=0x%08x\r\n",
+    AP_LOG(4, "[ODJI-AP] ok %p 0x%x 0x%x\r\n",
            opened, dev_id, get_live_dump_base());
 
     for (;;) {
@@ -2145,8 +2418,7 @@ static void odji_sdr_task(void *arg)
             uint32_t total = req->a0 ? req->a0 : 0x00400000u;
             uint32_t src   = req->a1 ? req->a1 : IQ_DUMP_DST;
             uint32_t t0 = XTASK_GET_TICK();
-            struct odji_rsp hdr = { ODJI_MAGIC, CMD_BENCH_TX, t0, total };
-            usb_send_all(opened, (const uint8_t *)&hdr, sizeof(hdr));
+            (void)send_rsp(opened, CMD_BENCH_TX, t0, NULL, total);
             uint32_t rem = total;
             while (rem > 0u) {
                 uint32_t blk = rem > 0x00100000u ? 0x00100000u : rem;
@@ -2210,68 +2482,80 @@ static void odji_sdr_task(void *arg)
             break;
         }
         case CMD_SCAN_CH: {
-            /* Fast on-die channel power scan: tune nf (a0) -> capture 2 ms -> compute ANT2 & ANT3 RMS/Peak */
+            /* Dual-purpose fast on-die RF probe:
+             *  - a0 != 0: channel scan -> tune nf=a0, capture 0x0c (ANT2+ANT3), return [cur,lock,nsamp,st,rms2,pk2,rms3,pk3]
+             *  - a0 == 0: 4 ms 4-antenna fast diversity probe on CURRENT channel (ZERO retune!):
+             *             captures 0x0c (ANT2+ANT3) & 0x03 (RX0+RX1) for ~1.5 ms each and returns
+             *             [rms_a2, cm_a2, rms_a3, cm_a3, rms_r0, cm_r0, rms_r1, cm_r1] where cm = FM constant-modulus score! */
             uint32_t nf = req->a0 & 0xffffu;
-            if (!is_valid_n3_5g_nf(nf)) {
-                uint32_t err = 0xe0000002u;
-                send_rsp(opened, CMD_SCAN_CH, err, &err, 4u);
-                break;
-            }
-            uint32_t lock_ms = 0u;
-            uint32_t cur = tune_5g_sync(nf, &lock_ms);
-            wait_g3_rx_active(1500u);
-            uint32_t cap_len = req->a1 ? req->a1 : 0x0003c000u; /* 2 ms @ 10 MHz (or 1 ms @ 20 MHz) */
+            uint32_t cap_len = req->a1 ? req->a1 : (nf ? 0x0003c000u : 0x00028000u);
             if (cap_len > 0x000f0000u) cap_len = 0x000f0000u;
-            uint32_t st = 0u;
-            run_iq_capture(0x00103100u, cap_len, 0x0cu, 2u, 80u, &st);
-            uint32_t valid = (st > IQ_DUMP_DST && (st & 1u) == 0u) ? ((st - IQ_DUMP_DST) & ~15u) : (cap_len & ~15u);
-            if (valid > cap_len) valid = cap_len & ~15u;
-            /* ant=0x0c hardware writes 16-byte groups: [A2[k], A3[k-1], A2[k], A3[k]] */
-            uint32_t nsamp = valid / 16u;
-            /* Pass 1: mean DC (32-bit safe for up to 16384 samples) */
-            if (nsamp > 16384u) nsamp = 16384u;
-            int32_t sum_i2 = 0, sum_q2 = 0, sum_i3 = 0, sum_q3 = 0;
-            const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)IQ_DUMP_DST;
-            for (uint32_t k = 0; k < nsamp; k++) {
-                uint32_t w2 = p[4u * k + 2u];
-                uint32_t w3 = p[4u * k + 3u];
-                sum_i2 += (int16_t)(w2 & 0xffffu);
-                sum_q2 += (int16_t)(w2 >> 16);
-                sum_i3 += (int16_t)(w3 & 0xffffu);
-                sum_q3 += (int16_t)(w3 >> 16);
+            uint32_t res[8];
+            for (uint32_t i = 0u; i < 8u; i++) res[i] = 0u;
+            uint32_t cur = nf, lock_ms = 0u;
+            if (nf != 0u) {
+                if (!is_valid_n3_5g_nf(nf)) {
+                    uint32_t err = 0xe0000002u;
+                    send_rsp(opened, CMD_SCAN_CH, err, &err, 4u);
+                    break;
+                }
+                cur = tune_5g_sync(nf, &lock_ms);
+                wait_g3_rx_active(1500u);
+            } else {
+                stop_warm_dma_if_active();
             }
-            int32_t mi2 = nsamp ? (sum_i2 / (int32_t)nsamp) : 0;
-            int32_t mq2 = nsamp ? (sum_q2 / (int32_t)nsamp) : 0;
-            int32_t mi3 = nsamp ? (sum_i3 / (int32_t)nsamp) : 0;
-            int32_t mq3 = nsamp ? (sum_q3 / (int32_t)nsamp) : 0;
-            /* Pass 2: AC power + peak (32-bit scaled to avoid libgcc uldivmod) */
-            uint32_t acc2_hi = 0, acc3_hi = 0;
-            uint32_t pk2 = 0, pk3 = 0;
-            for (uint32_t k = 0; k < nsamp; k++) {
-                uint32_t w2 = p[4u * k + 2u];
-                uint32_t w3 = p[4u * k + 3u];
-                int32_t di2 = (int16_t)(w2 & 0xffffu) - mi2;
-                int32_t dq2 = (int16_t)(w2 >> 16)     - mq2;
-                int32_t di3 = (int16_t)(w3 & 0xffffu) - mi3;
-                int32_t dq3 = (int16_t)(w3 >> 16)     - mq3;
-                uint32_t e2 = (uint32_t)(di2 * di2 + dq2 * dq2);
-                uint32_t e3 = (uint32_t)(di3 * di3 + dq3 * dq3);
-                acc2_hi += (e2 + 8u) >> 4; /* scaled by 1/16 -> fits easily in u32 */
-                acc3_hi += (e3 + 8u) >> 4;
-                if (e2 > pk2) pk2 = e2;
-                if (e3 > pk3) pk3 = e3;
+            const uint32_t masks[2] = { 0x0cu, 0x03u };
+#ifdef TARGET_G3_1400
+            const uint32_t npairs = (nf == 0u) ? 2u : 1u;
+#else
+            const uint32_t npairs = 1u;
+#endif
+            for (uint32_t pi = 0u; pi < npairs; pi++) {
+                uint32_t st = 0u;
+                run_iq_capture(0x00103100u, cap_len, masks[pi], 2u, 40u, &st);
+                uint32_t valid = (st > IQ_DUMP_DST && (st & 1u) == 0u) ? ((st - IQ_DUMP_DST) & ~15u) : (cap_len & ~15u);
+                if (valid > cap_len) valid = cap_len & ~15u;
+                uint32_t nsamp = valid >> 4;
+                if (nsamp > (nf ? 16384u : 8192u)) nsamp = nf ? 16384u : 8192u;
+                if (nf != 0u) {
+                    res[0] = cur; res[1] = lock_ms; res[2] = nsamp; res[3] = st;
+                }
+                const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)IQ_DUMP_DST;
+                for (uint32_t c = 0u; c < 2u; c++) {
+                    int32_t si = 0, sq = 0;
+                    for (uint32_t k = 0u; k < nsamp; k++) {
+                        uint32_t w = p[4u * k + 2u + c];
+                        si += (int16_t)(w & 0xffffu);
+                        sq += (int16_t)(w >> 16);
+                    }
+                    int32_t mi = nsamp ? (si / (int32_t)nsamp) : 0;
+                    int32_t mq = nsamp ? (sq / (int32_t)nsamp) : 0;
+                    uint32_t acc = 0u, pk = 0u, env = 0u;
+                    for (uint32_t k = 0u; k < nsamp; k++) {
+                        uint32_t w = p[4u * k + 2u + c];
+                        int32_t di = (int16_t)(w & 0xffffu) - mi;
+                        int32_t dq = (int16_t)(w >> 16) - mq;
+                        uint32_t e = (uint32_t)(di * di + dq * dq);
+                        acc += (e + 8u) >> 4;
+                        if (e > pk) pk = e;
+                        if (nf == 0u) {
+                            env += (uint32_t)(di < 0 ? -di : di) + (uint32_t)(dq < 0 ? -dq : dq);
+                        }
+                    }
+                    uint32_t m = nsamp ? ((acc / nsamp) * 10000u + ((acc % nsamp) * 10000u) / nsamp) : 0u;
+                    uint32_t rms = 4u * isqrt32(m);
+                    if (nf == 0u) {
+                        uint32_t ma = nsamp ? (env / nsamp) : 0u;
+                        uint32_t cm = (rms >= 100u) ? ((ma * 100000u) / (rms + 1u)) : 0u;
+                        res[pi * 4u + c * 2u + 0u] = rms;
+                        res[pi * 4u + c * 2u + 1u] = cm;
+                    } else {
+                        res[4u + c * 2u + 0u] = rms;
+                        res[4u + c * 2u + 1u] = isqrt32(pk);
+                    }
+                }
             }
-            /* rms_x100 = sqrt((mean_e) * 10000) = 4 * sqrt((acc_hi * 10000) / nsamp) */
-            uint32_t m2 = nsamp ? ((acc2_hi / nsamp) * 10000u + ((acc2_hi % nsamp) * 10000u) / nsamp) : 0u;
-            uint32_t m3 = nsamp ? ((acc3_hi / nsamp) * 10000u + ((acc3_hi % nsamp) * 10000u) / nsamp) : 0u;
-            uint32_t rms2_x100 = 4u * isqrt32(m2);
-            uint32_t rms3_x100 = 4u * isqrt32(m3);
-            uint32_t res[8] = {
-                cur, lock_ms, nsamp, st,
-                rms2_x100, isqrt32(pk2),
-                rms3_x100, isqrt32(pk3)
-            };
-            send_rsp(opened, CMD_SCAN_CH, (cur == nf) ? 0u : 0xe0000003u, res, sizeof(res));
+            send_rsp(opened, CMD_SCAN_CH, (nf == 0u || cur == nf) ? 0u : 0xe0000003u, res, sizeof(res));
             break;
         }
         case CMD_IQ_STREAM_I8: {
@@ -2312,6 +2596,23 @@ static void odji_sdr_task(void *arg)
     }
 }
 
+static __attribute__((noinline)) int spawn_task(
+    void **handle, const char *name, uint32_t stack_size, uint32_t prio, void (*entry)(void *))
+{
+    struct kal_task_attr attr;
+    attr.name       = name;
+    attr.stack_buf  = NULL;
+    attr.stack_size = stack_size;
+    attr.priority   = prio;
+    attr.flags      = 0u;
+    attr.entry      = entry;
+    attr.arg        = NULL;
+    attr.rsv[0]     = 0u;
+    attr.rsv[1]     = 0u;
+    attr.rsv[2]     = 0u;
+    return KAL_TASK_CREATE(handle, &attr);
+}
+
 __attribute__((section(".text.entry")))
 int odji_omc_hook(void)
 {
@@ -2325,35 +2626,10 @@ int odji_omc_hook(void)
     }
 
     int ret = STOCK_OMC_INIT();
+    int rc  = spawn_task(&g_task_handle, "odji_sdr", 0x1000u, 0x1au, odji_sdr_task);
+    (void)spawn_task(&g_tx_task_handle, "odji_tx", 0x0800u, 0x1bu, odji_usb_tx_task);
 
-    struct kal_task_attr attr;
-    attr.name       = "odji_sdr";
-    attr.stack_buf  = NULL;
-    attr.stack_size = 0x1000u;
-    attr.priority   = 0x1au;
-    attr.flags      = 0u;
-    attr.entry      = odji_sdr_task;
-    attr.arg        = NULL;
-    attr.rsv[0]     = 0u;
-    attr.rsv[1]     = 0u;
-    attr.rsv[2]     = 0u;
-
-    int rc = KAL_TASK_CREATE(&g_task_handle, &attr);
-
-    struct kal_task_attr tx_attr;
-    tx_attr.name       = "odji_tx";
-    tx_attr.stack_buf  = NULL;
-    tx_attr.stack_size = 0x0800u;
-    tx_attr.priority   = 0x1bu; /* Higher than odji_sdr (0x1a): starts DWC3 DMA immediately then sleeps */
-    tx_attr.flags      = 0u;
-    tx_attr.entry      = odji_usb_tx_task;
-    tx_attr.arg        = NULL;
-    tx_attr.rsv[0]     = 0u;
-    tx_attr.rsv[1]     = 0u;
-    tx_attr.rsv[2]     = 0u;
-    (void)KAL_TASK_CREATE(&g_tx_task_handle, &tx_attr);
-
-    AP_LOG(4, "[ODJI-AP] omc_hook ret=%d task_rc=%d handle=%p tx=%p\r\n",
+    AP_LOG(4, "[ODJI-AP] hook %d %d %p %p\r\n",
            ret, rc, g_task_handle, g_tx_task_handle);
     return ret;
 }

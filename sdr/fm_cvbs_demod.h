@@ -132,12 +132,16 @@ typedef struct {
     /* Streaming rolling-TBC lock state (exported by full-field & slice TBC) */
     double   tbc_L_exact;
     double   tbc_vsync_off;
+    double   tbc_last_seg_lo;
     float    tbc_sync_thr;
     float    tbc_span;
     float    tbc_frame_sync_h;
     float    tbc_frame_blank;
     float    tbc_best_R;
     int      tbc_has_vsync;
+    int      tbc_last_nsegs;
+    int      tbc_last_err;
+    int      tbc_last_err_val;
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
@@ -158,11 +162,15 @@ int  fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t 
  *   - Top-to-bottom active-line render with true adjacent-line PAL delay comb
  * Returns 1 if locked field decoded, 0 if no valid CVBS lock (snow). */
 int  fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
-/* Streaming Rolling Multi-Strip Beam-Racing TBC decoder (AnalG3N v9.1, supports 2 or 4 strips/field):
+/* Streaming Rolling Multi-Strip Beam-Racing TBC decoder (AnalG3N v9.2, supports 2, 4, or 6 strips/field):
  *   strip_idx == 0 (Top Strip):   verifies/snaps broad V-sync at *io_vsync_rel, renders y=[0..strip_h]
  *   strip_idx == 1..num_strips-2: 2-line top+bottom overlap for zero-seam PAL 2D comb & vertical post-proc
  *   strip_idx == num_strips-1:    renders bottom strip [strip_y0..active_h) and increments frames_completed
- * Returns 1 on clean lock, 0 if a 6.000 ms DMA pause or sync dropout occurred (caller runs 1 full TBC re-lock). */
+ * Returns:
+ *   1 = clean strip decoded & rendered
+ *   2 = exact 6.000 ms Sparrow2 hardware DMA pause tracked seamlessly (*io_vsync_rel updated to
+ *       exact post-pause phase so caller stays in strip beam-racing with ZERO full-field TBC fallback!)
+ *   0 = unrecoverable signal dropout / RF fade (caller runs 1 full TBC re-lock). */
 int  fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                  int strip_idx, int num_strips, double *io_vsync_rel);
 /* Backward-compatible 2-strip (half-field) wrapper calling fm_cvbs_decode_strip_tbc_i8(..., 2, ...). */

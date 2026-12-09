@@ -122,7 +122,7 @@ typedef struct {
     int scan_bands;      /* 0 ALL 88, 1 COMMON 48 */
     int aspect;          /* 0 4:3, 1 16:9, 2 ZOOM */
     int oled_hz_mode;    /* G3 only: 0 60HZ ECO, 1 100HZ LOW-LAT, 2 100HZ GENLOCK */
-    int antenna;         /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1 */
+    int antenna;         /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL MRC (ANT2+3) */
     int gain;            /* 0 AUTO, 1..10 */
     int startup;         /* 0 ALWAYS DIGITAL, 1 REMEMBER */
 
@@ -883,7 +883,8 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->scan_bands = am_clampi(s->scan_bands, 0, 1);
     s->aspect = am_clampi(s->aspect, 0, 2);
     s->oled_hz_mode = am_clampi(s->oled_hz_mode, 0, 2);
-    s->antenna = am_clampi(s->antenna, 0, 4);
+    s->antenna = am_clampi(s->antenna, 0, 8);
+    if (s->antenna > 5) s->antenna = 5; /* migrate legacy dual 6/7/8 -> clean 0x0c DUAL MRC (2+3) */
     s->gain = am_clampi(s->gain, 0, 10);
     s->startup = am_clampi(s->startup, 0, 1);
     s->menu_side = am_clampi(s->menu_side, 0, 1);
@@ -1158,7 +1159,9 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     static const char *const vmode[3] = { "QUALITY CLR", "FAST B/W", "RAW CLR" };
     static const char *const asp[3]   = { "4:3", "16:9", "ZOOM" };
     static const char *const ohz[3]   = { "60HZ ECO", "100HZ LOW-LAT", "100HZ GENLOCK" };
-    static const char *const ant[5]   = { "AUTO 4CH", "ANT2", "ANT3", "RX0", "RX1" };
+    static const char *const ant[6]   = {
+        "AUTO 4CH", "ANT2", "ANT3", "RX0", "RX1", "DUAL 2+3"
+    };
     static const char *const stdn[3]  = { "AUTO", "NTSC", "PAL" };
 
     switch (id) {
@@ -1169,7 +1172,10 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_VIDEO_MODE:    snprintf(buf, n, "%s", vmode[am_clampi(s->video_mode, 0, 2)]); return;
     case R_ASPECT:        snprintf(buf, n, "%s", asp[am_clampi(s->aspect, 0, 2)]); return;
     case R_OLED_HZ:       snprintf(buf, n, "%s", ohz[am_clampi(s->oled_hz_mode, 0, 2)]); return;
-    case R_ANTENNA:       snprintf(buf, n, "%s", ant[am_clampi(s->antenna, 0, 4)]); return;
+    case R_ANTENNA:
+        if (s->antenna == 0 && !g_has_oled_100hz) snprintf(buf, n, "AUTO 2CH");
+        else snprintf(buf, n, "%s", ant[am_clampi(s->antenna, 0, 5)]);
+        return;
     case R_GAIN:
         if (s->gain == 0) snprintf(buf, n, "AUTO");
         else              snprintf(buf, n, "%d / 10", s->gain);
@@ -1226,6 +1232,30 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
 
 static const int AM_BRIGHT_OPTS[7] = { -40, -30, -20, -10, 0, 10, 20 };
 
+/* Hardware-gated antenna picker order:
+ *  - G3 (e3t_zv902, 4 RX chains): AUTO 4CH, DUAL MRC (ANT2+3), ANT2, ANT3, RX0, RX1
+ *  - N3 (e3t_zv300, 2 RX chains): AUTO 2CH, DUAL MRC (ANT2+3), ANT2, ANT3 (hides G3-only RX0/RX1!)
+ *  Note: 0x0c (ANT2+ANT3) is the sole 100%-continuous zero-duplicate 8 B/samp MRC pair on Sparrow2 silicon. */
+static const int AM_ANT_OPTS_G3[6] = { 0, 5, 1, 2, 3, 4 };
+static const int AM_ANT_OPTS_N3[4] = { 0, 5, 1, 2 };
+
+static int am_ant_pick_val(int idx)
+{
+    if (g_has_oled_100hz) return AM_ANT_OPTS_G3[am_clampi(idx, 0, 5)];
+    return AM_ANT_OPTS_N3[am_clampi(idx, 0, 3)];
+}
+
+static int am_ant_val_to_pick(int val)
+{
+    if (val > 5) val = 5;
+    const int *opts = g_has_oled_100hz ? AM_ANT_OPTS_G3 : AM_ANT_OPTS_N3;
+    int cnt = g_has_oled_100hz ? 6 : 4;
+    for (int i = 0; i < cnt; i++) {
+        if (opts[i] == val) return i;
+    }
+    return 0;
+}
+
 static int am_pick_count(int row_id, int theme_count)
 {
     switch (row_id) {
@@ -1234,7 +1264,7 @@ static int am_pick_count(int row_id, int theme_count)
     case R_VIDEO_MODE: return 3;
     case R_ASPECT:     return 3;
     case R_OLED_HZ:    return 3;
-    case R_ANTENNA:    return 5;
+    case R_ANTENNA:    return g_has_oled_100hz ? 6 : 4;
     case R_GAIN:       return 11; /* AUTO, 1..10 */
     case R_STANDARD:   return 3;
     case R_FINE:       return 8;  /* AUTO, -3..+3 */
@@ -1257,7 +1287,7 @@ static int am_pick_current(int row_id, const am_settings_t *s)
     case R_VIDEO_MODE: return am_clampi(s->video_mode, 0, 2);
     case R_ASPECT:     return am_clampi(s->aspect, 0, 2);
     case R_OLED_HZ:    return am_clampi(s->oled_hz_mode, 0, 2);
-    case R_ANTENNA:    return am_clampi(s->antenna, 0, 4);
+    case R_ANTENNA:    return am_ant_val_to_pick(am_clampi(s->antenna, 0, 5));
     case R_GAIN:       return am_clampi(s->gain, 0, 10);
     case R_STANDARD:   return am_clampi(s->standard, 0, 2);
     case R_FINE:       return (s->fine_tune == 99) ? 0 : am_clampi(s->fine_tune + 4, 1, 7);
@@ -1317,8 +1347,13 @@ static void am_pick_label(int row_id, int idx, const am_settings_t *s,
         return;
     }
     case R_ANTENNA: {
-        static const char *const a[5] = { "AUTO 4CH (BEST)", "ANT2 (LEFT)", "ANT3 (RIGHT)", "RX0", "RX1" };
-        snprintf(buf, n, "%s", a[am_clampi(idx, 0, 4)]);
+        static const char *const a[6] = {
+            "AUTO 4CH (BEST)", "ANT2 (LEFT)", "ANT3 (RIGHT)", "RX0", "RX1",
+            "DUAL MRC (ANT2+3)"
+        };
+        int val = am_ant_pick_val(idx);
+        if (val == 0 && !g_has_oled_100hz) snprintf(buf, n, "AUTO 2CH (BEST)");
+        else snprintf(buf, n, "%s", a[am_clampi(val, 0, 5)]);
         return;
     }
     case R_GAIN:
@@ -1920,11 +1955,17 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
                    : (s->oled_hz_mode == 1 ? "OLED: 100HZ LOW-LATENCY"
                                            : "OLED: 100HZ VSYNC GENLOCK"));
         return AM_RES_APPLY;
-    case R_ANTENNA:
-        s->antenna = idx;
+    case R_ANTENNA: {
+        static const char *const at[6] = {
+            "ANTENNA: AUTO", "ANTENNA: ANT2", "ANTENNA: ANT3", "ANTENNA: RX0",
+            "ANTENNA: RX1", "DUAL MRC (ANT2+3)"
+        };
+        int val = am_ant_pick_val(idx);
+        s->antenna = am_clampi(val, 0, 5);
         ui->dirty = 1; ui->backend_dirty = 1;
-        am_toast(ui, "ANTENNA UPDATED");
+        am_toast(ui, at[s->antenna]);
         return AM_RES_APPLY;
+    }
     case R_GAIN:
         s->gain = idx;
         ui->dirty = 1; ui->backend_dirty = 1;

@@ -708,6 +708,35 @@ int main(int argc, char **argv)
         remove(ppm);
     }
 
+    /* ---- Dual-Antenna MRC settings round-trip & G3 vs N3 hardware gating ---- */
+    {
+        am_settings_t sa, sb;
+        am_settings_defaults(&sa);
+        sa.antenna = 5; /* DUAL MRC (ANT2+ANT3, 0x0c) */
+        char cbuf[2048];
+        am_settings_format(cbuf, sizeof cbuf, &sa);
+        am_settings_parse(cbuf, &sb);
+        CHECK(sb.antenna == 5, "DUAL MRC 2+3 antenna persists");
+        /* Legacy dual antenna=6/7/8 safely migrates to 5 (clean 0x0c ANT2+ANT3) */
+        am_settings_parse("antenna=7\n", &sb);
+        CHECK(sb.antenna == 5, "legacy dual antenna=7 migrates cleanly to 5");
+
+        /* N3 mode (g_has_oled_100hz == 0): 4 antenna options (AUTO 2CH, DUAL MRC 2+3, ANT2, ANT3) */
+        g_has_oled_100hz = 0;
+        CHECK(am_pick_count(R_ANTENNA, 1) == 4, "N3 antenna picker has 4 options");
+        CHECK(am_ant_pick_val(1) == 5, "N3 picker idx 1 is DUAL MRC 2+3");
+        CHECK(am_ant_val_to_pick(5) == 1 && am_ant_val_to_pick(6) == 1 && am_ant_val_to_pick(7) == 1,
+              "N3 maps all dual modes cleanly to DUAL MRC 2+3");
+
+        /* G3 mode (g_has_oled_100hz == 1): 6 options (AUTO 4CH, DUAL MRC 2+3, ANT2, ANT3, RX0, RX1) */
+        g_has_oled_100hz = 1;
+        CHECK(am_pick_count(R_ANTENNA, 1) == 6, "G3 antenna picker has 6 options");
+        CHECK(am_ant_pick_val(0) == 0 && am_ant_pick_val(1) == 5 &&
+              am_ant_pick_val(4) == 3 && am_ant_pick_val(5) == 4,
+              "G3 picker exposes AUTO 4CH, DUAL MRC 2+3, ANT2, ANT3, RX0, RX1");
+        g_has_oled_100hz = 0;
+    }
+
     if (fails) {
         printf("%d FAILURE(S)\n", fails);
         return 1;

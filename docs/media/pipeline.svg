@@ -1,0 +1,51 @@
+<svg viewBox="0 0 960 228" width="960" height="228" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AnalG3N v9.1 End-to-End Signal Pipeline">
+  <rect width="960" height="228" rx="14" fill="#090f17" stroke="#243548" stroke-width="1.5"/>
+
+  <!-- Stage 1 -->
+  <rect x="20" y="34" width="196" height="160" rx="10" fill="#0e1724" stroke="#00D1C1" stroke-width="1.5"/>
+  <text x="34" y="58" fill="#00E0D0" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">1 · SPARROW2 M7</text>
+  <text x="34" y="80" fill="#f1f5f9" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="13" font-weight="700">Dual-Ant MRC Hook</text>
+  <text x="34" y="102" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• 0x0c ANT2+ANT3 (8 B/s)</text>
+  <text x="34" y="120" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• 15.36M CLR / 7.68M B/W</text>
+  <text x="34" y="138" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• 32×8 KiB Async TX Ring</text>
+  <text x="34" y="156" fill="#4ade80" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11">TXDFE Hard-Blocked</text>
+  <text x="34" y="176" fill="#64748b" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="10.5">16,235 B Volatile SRAM</text>
+
+  <line x1="216" y1="114" x2="246" y2="114" stroke="#00D1C1" stroke-width="2"/><polygon points="246,109 256,114 246,119" fill="#00D1C1"/>
+
+  <!-- Stage 2 -->
+  <rect x="256" y="34" width="210" height="160" rx="10" fill="#0e1724" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="270" y="58" fill="#38BDF8" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">2 · E3T SDR DAEMON</text>
+  <text x="270" y="80" fill="#f1f5f9" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="13" font-weight="700">Pause-Immune TBC</text>
+  <text x="270" y="102" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• 1 MiB 133 µs USB3 Ring</text>
+  <text x="270" y="120" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• 3-Core AArch64 NEON</text>
+  <text x="270" y="138" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• H/V Flywheel + C-Killer</text>
+  <text x="270" y="156" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• Zero-Green-Halo Chroma</text>
+  <text x="270" y="176" fill="#7DE3FF" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="10.5">SYNC4 SHM[0] ↔ SHM[1]</text>
+
+  <line x1="466" y1="114" x2="496" y2="114" stroke="#38BDF8" stroke-width="2"/><polygon points="496,109 506,114 496,119" fill="#38BDF8"/>
+
+  <!-- Stage 3 -->
+  <rect x="506" y="34" width="210" height="160" rx="10" fill="#0e1724" stroke="#B6FF3B" stroke-width="1.5"/>
+  <text x="520" y="58" fill="#B6FF3B" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">3 · DISPLAY &amp; MODS</text>
+  <text x="520" y="80" fill="#f1f5f9" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="13" font-weight="700">Atomic OLED Blit</text>
+  <text x="520" y="102" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• Futex Wake (&lt;30 µs)</text>
+  <text x="520" y="120" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• Tear-Free Double Buffer</text>
+  <text x="520" y="138" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• 100 Hz VOP Genlock (G3)</text>
+  <text x="520" y="156" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">• 8 Isolated LD_PRELOADs</text>
+  <text x="520" y="176" fill="#B6FF3B" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="10.5">1920×1080 Micro-OLED</text>
+
+  <line x1="716" y1="84" x2="748" y2="84" stroke="#F43F5E" stroke-width="2"/><polygon points="748,79 758,84 748,89" fill="#F43F5E"/>
+  <line x1="716" y1="148" x2="748" y2="148" stroke="#A78BFA" stroke-width="2"/><polygon points="748,143 758,148 748,153" fill="#A78BFA"/>
+
+  <!-- Stage 4 Outputs -->
+  <rect x="758" y="34" width="182" height="74" rx="10" fill="#0e1724" stroke="#F43F5E" stroke-width="1.5"/>
+  <text x="772" y="57" fill="#FB7185" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">ANALOG SD DVR</text>
+  <text x="772" y="77" fill="#cbd5e1" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">MJPEG-AVI to /sdcard</text>
+  <text x="772" y="95" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11">Async ring · 0 drop</text>
+
+  <rect x="758" y="120" width="182" height="74" rx="10" fill="#0e1724" stroke="#A78BFA" stroke-width="1.5"/>
+  <text x="772" y="143" fill="#C4B5FD" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">PC MIRROR + OBS</text>
+  <text x="772" y="163" fill="#cbd5e1" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">1080p USB-C Stream</text>
+  <text x="772" y="181" fill="#94a3b8" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="11">MP4 Rec + Keep-Awake</text>
+</svg>

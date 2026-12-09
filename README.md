@@ -1,20 +1,19 @@
 <div align="center">
 
-# AnalG3N
+<img src="docs/media/hero-banner.jpg" alt="AnalG3N — Native 5.8 GHz Dual-Antenna Analog FPV, Cascade UI, SD DVR &amp; USB-C Mirror for DJI Goggles 3 &amp; N3" width="100%">
 
-**Internal 5.8 GHz Analog FPV, Custom Cascade UI, Live USB Screen Mirror & QoL Suite**<br>
-for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware required.*
+<br><br>
 
 <p>
-  <a href="https://codeberg.org/yi5/AnalG3N"><img src="https://img.shields.io/badge/Primary%20Repo-Codeberg-2185D0?style=flat-square&logo=codeberg&logoColor=white" alt="Codeberg"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.1%20Genlock%20%2B%204--Strip-00B8A9?style=flat-square" alt="Release v9.1"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N"><img src="https://img.shields.io/badge/Goggles-DJI%20G3%20%7C%20N3-1F2937?style=flat-square" alt="DJI Goggles 3 and N3"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/SECURITY.md"><img src="https://img.shields.io/badge/RF%20Mode-100%25%20RX--Only-16A34A?style=flat-square" alt="100% RX-Only"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License"></a>
-  <a href="https://github.com/LAP87/OpenDJI"><img src="https://img.shields.io/badge/Fork%20of-LAP87%2FOpenDJI-6366F1?style=flat-square&logo=github&logoColor=white" alt="Fork of LAP87/OpenDJI"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N"><img src="https://img.shields.io/badge/Primary%20Repo-Codeberg-2185D0?style=flat-square&logo=codeberg&logoColor=white&labelColor=1B2430" alt="Primary Repo: Codeberg"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.1%20MRC%20%2B%20SYNC4-00A89B?style=flat-square&labelColor=1B2430" alt="Release v9.1 Dual-MRC + SYNC4"></a>
+  <a href="#supported-hardware"><img src="https://img.shields.io/badge/Goggles-DJI%20G3%20%7C%20N3-0284C7?style=flat-square&labelColor=1B2430" alt="DJI Goggles 3 and N3"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/SECURITY.md"><img src="https://img.shields.io/badge/RF%20Mode-100%25%20RX--Only-16A34A?style=flat-square&labelColor=1B2430" alt="100% RX-Only"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-D97706?style=flat-square&labelColor=1B2430" alt="MIT License"></a>
+  <a href="https://github.com/LAP87/OpenDJI"><img src="https://img.shields.io/badge/Fork%20of-LAP87%2FOpenDJI-6366F1?style=flat-square&logo=github&logoColor=white&labelColor=1B2430" alt="Fork of LAP87/OpenDJI"></a>
 </p>
 
-[Features](#what-you-get) · [Install](#quick-start) · [Controls](#in-goggles-controls) · [Screen Mirror](#live-usb-screen-mirror--recorder) · [v9.1 Pipeline](#under-the-hood) · [Safety & Uninstall](#safety-kill-switch--uninstall)
+**[Live Showcase](#see-it-running-inside-stock-goggles)** &nbsp;·&nbsp; **[What It Does](#everything-analg3n-unlocks)** &nbsp;·&nbsp; **[Cascade UI &amp; QoL](#cascade-ui-themes-audio--oled-wallpapers)** &nbsp;·&nbsp; **[USB Mirror &amp; OBS](#live-1080p-usb-c-screen-mirror--obs-bridge)** &nbsp;·&nbsp; **[Quick Start](#quick-start)** &nbsp;·&nbsp; **[Under the Hood](#under-the-hood)** &nbsp;·&nbsp; **[Safety &amp; Uninstall](#safety-kill-switch--uninstall)**
 
 </div>
 
@@ -22,65 +21,181 @@ for **DJI Goggles 3** & **DJI Goggles N3** — *zero external VRX hardware requi
 
 > [!TIP]
 > **Yes, we know what you just read.** Relax — it stands for **Anal**og + **G3** + **N**3.
-> We strictly keep `nal` lowercase so your eyes lock onto *Analog* (5.8 GHz CVBS FPV) and not an HR complaint. Your goggles are finally getting native analog video without strapping a brick to the front — **please don't make it weird.**
+> We strictly keep `nal` lowercase so your eyes lock onto *Analog* (5.8 GHz CVBS FPV) and not an HR complaint. Your goggles are finally getting native dual-antenna analog video without strapping a brick to the front — **please don't make it weird.**
 
 > [!NOTE]
-> **Primary Repository & Attribution:** **AnalG3N** is maintained on **[Codeberg (`codeberg.org/yi5/AnalG3N`)](https://codeberg.org/yi5/AnalG3N)** and automatically mirrored to [GitHub](https://github.com/0x796935/AnalG3N).
+> **Primary Repository & Attribution:** **AnalG3N** is maintained on **[Codeberg (`codeberg.org/yi5/AnalG3N`)](https://codeberg.org/yi5/AnalG3N)** and automatically mirrored to **[GitHub](https://github.com/0x796935/AnalG3N)**.
 > It is an independent MIT-licensed fork of **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)**. All original upstream Sparrow2 die research, DUML/root tooling, and the `odji-mods` loader architecture belong to **[LAP87](https://github.com/LAP87/OpenDJI)**.
 
 ---
 
-## What You Get
+## See It Running Inside Stock Goggles
 
-- **Internal 5.8 GHz Analog VRX + SD-Card DVR** — Runs directly on the goggles' own built-in Sparrow2 radio. Supports **11 bands / 88 channels**, 5.8 GHz auto-scanner, 4-antenna diversity, `4:3` / `16:9` / `ZOOM`, and real-time MJPEG-AVI DVR (`/sdcard/DCIM/AnalG3N/`).
-- **`v9.1` 4-Strip Beam-Raced Pipeline + Hardware OLED VSync Genlock** — Reworked end-to-end from Cortex-M7 firmware to OLED DMA-BUF with **4-strip quarter-field beam-racing** (`~5.0 ms` PAL / `~4.2 ms` NTSC strip cadence), zero stale-frame FIFO queuing, cross-process futex wakeups, 3-core AArch64 NEON demod & blitting, and a **Goggles 3 hardware-gated `OLED REFRESH` setting** (`100HZ GENLOCK` / `100HZ LOW-LAT` / `60HZ ECO` — automatically hidden on 60 Hz Goggles N3!).
-- **Native DJI-Style Cascade Menu** — Clean 3-column menu docked to the left or right edge with simple 4-button navigation (`UP / DOWN / OK / BACK`) and full stock-UI input isolation.
-- **Live 1080p USB Screen Mirror & Recorder** — Mirror your goggles' live display to your PC or OBS over USB-C (`tools/g3_mirror.py`) with automatic OLED keep-awake while sitting on your desk, optional telemetry HUD, PNG snapshots, and H.264 MP4 recording.
-- **Everyday Quality-of-Life Mods (Active in Stock O4 Mode Too!)**
-  - **O4 Camera Calibration Auto-Hide** — Automatically hides the persistent O4 corner banner after 15 s (or immediately / stock) while preserving critical alerts and the Status page notice.
-  - **Audio Policy, Hardware Volume & Sound Packs** — Independently mute DJI menu beeps, DJI warnings, or AnalG3N ticks; slide physical buzzer PWM volume `0%–100%`; pick from 6 sound profiles or hit 1-click Silent Flight.
-  - **Themes, Night Green Tint & 7 OLED Wallpapers** — 7 hot-reloadable themes, optional system-wide Night Green tint for stock DJI menus/OSD (never touches live O4 video or red alerts), and 7 bundled 1920×1080 OLED wallpapers.
-  - **Safe Internal Log Cleaner** — Frees hidden `/blackbox` flash bloat causing "not enough storage" popups while hard-blocking any access to SD-card footage, `/cali`, `/vendor`, `/system`, or symlinks.
-- **Safe & Stock-First by Design** — Boots 100% into stock DJI O4 digital mode every time, makes **zero writes to `/system`**, hard-blocks all RF transmit registers (`100% RX-only`), includes a self-healing black-screen watchdog, and uninstalls cleanly back to factory stock.
+No analog bay, no AV-in dongle, no soldering, no permanent radio flash. **AnalG3N** runs a volatile Cortex-M7 FM/MRC demodulator directly inside your goggles' built-in **Sparrow2** 5.8 GHz radio and presents tear-free analog video natively on the micro-OLED — while switching back to 100% stock DJI O4 in one button press.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/media/live-dual-color.jpg" alt="Real live DJI Goggles 3 capture — Dual-Antenna MRC Full Color (QUALITY CLR) from Mobula8" width="100%"><br>
+<b>Full-Color Dual-Ant MRC (<code>QUALITY CLR</code>)</b><br>
+Real live G3 capture (Mobula8, R5 5806 MHz): full NTSC/PAL chroma, zero green halo on bright highlights, crisp Betaflight OSD, and tear-free <code>SYNC4</code> double-buffered flips.
+</td>
+<td width="50%" valign="top">
+<img src="docs/media/live-dual-fast.jpg" alt="Real live DJI Goggles 3 capture — Ultra-Range Dual-Antenna Coherent MRC (FAST B/W 52 FPS)" width="100%"><br>
+<b>Ultra-Range Coherent MRC (<code>FAST B/W · 52 FPS</code>)</b><br>
+Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <code>0 overruns</code>, locking down to <b>0.0 dB C/N</b> ultra-fringe and hot VTXs (±4.5 MHz).
+</td>
+</tr>
+</table>
+
+<p align="center">
+  <img src="docs/media/cascade-live.jpg" alt="AnalG3N v9.1 3-column Cascade UI floating over live Dual-Antenna MRC Analog FPV video" width="100%"><br>
+  <em>The native 3-column <strong>AnalG3N v9.1</strong> Cascade UI floating over live 5.8 GHz Dual-MRC video — showing G3-gated <code>100HZ GENLOCK</code> and <code>DUAL MRC (ANT2+3)</code> selection.</em>
+</p>
+
+### Live Bench Showcase Video
+
+<p align="center">
+  <a href="docs/media/analg3n_showcase.mp4">
+    <img src="docs/media/showcase-video-poster.jpg" alt="Watch 48s Live Bench Demo — DJI Goggles 3 Running Analog FPV + PC Mirror (Earlier Pre-MRC Build)" width="100%">
+  </a><br>
+  <a href="docs/media/analg3n_showcase.mp4"><strong>▶ Open Showcase Video (48 s · 60 FPS · Muted MP4)</strong></a> &nbsp;·&nbsp; <a href="https://codeberg.org/yi5/AnalG3N/raw/branch/main/docs/media/analg3n_showcase.mp4">Direct Raw Stream</a>
+</p>
+
+> [!NOTE]
+> **Earlier-build footage:** This bench demo clip was recorded on an **earlier build** — *before* the **AnalG3N** rebrand, hardware Dual-Antenna MRC (`0x0c` `ANT2+ANT3`), tear-free `SYNC4` atomic double-buffering, zero-green-halo chroma protection, and the latest latency/signal-quality upgrades. The live captures above reflect the current `v9.1` pipeline.
+
+---
+
+## Everything AnalG3N Unlocks
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/media/icons/vrx.svg" width="32" alt=""><br>
+<b>Built-In 5.8 GHz Analog VRX (Zero External Hardware)</b><br>
+Uses your goggles' internal Sparrow2 radio across <b>11 bands / 88 channels</b> (4.99–6.00 GHz), with 5.8 GHz auto-scan, 11×8 channel grid, <code>4:3</code> / <code>16:9</code> / <code>ZOOM</code>, and automatic NTSC/PAL lock.
+</td>
+<td width="50%" valign="top">
+<img src="docs/media/icons/mrc.svg" width="32" alt=""><br>
+<b>True Dual-Antenna Coherent MRC + 4CH Blitz Diversity</b><br>
+Hardware-verified <code>0x0c</code> (<code>ANT2+ANT3</code>) Maximal-Ratio Combining right on Cortex-M7 (<b>+3 to +6 dB SNR</b>, crushes multipath nulls) on both G3 &amp; N3 — plus <code>AUTO 4CH</code> 4 ms diversity blitz on G3.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/media/icons/sync.svg" width="32" alt=""><br>
+<b>Tear-Free <code>SYNC4</code> + 100 Hz OLED VSync Genlock</b><br>
+Pause-immune 4-strip TBC feeds atomic double-buffered full-field flips (<code>SHM[0] ↔ SHM[1]</code>) with zero horizontal tear bars. G3 unlocks <code>100HZ GENLOCK</code>, <code>100HZ LOW-LAT</code>, and <code>60HZ ECO</code> (auto-hidden on 60 Hz N3).
+</td>
+<td width="50%" valign="top">
+<img src="docs/media/icons/switch.svg" width="32" alt=""><br>
+<b>Native O4 ↔ Analog Switching + Armed Interlock</b><br>
+Launch directly from DJI's own <b>Status → Switch Aircraft → <code>Analog FPV</code></b>. Short-press BACK or reboot to revert to 100% stock DJI O4 digital — refuses switching while armed.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/media/icons/dvr.svg" width="32" alt=""><br>
+<b>Built-In Analog SD-Card DVR (Zero Frame Drops)</b><br>
+Non-blocking background MJPEG-in-AVI encoder writes straight to <code>/sdcard/DCIM/AnalG3N/</code> with a live <code>REC MM:SS</code> HUD counter and zero latency impact on live flight video.
+</td>
+<td width="50%" valign="top">
+<img src="docs/media/icons/mirror.svg" width="32" alt=""><br>
+<b>1080p USB-C Screen Mirror, Recorder &amp; OBS Bridge</b><br>
+<code>tools/g3_mirror.py</code> mirrors live OLED output to a GPU desktop window + OBS web dashboard (<code>127.0.0.1:8765</code>), auto-keeps OLED awake on your desk, and records H.264 MP4 / PNG.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/media/icons/qol.svg" width="32" alt=""><br>
+<b>Everyday DJI O4 Quality-of-Life Suite (Always On)</b><br>
+O4 camera-cal 15 s auto-hide · granular buzzer mute, <code>0–100%</code> PWM volume &amp; 6 sound packs · 7 themes + Night-Green stock UI tint · 7 OLED wallpapers · SD-safe internal <code>/blackbox</code> log cleaner.
+</td>
+<td width="50%" valign="top">
+<img src="docs/media/icons/safe.svg" width="32" alt=""><br>
+<b>100% RX-Only, Zero <code>/system</code> Writes &amp; Watchdog-Safe</b><br>
+<code>TXDFE</code> registers are hard-blocked in the Sparrow2 hook, boots 100% stock O4 every time, self-healing black-screen watchdog restores stock UI automatically, plus instant kill switch &amp; 1-click uninstall.
+</td>
+</tr>
+</table>
+
+---
+
+## Cascade UI, Themes, Audio & OLED Wallpapers
+
+Hold the **5D stick UP** (`~0.6 s`) from anywhere — in Digital O4 or Analog FPV — to open the edge-anchored 3-column Cascade Menu. Simple 4-button navigation (`UP / DOWN / OK / BACK`), full stock-UI input isolation, and live theme previews across **7 built-in themes** (`DJI Dark`, `Ember`, `Ice`, `Kestrel`, `Mono`, `Night Green`, `Violet`).
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/media/theme-night-audio.jpg" alt="AnalG3N Night Green theme showing Audio &amp; Beeps controls and hardware PWM volume slider" width="100%"><br>
+<b>Night Green Theme + Granular Audio Policy</b><br>
+Independently mute DJI menu beeps, warnings, or AnalG3N ticks · slide physical PWM buzzer volume <code>0–100%</code> · pick from 6 sound packs or hit 1-click <b>Silent Flight</b>. Optional phosphor Night-Green tint for stock DJI UI/OSD (never touches live video or red alerts).
+</td>
+<td width="50%" valign="top">
+<img src="docs/media/theme-ember-oled.jpg" alt="AnalG3N Ember theme showing Goggles 3 OLED Refresh picker (60Hz Eco / 100Hz Low-Lat / 100Hz Genlock)" width="100%"><br>
+<b>Ember Theme + G3 Hardware OLED Genlock</b><br>
+Choose <code>100HZ GENLOCK</code> (phase-locked VOP micro-steps), <code>100HZ LOW-LAT</code>, or <code>60HZ ECO</code> for lower OLED power — automatically capability-gated and hidden on 60 Hz Goggles N3.
+</td>
+</tr>
+</table>
+
+<p align="center">
+  <img src="docs/media/wallpapers-mosaic.jpg" alt="6 bundled 1920x1080 AnalG3N OLED wallpapers: Topo, Radar, Night Grid, Carbon, Horizon, Obsidian" width="100%"><br>
+  <em>6 of the 7 bundled <code>1920×1080</code> custom Home &amp; Screensaver OLED wallpapers (plus clean Topo &amp; Stock DJI restore — drop your own JPEGs into <code>/data/local/tmp/odji/bg/</code>).</em>
+</p>
+
+---
+
+## Live 1080p USB-C Screen Mirror & OBS Bridge
+
+Plug in a single USB-C cable and run `tools/g3_mirror.py` to view, record, or stream your goggles' live display in **OBS Studio** — works in both **DJI O4 Digital** and **5.8 GHz Analog FPV** with automatic OLED keep-awake while sitting on your desk (and zero overhead when no client is connected).
+
+<p align="center">
+  <img src="docs/media/mirror-showcase.svg" alt="AnalG3N USB-C Screen Mirror and OBS Bridge workflow" width="100%">
+</p>
+
+```sh
+python3 tools/g3_mirror.py          # Live 1080p window + OBS Web Dashboard (http://127.0.0.1:8765) + OLED keep-awake
+python3 tools/g3_mirror.py --debug  # Overlay live FPS, Push Hz, Encode ms & Bitrate HUD
+```
+
+**Live hotkeys:** `R` start/stop H.264 MP4 recording · `S` save 1080p PNG snapshot · `D` toggle telemetry HUD · `M` switch 1080p ↔ 540p · `Q` quit cleanly.
 
 ---
 
 ## Supported Hardware
 
-| Goggles | Board / Firmware | Support Mode |
-|---|---|---|
-| **DJI Goggles 3** | `e3t_zv902` · fw `01.00.1600` (`10.00.67.17`) | **Permanent One-Click Installer** (`installer/`) + **RAM-Only Volatile Mode** |
-| **DJI Goggles N3** | `e3t_zv300` · fw `01.00.0900` | **RAM-Only Volatile Mode** (`sdr/odji_analog_start.sh`) |
+| Goggles | Board / Firmware | Analog RX & Display Features | Install Mode |
+|---|---|---|---|
+| **DJI Goggles 3** | `e3t_zv902` · fw `01.00.1600` (`10.00.67.17`) | `DUAL MRC (ANT2+3)`, `AUTO 4CH`, `100HZ GENLOCK` / `60HZ ECO` OLED | **One-Click Permanent Installer** + **RAM-Only** |
+| **DJI Goggles N3** | `e3t_zv300` · fw `01.00.0900` | `DUAL MRC (ANT2+3)`, `AUTO 2CH` (60 Hz LCD; G3-only options auto-hidden) | **RAM-Only Volatile Mode** |
 
-> Update Goggles 3 to firmware `01.00.1600` via *DJI Assistant 2* before running the permanent installer. This repository ships **zero** proprietary DJI firmware images or binaries.
+> Update Goggles 3 to firmware `01.00.1600` via *DJI Assistant 2* before running the permanent installer. This repository ships **zero** proprietary DJI firmware images or libraries.
 
 ---
 
 ## Quick Start
 
-### Option A — One-Click Permanent Install (DJI Goggles 3)
+<table>
+<tr>
+<td width="50%" valign="top">
+<b>Option A — One-Click Permanent Install (DJI Goggles 3)</b><br>
+Boots natively with zero PC required. Checks firmware compatibility, enables session ADB root, backs up your stock <code>/vendor/lib64/gps.default.so</code>, verifies live before patching, and installs to <code>/vendor/odji/</code>. See <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt"><code>installer/README.txt</code></a> for prerequisites (<code>adb</code>, <code>libusb</code>, <code>toolya</code>).
+<pre><code># macOS / Linux (or Install_Analog_FPV.command / install.bat)
+./installer/install.sh</code></pre>
+</td>
+<td width="50%" valign="top">
+<b>Option B — Try in RAM Only (Goggles 3 &amp; N3)</b><br>
+Makes <b>zero</b> writes to <code>/vendor</code> or <code>/system</code>. Deploys purely to volatile RAM (<code>/data/local/tmp/odji/</code>) — rebooting your goggles immediately restores 100% factory stock firmware.
+<pre><code>./sdr/odji_analog_start.sh        # Launch live in RAM
+./sdr/odji_analog_start.sh --stop # Revert RF &amp; UI immediately</code></pre>
+</td>
+</tr>
+</table>
 
-Plug your Goggles 3 into your PC/Mac via USB-C and run:
-
-```sh
-# macOS / Linux (or double-click installer/Install_Analog_FPV.command on macOS / installer/install.bat on Windows)
-./installer/install.sh
-```
-
-The installer checks firmware compatibility, enables session ADB root, backs up your stock `/vendor/lib64/gps.default.so`, runs a live pre-flight verification before patching, installs the open-source `v9.0` stack into `/vendor/odji/`, and starts it live. See [`installer/README.txt`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) for prerequisites (`adb`, `libusb`, `toolya`).
-
-### Option B — Try Without Installing (100% RAM-Only, Goggles 3 & N3)
-
-Makes **zero** changes to `/vendor` or `/system` — rebooting the goggles immediately restores 100% stock firmware:
-
-```sh
-./sdr/odji_analog_start.sh        # Deploy to RAM (/data/local/tmp/odji/) and launch live
-./sdr/odji_analog_start.sh --stop # Revert RF & restore stock UI immediately
-```
-
----
-
-## In-Goggles Controls
+### In-Goggles Controls
 
 No PC or phone needed after install — everything runs natively on the goggles:
 
@@ -94,53 +209,29 @@ No PC or phone needed after install — everything runs natively on the goggles:
 
 ---
 
-## Live USB Screen Mirror & Recorder
-
-Stream your goggles' OLED display over USB-C to a native GPU-accelerated window **plus** an OBS-ready local web dashboard (`http://127.0.0.1:8765`). Automatically keeps the OLED displays awake while connected and restores normal proximity auto-sleep on disconnect (zero overhead when no client is connected).
-
-```sh
-python3 tools/g3_mirror.py          # Live 1080p window + Web Dashboard + OLED keep-awake
-python3 tools/g3_mirror.py --debug  # Overlay live FPS, Push Hz, Encode ms & Bitrate HUD
-```
-
-**Live hotkeys:** `R` start/stop H.264 MP4 recording · `S` save 1080p PNG snapshot · `D` toggle telemetry HUD · `M` switch 1080p ↔ 540p · `Q` quit cleanly.
-
----
-
 ## Under the Hood
 
+Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.1** streams dual-antenna MRC baseband directly from Sparrow2's Cortex-M7 over USB 3.0 into a 3-core AArch64 NEON demodulator and atomic double-buffered micro-OLED compositor:
+
+<p align="center">
+  <img src="docs/media/pipeline.svg" alt="AnalG3N v9.1 End-to-End Signal Pipeline" width="100%">
+</p>
+
 <details>
-<summary><strong>v9.1 End-to-End 4-Strip Beam-Racing &amp; OLED VSync Genlock Architecture</strong></summary>
+<summary><strong>Technical Breakdown — Dual-Antenna MRC (<code>0x0c</code>), Tear-Free <code>SYNC4</code> &amp; On-Device Mods</strong></summary>
 
-Earlier builds buffered whole fields into a 2-slot blocking FIFO, ran single-threaded scalar 4:3 scaling, and polled shared memory at 1 kHz — stacking ~95–110 ms of glass-to-glass latency. **`AnalG3N v9.1`** streamlines all five stages:
-
-1. **Sparrow2 Cortex-M7 Hook (`sdr/s2_ap_hook.c`):** Upgraded the async TX ring from `8 × 32 KiB` (`2.13 ms`/slot) to **`32 × 8 KiB` (`0.533 ms`/slot)** with contiguous multi-slot coalescing (up to `32 KiB` per DWC3 burst + instant `8 KiB` tail drains), zero-wait warm-DMA header emission via continuous `g_warm_mean_abs` tracking, `512`-sample (`33 µs`) DMA polling, and seamless multi-field streaming epochs (`15.2 KiB` G3 / `13.5 KiB` N3, both `<= 16 KiB` ITCM).
-2. **Zero-Queue USB3 Baseband Ring (`sdr/s2_sdr_daemon.c`):** Replaced the blocking 2-slot field FIFO (`+25–45 ms` stale queue lag) with a **1 MiB lock-free circular baseband ring** fed live on every `2048 B` (`133 µs`) async USB3 URB completion with sample-accurate wakeups.
-3. **4-Strip Quarter-Field Beam-Racing TBC + AArch64 NEON (`sdr/fm_cvbs_demod.c`):** Decodes & blits **quarter-fields (`~5.0 ms` PAL / `~4.17 ms` NTSC, 72 PAL / 60 NTSC lines per strip)** as soon as each quarter hits USB3 — with 2-line top & bottom overlap for seamless 2D PAL comb, sync-height anchoring immune to solid black/white flash frames, fused NEON `vld4q_u32`/`vst3q_u32` 4:3/16:9 band scaling, and automatic 1-field full TBC recovery on DMA pauses.
-4. **Cross-Process Futex IPC + 3-Core NEON Quarter-Band Blit (`mods/mods/sdr-view/sdr_view.c`):** Replaces `usleep(1000)` polling with cross-process `SYS_futex` wakeup (`< 30 µs`) and blits **only the dirty quarter-field band** (`90` canvas rows → `270` OLED rows across 3 persistent threads, `~0.65–0.9 ms` per strip!).
-5. **Hardware OLED Refresh & VSync Genlock — Capability-Gated for Goggles 3 (`mods/mods/display-hook/display_hook.c`):** Strictly gated to `e3t_zv902` (DJI Goggles 3 dual 100 Hz micro-OLED; completely disabled & hidden on 60 Hz LCD Goggles N3 `e3t_zv300`). Lets you choose **`100HZ GENLOCK`** (phase-locks OLED VSync via factory `±0.25%` VOP micro-steps `0x770`/`0x78d`/`0x775` ~1.6 ms after strip completion), **`100HZ LOW-LAT`** (fixed 100 Hz), or **`60HZ ECO`** (lower OLED power, with 59.94 Hz 1:1 NTSC Genlock via `0x77f`/`0x780`/`0x77d`), and always restores factory stock timing (`0x7db`) on exit back to DJI O4.
-
-```text
-Sparrow2 Die (Cortex-M7 AP + L1C + RXDFE2/3 — Volatile RAM, TXDFE Hard-Blocked)
-  │  32 × 8 KiB async TX ring + zero-wait warm-DMA header over USB 3.0 (usb0bulk10)
-  ▼
-E3T ARM64 Linux: /vendor/odji/s2_sdr_daemon (-nostdlib)
-  ├── 1 MiB lock-free USB3 baseband ring (live 133 µs URB ingestion)
-  ├── Rolling Half-Field Beam-Racing TBC + 3-core NEON demod & 4:3/16:9 band blit
-  ├── /tmp/odji-sdr-shm.bin + FUTEX_WAKE (640×360 SHM with dirty_y0..dirty_y1)
-  └── /sdcard/DCIM/AnalG3N/AnalG3N_XXXX.avi (real-time Analog MJPEG DVR)
-        │
-        ▼
-dji_glasses (LD_PRELOAD: display_hook + input_guard + sounds + background + libodji_loader)
-  ├── mod_display_hook.so     (VSync pre-push + opt-in AG3N USB Screen Mirror + keep-awake)
-  ├── mod_sdr_view.so         (FUTEX_WAIT + 3-core NEON dirty-band OLED blit + RF popups)
-  ├── mod_analog_menu.so      (AnalG3N 3-column Cascade UI + Night Tint + Log Cleaner)
-  ├── mod_input_guard.so      (PLT key/touch isolation + queue drain)
-  ├── mod_sounds.so           (granular mute + hardware PWM volume + 6 sound profiles)
-  ├── mod_background.so       (home wallpaper & screensaver redirect, 7 OLED wallpapers)
-  ├── mod_cal_hide.so         (surgical O4 camera-calibration 15 s auto-hide)
-  └── mod_switch_aircraft.so  (native Status -> Switch Aircraft -> "Analog FPV")
-```
+1. **Sparrow2 Cortex-M7 Hook (`sdr/s2_ap_hook.c` — `16,235 B` G3 / `14,433 B` N3):**
+   - Hardware-verified continuous `8 B/sample` `0x0c` (`ANT2+ANT3`) dual-antenna Maximal-Ratio Combining via 32-byte AXI INCR8 `ldmia` bursts: branchless 15.36 MSPS color MRC (`m7_fm_dual_15m_asm`) and 7.68 MSPS 2-transition coherent MRC (`m7_fm_dual_coh_decim2_asm`, **`0 overruns` @ 52 FPS `FAST B/W`**).
+   - `32 × 8 KiB` (`0.533 ms`/slot) async USB 3.0 TX ring with contiguous burst coalescing, zero-wait warm-DMA header emission, `+4.9 dB` extra RFIC gain step, and hard-blocked `TXDFE` registers.
+2. **Freestanding ARM64 Daemon & CVBS Demodulator (`sdr/s2_sdr_daemon.c`, `sdr/fm_cvbs_demod.c`):**
+   - **1 MiB lock-free circular baseband ring** fed live on every `2048 B` (`133 µs`) async USB 3.0 URB completion.
+   - **Pause-Immune 4-Strip TBC + Atomic Double-Buffered `SYNC4` Presentation:** Decodes 4-strip slices internally into `g_demod.fb` (immune to 6 ms Sparrow2 DMA pauses) and commits one complete `640×360` frame per field into alternating lock-free shared-memory slots (`SHM[0] ↔ SHM[1]`) — eliminating rolling horizontal tear bars completely.
+   - High-luma zero-green-halo chroma protection, weak-signal H/V flywheel coasting, auto color-killer, and 4 ms 4-chain diversity blitz (`AUTO 4CH` on G3 / `AUTO 2CH` on N3).
+3. **8 Isolated `LD_PRELOAD` Mods (`mods/`):**
+   - `mod_display_hook.so` — G3-gated OLED refresh & VSync Genlock (`100HZ GENLOCK` / `100HZ LOW-LAT` / `60HZ ECO`), VSync pre-push, and opt-in AG3N USB Screen Mirror + OLED keep-awake.
+   - `mod_sdr_view.so` — Cross-process `SYS_futex` wakeup (`< 30 µs`) and 3-core AArch64 NEON OLED blitting + volatile RF popups.
+   - `mod_analog_menu.so` — 3-column Cascade UI, 7 hot-reloadable themes, Night-Green stock UI tint, and SD-safe internal log cleaner.
+   - `mod_input_guard.so` · `mod_sounds.so` · `mod_background.so` · `mod_cal_hide.so` · `mod_switch_aircraft.so`.
 
 </details>
 
@@ -149,13 +240,14 @@ dji_glasses (LD_PRELOAD: display_hook + input_guard + sounds + background + libo
 
 | Directory | Contents |
 |---|---|
-| [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click Installer (`v9.0`), prebuilt MIT payload (mods, themes, 7 wallpapers), `build_payload.sh`, and 4-tier recovery menu |
-| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 hooks (`s2_ap_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, rolling half-field `fm_cvbs_demod`, `/vendor/odji` boot hook, and `die_probe` |
-| [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | MIT `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI/QoL mods |
-| [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (USB Screen Mirror & Recorder), DUML, ADB root, and 9-gate `safe-restore` |
-| [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR, bootchain/SELinux, display compositor, and firmware matrices |
+| [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click Installer, prebuilt MIT payload (mods, 7 themes, 7 wallpapers), `build_payload.sh`, and 4-tier recovery menu |
+| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 hooks (`s2_ap_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, `fm_cvbs_demod`, `TEST1..TEST17` host verification suite |
+| [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | MIT `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI / QoL / Display mods |
+| [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (1080p USB Screen Mirror & OBS Recorder), DUML, ADB root, and 9-gate `safe-restore` |
+| [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR DMA layouts, bootchain/SELinux, display compositor, and firmware matrices |
+| [`docs/media/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/docs/media) | Hero banner, live Goggles 3 captures, Cascade UI renders, SVG diagrams, icons, and muted bench showcase MP4 |
 
-Rebuild every open-source binary in `installer/payload/` from source (requires `arm-none-eabi-gcc` + Android NDK or Docker):
+Rebuild every open-source binary in `installer/payload/` from source and run the full `TEST1..TEST17` + payload verification suite (requires `arm-none-eabi-gcc` + Android NDK or Docker):
 
 ```sh
 ./installer/build_payload.sh
@@ -186,4 +278,9 @@ All original code and documentation are released under the **MIT License** — s
 
 **AnalG3N** ([`https://codeberg.org/yi5/AnalG3N`](https://codeberg.org/yi5/AnalG3N)) is derived from **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)** (`Copyright (c) 2026 LAP87`, MIT).
 
-"DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. AnalG3N is an independent open-source project for personally owned hardware and is not affiliated with or endorsed by DJI.
+<br>
+
+<div align="center">
+  <img src="docs/media/analg3n-logo.svg" width="132" alt="AnalG3N"><br>
+  <sub>Built for FPV pilots · "DJI", "Goggles N3", and "Goggles 3" are trademarks of DJI. AnalG3N is an independent open-source project for personally owned hardware and is not affiliated with or endorsed by DJI.</sub>
+</div>

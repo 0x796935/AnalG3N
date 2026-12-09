@@ -1,6 +1,6 @@
 /*
  * mod_display_hook — pass-through interposition of the Goggles 3 / N3 display
- * push + opt-in 1080p USB/TCP Live Screen Mirror streamer (original MIT code).
+ * push + opt-in 1080p USB/TCP Live Screen Mirror streamer (original code).
  *
  * Features:
  *   - Interposes duss_hal_display_push_frame via RTLD_NEXT so AnalG3N's menu
@@ -16,7 +16,8 @@
  *         AG3N framed packets with live FPS / push-count / encode-time telemetry.
  *       * Frees all buffers immediately when the client disconnects.
  *
- * License: MIT. Original code for AnalG3N (based on OpenDJI).
+ * License: GPL-3.0-or-later; contains MIT code (c) 2026 LAP87 (OpenDJI), see LICENSE.MIT.
+ * Original code for AnalG3N (based on OpenDJI).
  */
 #define _GNU_SOURCE
 #include <stdint.h>

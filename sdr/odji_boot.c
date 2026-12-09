@@ -15,7 +15,7 @@
  *   - Double-forks + closes fds 3..1023 + detaches (setsid) so dji_sys gets
  *     ZERO zombie processes, ZERO leaked fds, and <0.5 ms delay.
  *
- * License: MIT (OpenDJI).
+ * License: GPL-3.0-or-later (based on OpenDJI).
  */
 #include <stdint.h>
 #include <stddef.h>

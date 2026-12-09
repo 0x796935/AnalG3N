@@ -12,7 +12,8 @@ loads opt-in .so mods from /vendor, with a crash guard and kill switch" is
 documented publicly in natartos' README/MOD_SPEC. No source code from those
 projects is copied into mods/ — loader.c and api.h are original
 implementations. If any snippet is ever reused verbatim, that file must carry
-the AGPL-3.0 license and attribution instead of MIT (see mods/LICENSE).
+the AGPL-3.0 license and attribution instead of MIT/GPL-3.0 (see mods/LICENSE
+and ../LICENSE).
 
 DJI, Goggles, O4 are trademarks of DJI. This project is independent and not
 affiliated with or endorsed by DJI. No DJI vendor code or binaries are

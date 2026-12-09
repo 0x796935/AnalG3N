@@ -8,7 +8,7 @@
  *   - NEVER follows symlinks or removes directories (lstat + S_ISREG only)
  *   - NEVER removes calibration, NVRAM, stock backup, or config files
  *
- * License: MIT. Original code for AnalG3N (based on OpenDJI).
+ * License: GPL-3.0-or-later. Original code for AnalG3N (based on OpenDJI).
  */
 #ifndef ODJI_LOG_CLEANER_H
 #define ODJI_LOG_CLEANER_H

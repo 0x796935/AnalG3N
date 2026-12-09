@@ -1,6 +1,6 @@
 /*
  * mod_input-guard — suppress stock EW input while AnalG3N menu or Analog video is active
- * (original MIT code).
+ * (original code).
  *
  * Kernel EVIOCGRAB is denied by SELinux, so stock input is suppressed cleanly at
  * libew_gls.so's PLT boundary (verified R_AARCH64_JUMP_SLOT on Goggles 3 01.00.1600
@@ -18,7 +18,8 @@
  * Early LD_PRELOAD safety: no constructor runs fopen/pthread_create; the
  * interposition hot path uses only lock-free atomics and raw syscalls.
  *
- * License: MIT. Original code; no vendor code is copied.
+ * License: GPL-3.0-or-later; contains MIT code (c) 2026 LAP87 (OpenDJI), see LICENSE.MIT.
+ * Original code; no vendor code is copied.
  */
 #define _GNU_SOURCE
 #include <stdint.h>

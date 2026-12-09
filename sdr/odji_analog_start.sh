@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # odji_analog_start.sh — AnalG3N Standalone Volatile Launcher for DJI Goggles 3 & N3
 # https://codeberg.org/yi5/AnalG3N (Based on OpenDJI — https://github.com/LAP87/OpenDJI, MIT License)
+# License: GPL-3.0-or-later; contains MIT code (c) 2026 LAP87 (OpenDJI), see LICENSE.MIT.
 #
 # Deploys the 100% volatile Analog Source stack to /data/local/tmp/odji/ (ZERO /vendor or
 # /system writes — rebooting the goggles always restores 100% stock DJI O4 firmware):

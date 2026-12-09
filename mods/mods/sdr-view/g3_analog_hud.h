@@ -14,7 +14,7 @@
  *   - Icon   : Design #4 exact chamfered DJI Goggles 3 + +/-13 deg V-stance top
  *              paddles (A2/A3) + center +/-45 deg crossed X patches (R0='/' & R1='\')
  *
- * License: MIT. Original code for AnalG3N (based on OpenDJI).
+ * License: GPL-3.0-or-later. Original code for AnalG3N (based on OpenDJI).
  */
 #ifndef ODJI_G3_ANALOG_HUD_H
 #define ODJI_G3_ANALOG_HUD_H

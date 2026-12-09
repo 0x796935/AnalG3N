@@ -1,6 +1,6 @@
 /*
  * mod_cal_hide — Surgical O4 "Camera Calibration" live-view capsule banner filter
- * with default 15-second auto-hide after O4 connection (original MIT code for AnalG3N).
+ * with default 15-second auto-hide after O4 connection (original code for AnalG3N).
  *
  * Modes (/data/local/tmp/odji/cal-hide.mode, default when missing = auto 15s):
  *   - auto / auto=15 (DEFAULT): shows the O4 camera calibration banner for 15 s
@@ -16,7 +16,7 @@
  * GetStatusContentSky / GetStatusContentGnd are NEVER hooked, so the notice
  * stays visible on the Status page and all critical warnings pass untouched.
  *
- * License: MIT. Original code for AnalG3N (based on OpenDJI); no vendor code copied.
+ * License: GPL-3.0-or-later. Original code for AnalG3N (based on OpenDJI); no vendor code copied.
  */
 #define _GNU_SOURCE
 #include <stdint.h>

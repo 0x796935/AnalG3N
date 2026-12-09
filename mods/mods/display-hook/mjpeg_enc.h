@@ -6,7 +6,7 @@
  * with standard Annex K Huffman & quality-scaled quantization tables.
  * Input pixel format: uint32_t 0xAARRGGBB (DJI Goggles 3 DMA-BUF native format).
  *
- * License: MIT. Original code for AnalG3N (based on OpenDJI).
+ * License: GPL-3.0-or-later. Original code for AnalG3N (based on OpenDJI).
  */
 #ifndef AG3N_MJPEG_ENC_H
 #define AG3N_MJPEG_ENC_H

@@ -1,5 +1,10 @@
 # Changelog
 
+## License change: MIT -> GPL-3.0-or-later
+
+- AnalG3N is now licensed under **GPL-3.0-or-later** (`LICENSE`). Earlier releases remain available under MIT.
+- The original OpenDJI MIT notice (`Copyright (c) 2026 LAP87`) is preserved in `LICENSE.MIT` and `mods/LICENSE`; unmodified OpenDJI files keep their MIT headers, and modified files note that they contain MIT code.
+
 ## v9.1 (Latest: 10.24 MSPS 3:2 Dual-Ant MRC, 4-Mode Deinterlacer, Vertical-Lock Fixes & 4:3 Side Antenna HUD)
 
 - **10.24 MSPS 3:2 Complex-Interpolated Color Pipeline & Half-Updated DMA Beat Fix (`sdr/s2_ap_hook.c`, `sdr/fm_cvbs_demod.{c,h}`, `sdr/s2_sdr_daemon.c`, `TEST19` & `TEST20`):**

@@ -1,7 +1,7 @@
 /*
  * analog_menu.c — AnalG3N Edge-Anchored Cascade UI (Analog FPV + QoL Suite).
  *
- * Original MIT code for AnalG3N (based on OpenDJI).
+ * Original code for AnalG3N (based on OpenDJI).
  *
  * UX Architecture (DJI Native Cascade):
  *   - Anchored cleanly to the LEFT edge (or RIGHT edge via Menu Side setting).
@@ -27,7 +27,8 @@
  *   - Built-in Safe Internal Diagnostic Log Cleaner (log_cleaner.h; never touches SD)
  *   - Hot-reloadable themes including Night Green (phosphor green night palette)
  *
- * License: MIT. Original code; no vendor code is copied or redistributed.
+ * License: GPL-3.0-or-later; contains MIT code (c) 2026 LAP87 (OpenDJI), see LICENSE.MIT.
+ * Original code; no vendor code is copied or redistributed.
  */
 
 #define _GNU_SOURCE

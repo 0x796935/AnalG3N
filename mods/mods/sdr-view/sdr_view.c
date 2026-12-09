@@ -18,7 +18,8 @@
  *       * Short-press BACK while watching live Analog video: cancel out & revert
  *         to stock DJI O4 digital RF ("set-mode digital" -> revert popup)
  *
- * License: MIT. Original code for OpenDJI.
+ * License: GPL-3.0-or-later; contains MIT code (c) 2026 LAP87 (OpenDJI), see LICENSE.MIT.
+ * Original code for OpenDJI.
  */
 #define _GNU_SOURCE
 #include <stdint.h>

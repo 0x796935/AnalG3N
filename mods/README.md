@@ -1,6 +1,6 @@
 # odji-mods — On-Device Mod Framework for DJI Goggles N3 / Goggles 3
 
-> **Status:** Active MIT-licensed mod framework (`libodji_loader.so` + 7 UI/SDR
+> **Status:** Active mod framework (`libodji_loader.so` + 7 UI/SDR
 > mods) built with Android NDK r27c (API 28, bionic). Zero DJI vendor code or
 > binaries are included or redistributed.
 >
@@ -21,8 +21,9 @@ analog SDR stack ([`../sdr/README.md`](../sdr/README.md)).
 
 An `LD_PRELOAD` loader (`libodji_loader.so`) runs inside `dji_glasses`, manages
 a boot crash guard and kill switch, and loads opt-in `*.so` mods implementing
-`odji_mod_entry()`. Everything here is original MIT code; see `NOTICE` for
-pattern attribution.
+`odji_mod_entry()`. Everything here is original code: the OpenDJI parts are MIT (LAP87, see
+`LICENSE`), AnalG3N changes are GPL-3.0-or-later (see `../LICENSE`); see
+`NOTICE` for pattern attribution.
 
 ```text
 host PC (Linux/Windows)                       goggles (Android 9, aarch64)
@@ -58,7 +59,7 @@ mods/host/*.py                                /data/local/tmp/odji/ (or /vendor/
 ```text
 mods/
 ├── README.md              This file
-├── LICENSE                MIT license
+├── LICENSE                MIT license (original OpenDJI code, LAP87)
 ├── NOTICE                 Pattern attribution (no third-party code copied)
 ├── api.h                  Mod API (odji_mod_t, flag toggles, render health)
 ├── hookkit.h              AArch64 inline hook helpers

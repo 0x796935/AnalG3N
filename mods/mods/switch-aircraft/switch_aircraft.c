@@ -18,7 +18,7 @@
  *     "set-mode digital" (which displays the revert popup and hardware-resets
  *     Sparrow2 back to stock DJI O4 digital RF).
  *
- * License: MIT. Original code for OpenDJI.
+ * License: GPL-3.0-or-later. Original code for OpenDJI.
  */
 #define _GNU_SOURCE
 #include <stdint.h>

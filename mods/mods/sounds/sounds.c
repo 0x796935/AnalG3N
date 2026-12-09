@@ -20,7 +20,8 @@
  *     pack=0..5     AnalG3N sound profile (0=stock, 1=tick, 2=chime,
  *                   3=retro, 4=stealth, 5=chirp)
  *
- * License: MIT. Original code for AnalG3N (based on OpenDJI); no vendor code copied.
+ * License: GPL-3.0-or-later; contains MIT code (c) 2026 LAP87 (OpenDJI), see LICENSE.MIT.
+ * Original code for AnalG3N (based on OpenDJI); no vendor code copied.
  */
 #define _GNU_SOURCE
 #include <stdint.h>

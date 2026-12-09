@@ -9,7 +9,7 @@
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.1%2010.24M%20MRC%20%2B%20Deint-00A89B?style=flat-square&labelColor=1B2430" alt="Release v9.1 10.24M Dual-MRC and Deinterlacer"></a>
   <a href="#supported-hardware"><img src="https://img.shields.io/badge/Goggles-DJI%20G3%20%7C%20N3-0284C7?style=flat-square&labelColor=1B2430" alt="DJI Goggles 3 and N3"></a>
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/SECURITY.md"><img src="https://img.shields.io/badge/RF%20Mode-100%25%20RX--Only-16A34A?style=flat-square&labelColor=1B2430" alt="100% RX-Only"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-D97706?style=flat-square&labelColor=1B2430" alt="MIT License"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-D97706?style=flat-square&labelColor=1B2430" alt="GPL-3.0 License"></a>
   <a href="https://github.com/LAP87/OpenDJI"><img src="https://img.shields.io/badge/Fork%20of-LAP87%2FOpenDJI-6366F1?style=flat-square&logo=github&logoColor=white&labelColor=1B2430" alt="Fork of LAP87/OpenDJI"></a>
 </p>
 
@@ -25,7 +25,7 @@
 
 > [!NOTE]
 > **Primary Repository & Attribution:** **AnalG3N** is maintained on **[Codeberg (`codeberg.org/yi5/AnalG3N`)](https://codeberg.org/yi5/AnalG3N)** and automatically mirrored to **[GitHub](https://github.com/0x796935/AnalG3N)**.
-> It is an independent MIT-licensed fork of **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)**. All original upstream Sparrow2 die research, DUML/root tooling, and the `odji-mods` loader architecture belong to **[LAP87](https://github.com/LAP87/OpenDJI)**.
+> It is an independent GPL-3.0-licensed fork of **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)**. All original upstream Sparrow2 die research, DUML/root tooling, and the `odji-mods` loader architecture belong to **[LAP87](https://github.com/LAP87/OpenDJI)**.
 
 ---
 
@@ -251,9 +251,9 @@ Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.1** streams dua
 
 | Directory | Contents |
 |---|---|
-| [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click Installer, prebuilt MIT payload (mods, 7 themes, 7 wallpapers), `build_payload.sh`, and 4-tier recovery menu |
+| [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click Installer, prebuilt open-source payload (mods, 7 themes, 7 wallpapers), `build_payload.sh`, and 4-tier recovery menu |
 | [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 hooks (`s2_ap_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, `fm_cvbs_demod`, `TEST1..TEST20` host verification suite |
-| [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | MIT `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI / QoL / Display mods |
+| [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI / QoL / Display mods |
 | [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (1080p USB Screen Mirror & OBS Preview), DUML, ADB root, and 9-gate `safe-restore` |
 | [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR DMA layouts, bootchain/SELinux, display compositor, and firmware matrices |
 | [`docs/media/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/docs/media) | Hero banner, live Goggles 3 captures, Cascade UI renders, SVG diagrams, icons, and muted bench showcase MP4 |
@@ -285,9 +285,9 @@ Rebuild every open-source binary in `installer/payload/` from source and run the
 
 ## License & Attribution
 
-All original code and documentation are released under the **MIT License** (see [`LICENSE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE) and [`mods/NOTICE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/NOTICE)).
+AnalG3N is licensed under the **GNU General Public License v3.0 or later** (see [`LICENSE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE)). This applies to all AnalG3N code and documentation and to the project as a whole.
 
-**AnalG3N** ([`https://codeberg.org/yi5/AnalG3N`](https://codeberg.org/yi5/AnalG3N)) is derived from **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)** (`Copyright (c) 2026 LAP87`, MIT).
+**AnalG3N** ([`https://codeberg.org/yi5/AnalG3N`](https://codeberg.org/yi5/AnalG3N)) is derived from **[LAP87/OpenDJI](https://github.com/LAP87/OpenDJI)**. Code taken from OpenDJI remains `Copyright (c) 2026 LAP87` and was received under the MIT License; that notice is kept in [`LICENSE.MIT`](https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE.MIT) and [`mods/LICENSE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/LICENSE), and files still marked `MIT` are unmodified OpenDJI code. Pattern attribution for the mod framework is in [`mods/NOTICE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/NOTICE). Releases before this change remain available under MIT.
 
 <br>
 

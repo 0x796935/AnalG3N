@@ -2,6 +2,7 @@
   AnalG3N — DJI Goggles 3 Analog FPV & QoL Suite Installer (v9.0)
   Primary Repo : https://codeberg.org/yi5/AnalG3N
   Based on OpenDJI (https://github.com/LAP87/OpenDJI, MIT License)
+  License      : GPL-3.0-or-later
 ========================================================================
 
 BEFORE YOU START (Firmware Requirement):

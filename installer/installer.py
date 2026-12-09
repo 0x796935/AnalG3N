@@ -25,7 +25,7 @@ Features:
   6. Built-in interactive maintenance menu (--menu): Uninstall, Reinstall/Repair,
      4-tier Emergency Backup Restore (including bit-exact 18-byte inverse), Status.
 
-License: MIT (OpenDJI). Strictly RX-only. Own hardware only.
+License: GPL-3.0-or-later. Strictly RX-only. Own hardware only.
 """
 from __future__ import annotations
 

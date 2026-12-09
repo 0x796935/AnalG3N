@@ -8,7 +8,7 @@
  * tables (YCbCr 4:2:0), and RIFF AVI 1.0 with periodic header checkpoints and
  * full idx1 seek table on close.
  *
- * License: MIT. Original code for AnalG3N (based on OpenDJI).
+ * License: GPL-3.0-or-later. Original code for AnalG3N (based on OpenDJI).
  */
 #ifndef AG3N_DVR_MJPEG_H
 #define AG3N_DVR_MJPEG_H

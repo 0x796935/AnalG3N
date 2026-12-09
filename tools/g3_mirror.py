@@ -33,7 +33,7 @@ Live Controls (terminal hotkeys OR Web Dashboard at http://127.0.0.1:8765):
   O : Open Web Control Panel in browser
   Q : Quit cleanly (finalizes active MP4 & restores goggles proximity auto-sleep)
 
-License: MIT. Original code for AnalG3N (based on OpenDJI).
+License: GPL-3.0-or-later. Original code for AnalG3N (based on OpenDJI).
 """
 from __future__ import annotations
 

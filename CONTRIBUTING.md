@@ -1,6 +1,6 @@
 # Contributing
 
-OpenDJI is MIT-licensed and owner-controlled. Small, focused pull requests are welcome.
+AnalG3N is licensed under GPL-3.0-or-later and owner-controlled. By submitting a contribution you agree to license it under GPL-3.0-or-later. Small, focused pull requests are welcome.
 
 ## What we accept
 

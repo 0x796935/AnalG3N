@@ -1,5 +1,5 @@
 /*
- * mod_background — moddable home background and screensaver (original MIT code).
+ * mod_background — moddable home background and screensaver (original code).
  *
  * The stock N3 UI opens its home picture and the three anti-burn-in
  * screensaver pictures from /system/etc/extern_bitmap:
@@ -24,7 +24,8 @@
  * home picture is read once at UI start; the screensaver is re-read as the
  * slideshow cycles, so a new idle picture applies live.
  *
- * License: MIT. Original code; the open/openat redirect idea is the same one
+ * License: GPL-3.0-or-later; contains MIT code (c) 2026 LAP87 (OpenDJI), see LICENSE.MIT.
+ * Original code; the open/openat redirect idea is the same one
  * documented for the N3 by the public DJI-GOGGLE-N3-ADB-ROOT-SHELL-APP; no code
  * is copied.
  */

@@ -692,8 +692,12 @@ static s16 g_demod_iq[245760 * 2];    /* DC-centered de-interleaved I/Q for lega
 static fm_cvbs_demod_t g_demod;
 static int g_demod_inited;
 static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
-static volatile int g_show_banner = 1; /* 1 = show top 16 px OSD bar, 0 = hide top bar */
-static volatile int g_ant_hud     = 1; /* 4:3 side antenna visual: 0 = OFF, 1 = LEFT, 2 = RIGHT */
+static volatile int g_show_banner = 0; /* 0 = hide top debug bar (default), 1 = show top 16 px OSD bar */
+static volatile int g_hud_side    = 1; /* 0 = OFF, 1 = RIGHT (default), 2 = LEFT */
+static volatile int g_hud_layout  = 0; /* 0 = ORIGINAL G3 BAR (default), 1 = SIDE MIDDLE (4:3) */
+static volatile int g_hud_font    = 0; /* 0 = DJI ITALIC, 1 = CLEAN SANS, 2 = TACTICAL, 3 = RETRO PIXEL */
+static volatile int g_hud_size    = 1; /* 0 = SMALL, 1 = MEDIUM (default), 2 = LARGE, 3 = XLARGE */
+static volatile int g_hud_color   = 0; /* 0 = AUTO SIGNAL, 1..7 = fixed color palette */
 static int g_invert_fm    = 0;        /* 0 = standard FPV FM polarity, 1 = inverted */
 static int g_std_override = 0;        /* 0 = AUTO, 1 = NTSC, 2 = PAL */
 static volatile int g_video_mode  = 0; /* 0 = QUALITY (Color ~31FPS), 1 = FAST B/W (7.68M ~40FPS), 2 = RAW CLR */
@@ -784,7 +788,8 @@ static u32 *shm_acquire_draw_buf(u32 *out_slot)
 
 static void shm_commit_draw_buf_band(u32 slot, u32 mode, u32 freq_mhz, s32 sig_db,
                                      u32 ant_sel, u32 hsync_score, u32 seq,
-                                     u32 dirty_y0, u32 dirty_y1, u32 flags)
+                                     u32 dirty_y0, u32 dirty_y1, u32 flags,
+                                     u32 hud_meta)
 {
     if (g_shm) {
         g_shm->magic       = SDR_SHM_MAGIC;
@@ -799,6 +804,7 @@ static void shm_commit_draw_buf_band(u32 slot, u32 mode, u32 freq_mhz, s32 sig_d
         g_shm->dirty_y0    = dirty_y0;
         g_shm->dirty_y1    = dirty_y1;
         g_shm->flags       = flags;
+        g_shm->reserved3   = hud_meta;
         g_shm_slot         = slot & 1u;
         __atomic_store_n(&g_shm->active_idx, slot & 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_shm->seq, seq, __ATOMIC_RELEASE);
@@ -822,7 +828,7 @@ static void shm_commit_draw_buf(u32 slot, u32 mode, u32 freq_mhz, s32 sig_db,
                                 u32 ant_sel, u32 hsync_score, u32 seq)
 {
     shm_commit_draw_buf_band(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score,
-                             seq, 0u, CANVAS_H, 0u);
+                             seq, 0u, CANVAS_H, 0u, 0u);
 }
 
 /* Tiny 5x7 ASCII bitmap font (mixed-case + digits + symbols) for canvas HUD */
@@ -903,178 +909,22 @@ static void px_text_buf(u32 *dst, u32 x, u32 y, const char *s, u32 col)
     }
 }
 
-static void px_fill_clip(u32 *dst, u32 x, u32 y, u32 w, u32 h, u32 col, u32 dy0, u32 dy1)
+static u32 band_lbl_to_idx(const char *lbl)
 {
-    u32 y0 = y < dy0 ? dy0 : y;
-    u32 y1 = y + h;
-    if (y1 > dy1) y1 = dy1;
-    if (y1 > CANVAS_H) y1 = CANVAS_H;
-    u32 x1 = x + w;
-    if (x1 > CANVAS_W) x1 = CANVAS_W;
-    for (u32 yy = y0; yy < y1; yy++) {
-        u32 *row = &dst[yy * CANVAS_W];
-        for (u32 xx = x; xx < x1; xx++) row[xx] = col;
-    }
-}
-
-static void px_text_clip(u32 *dst, u32 x, u32 y, const char *s, u32 col, u32 dy0, u32 dy1)
-{
-    while (*s && x + 6u <= CANVAS_W) {
-        for (u32 r = 0u; r < 7u; r++) {
-            u32 yy = y + r;
-            if (yy < dy0 || yy >= dy1 || yy >= CANVAS_H) continue;
-            u8 bits = font5x7_row(*s, (int)r);
-            u32 *row = &dst[yy * CANVAS_W];
-            for (u32 c = 0u; c < 5u; c++) {
-                if ((bits & (0x10u >> c)) && (x + c) < CANVAS_W)
-                    row[x + c] = col;
-            }
-        }
-        x += 6u;
-        s++;
-    }
-}
-
-/* Compact 4:3 pillarbox Antenna Visual (68x124 canvas px = 204x372 on 1080p OLED):
- * drawn strictly inside the unused left (x=6..73) or right (x=566..633) black bar
- * with zero video pixels obscured and row-clipped cleanly to [dy0..dy1) for SYNC4. */
-#define ANT_HUD_Y0 118u
-#define ANT_HUD_H  124u
-#define ANT_HUD_W  68u
-
-static void draw_ant_hud_band(u32 *dst, int side, u32 ant_sel, u32 auto_ant_idx,
-                              s32 sig_db, const char *band_lbl, u32 ch_num, int cvbs_ok,
-                              int recording, u64 dvr_sec, u32 dy0, u32 dy1)
-{
-    if (side != 1 && side != 2) return;
-    if (dy1 <= ANT_HUD_Y0 || dy0 >= (ANT_HUD_Y0 + ANT_HUD_H)) return;
-
-    const u32 bx = (side == 1) ? 6u : (CANVAS_W - 6u - ANT_HUD_W);
-    const u32 by = ANT_HUD_Y0;
-    const u32 bw = ANT_HUD_W;
-    const u32 bh = ANT_HUD_H;
-
-    u32 act_mask = 0u;
-    if (ant_sel >= 5u)      act_mask = 0x03u; /* DUAL MRC: ANT2 + ANT3 */
-    else if (ant_sel == 0u) act_mask = 1u << (auto_ant_idx & 3u);
-    else                    act_mask = 1u << ((ant_sel - 1u) & 3u);
-
-    const u32 col_bg     = 0xff09111au;
-    const u32 col_border = 0xff1e3448u;
-    const u32 col_div    = 0xff162838u;
-    const u32 col_on     = cvbs_ok ? ((ant_sel >= 5u) ? 0xff28f29cu : 0xff2ae8ffu) : 0xffffb830u;
-    const u32 col_glow   = cvbs_ok ? ((ant_sel >= 5u) ? 0xff126844u : 0xff105e70u) : 0xff6e4c14u;
-    const u32 col_off    = 0xff273748u;
-    const u32 col_body   = 0xff121f2cu;
-    const u32 col_rim    = 0xff2f4a62u;
-
-    /* Card backdrop, subtle 1 px border, top accent bar */
-    px_fill_clip(dst, bx, by, bw, bh, col_bg, dy0, dy1);
-    px_fill_clip(dst, bx, by, bw, 1u, col_border, dy0, dy1);
-    px_fill_clip(dst, bx, by + bh - 1u, bw, 1u, col_border, dy0, dy1);
-    px_fill_clip(dst, bx, by, 1u, bh, col_border, dy0, dy1);
-    px_fill_clip(dst, bx + bw - 1u, by, 1u, bh, col_border, dy0, dy1);
-    px_fill_clip(dst, bx + 1u, by + 1u, bw - 2u, 2u, cvbs_ok ? col_on : col_glow, dy0, dy1);
-
-    /* Mode header */
-    const char *hdr = (ant_sel >= 5u) ? "MRC 2+3" : ((ant_sel == 0u) ? "AUTO RX" : "FIX ANT");
-    px_text_clip(dst, bx + 13u, by + 6u, hdr, col_on, dy0, dy1);
-    px_fill_clip(dst, bx + 4u, by + 16u, bw - 8u, 1u, col_div, dy0, dy1);
-
-    /* Stylized Goggles 3 top paddles: A2 (left) & A3 (right) */
-    const u32 ax[2] = { bx + 15u, bx + 49u };
-    for (u32 k = 0u; k < 2u; k++) {
-        int on = (act_mask & (1u << k)) != 0u;
-        if (on) {
-            /* Radiating RF wave arcs above active paddle */
-            px_fill_clip(dst, ax[k] - 2u, by + 19u, 8u, 1u, col_glow, dy0, dy1);
-            px_fill_clip(dst, ax[k] - 3u, by + 20u, 1u, 1u, col_glow, dy0, dy1);
-            px_fill_clip(dst, ax[k] + 6u, by + 20u, 1u, 1u, col_glow, dy0, dy1);
-            px_fill_clip(dst, ax[k] - 1u, by + 21u, 6u, 1u, col_on,   dy0, dy1);
-            px_fill_clip(dst, ax[k] - 1u, by + 24u, 6u, 15u, col_glow, dy0, dy1);
-        }
-        px_fill_clip(dst, ax[k] + 1u, by + 23u, 2u, 1u,  on ? col_on : col_off, dy0, dy1);
-        px_fill_clip(dst, ax[k],      by + 24u, 4u, 15u, on ? col_on : col_off, dy0, dy1);
-    }
-    /* Coherent MRC bridge indicator between A2 & A3 in DUAL mode */
-    if (ant_sel >= 5u) {
-        for (u32 xx = ax[0] + 6u; xx + 2u < ax[1]; xx += 4u)
-            px_fill_clip(dst, xx, by + 31u, 2u, 1u, col_glow, dy0, dy1);
-        px_fill_clip(dst, bx + 33u, by + 29u, 2u, 5u, col_on, dy0, dy1);
-        px_fill_clip(dst, bx + 31u, by + 31u, 6u, 1u, col_on, dy0, dy1);
-    }
-
-    /* Stylized Goggles visor silhouette (48x18 at bx+10, by+39) with nose bridge notch */
-    px_fill_clip(dst, bx + 11u, by + 39u, 46u, 1u,  col_rim,  dy0, dy1);
-    px_fill_clip(dst, bx + 10u, by + 40u, 48u, 16u, col_body, dy0, dy1);
-    px_fill_clip(dst, bx + 10u, by + 40u, 1u,  16u, col_rim,  dy0, dy1);
-    px_fill_clip(dst, bx + 57u, by + 40u, 1u,  16u, col_rim,  dy0, dy1);
-    px_fill_clip(dst, bx + 11u, by + 56u, 19u, 1u,  col_rim,  dy0, dy1);
-    px_fill_clip(dst, bx + 38u, by + 56u, 19u, 1u,  col_rim,  dy0, dy1);
-    /* Nose bridge cutout */
-    px_fill_clip(dst, bx + 30u, by + 54u, 8u,  3u,  col_bg,   dy0, dy1);
-    px_fill_clip(dst, bx + 31u, by + 53u, 6u,  1u,  col_rim,  dy0, dy1);
-    px_fill_clip(dst, bx + 30u, by + 54u, 1u,  2u,  col_rim,  dy0, dy1);
-    px_fill_clip(dst, bx + 37u, by + 54u, 1u,  2u,  col_rim,  dy0, dy1);
-
-    /* Internal patch antennas inside visor: R0 (left) & R1 (right) */
-    const u32 rx[2] = { bx + 15u, bx + 41u };
-    for (u32 k = 0u; k < 2u; k++) {
-        int on = (act_mask & (1u << (k + 2u))) != 0u;
-        u32 rim_c = on ? col_on : col_off;
-        u32 in_c  = on ? col_glow : 0xff080f16u;
-        px_fill_clip(dst, rx[k],      by + 44u, 12u, 8u, rim_c, dy0, dy1);
-        px_fill_clip(dst, rx[k] + 1u, by + 45u, 10u, 6u, in_c,  dy0, dy1);
-        if (on) px_fill_clip(dst, rx[k] + 3u, by + 47u, 6u, 2u, col_on, dy0, dy1);
-    }
-
-    px_fill_clip(dst, bx + 4u, by + 60u, bw - 8u, 1u, col_div, dy0, dy1);
-
-    /* Four live antenna status rows (A2, A3, R0, R1) with 6-segment signal meter */
-    static const char *const anames[4] = { "A2", "A3", "R0", "R1" };
-    s32 bars_active = (sig_db + 96) / 11;
-    if (bars_active < 1) bars_active = 1;
-    if (bars_active > 6) bars_active = 6;
-    if (!cvbs_ok && sig_db <= -85) bars_active = 1;
-    u32 bar_col = (bars_active <= 1) ? 0xffff4848u : ((bars_active <= 2) ? 0xffffb830u : col_on);
-
-    for (u32 k = 0u; k < 4u; k++) {
-        u32 ry = by + 64u + k * 11u;
-        int on = (act_mask & (1u << k)) != 0u;
-        if (on) px_fill_clip(dst, bx + 3u, ry - 1u, bw - 6u, 9u, 0xff0f2330u, dy0, dy1);
-        px_fill_clip(dst, bx + 6u, ry + 1u, 4u, 5u, on ? col_on : 0xff1e2d3bu, dy0, dy1);
-        px_text_clip(dst, bx + 13u, ry, anames[k], on ? 0xffeef8ffu : 0xff4f6478u, dy0, dy1);
-        for (s32 b = 0; b < 6; b++) {
-            u32 sx = bx + 30u + (u32)b * 5u;
-            u32 sh = (u32)(2 + (b * 5) / 6); /* stepped ascending bars: 2..6 px tall */
-            u32 sy = ry + 6u - sh;
-            u32 sc = (on && b < bars_active) ? bar_col : 0xff152230u;
-            px_fill_clip(dst, sx, sy, 4u, sh, sc, dy0, dy1);
-        }
-    }
-
-    /* Footer divider + compact REC or channel/RSSI readout */
-    px_fill_clip(dst, bx + 4u, by + 108u, bw - 8u, 1u, col_div, dy0, dy1);
-    if (recording) {
-        u32 mm = (u32)((dvr_sec / 60ULL) % 100ULL);
-        u32 ss = (u32)(dvr_sec % 60ULL);
-        char rb[16];
-        rb[0] = 'R'; rb[1] = 'E'; rb[2] = 'C'; rb[3] = ' ';
-        rb[4] = (char)('0' + (mm / 10u)); rb[5] = (char)('0' + (mm % 10u));
-        rb[6] = ':';
-        rb[7] = (char)('0' + (ss / 10u)); rb[8] = (char)('0' + (ss % 10u));
-        rb[9] = 0;
-        px_fill_clip(dst, bx + 3u, by + 110u, bw - 6u, 11u, 0xff3b0b0bu, dy0, dy1);
-        if ((dvr_sec & 1ULL) == 0ULL) px_fill_clip(dst, bx + 5u, by + 113u, 4u, 5u, 0xffff3838u, dy0, dy1);
-        px_text_clip(dst, bx + 11u, by + 112u, rb, 0xffffd8d8u, dy0, dy1);
-    } else {
-        char ft[24], *fp = ft;
-        fp = buf_str(fp, band_lbl);
-        fp = buf_u64(fp, ch_num);
-        fp = buf_str(fp, " ");
-        fp = buf_s64(fp, sig_db);
-        fp = buf_str(fp, "dB");
-        px_text_clip(dst, bx + 7u, by + 112u, ft, cvbs_ok ? 0xff8ab4ccu : 0xff6a7f92u, dy0, dy1);
+    if (!lbl || !lbl[0]) return 4u; /* R default */
+    switch (lbl[0]) {
+    case 'A': return 0u;
+    case 'B': return 1u;
+    case 'E': return 2u;
+    case 'F': return 3u;
+    case 'R': return 4u;
+    case 'L': return 5u;
+    case 'X': return 6u;
+    case 'H': return 7u;
+    case 'U': return 8u;
+    case 'O': return 9u;
+    case 'D': return 10u;
+    default:  return 4u;
     }
 }
 
@@ -1216,32 +1066,21 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     }
 
     const int show_banner = __atomic_load_n(&g_show_banner, __ATOMIC_RELAXED) ? 1 : 0;
-    const int ant_hud     = __atomic_load_n(&g_ant_hud, __ATOMIC_RELAXED);
+    int hud_side          = __atomic_load_n(&g_hud_side, __ATOMIC_RELAXED);
+    int hud_layout        = __atomic_load_n(&g_hud_layout, __ATOMIC_RELAXED);
+    int hud_font          = __atomic_load_n(&g_hud_font, __ATOMIC_RELAXED);
+    int hud_size          = __atomic_load_n(&g_hud_size, __ATOMIC_RELAXED);
+    int hud_color         = __atomic_load_n(&g_hud_color, __ATOMIC_RELAXED);
+    if (hud_side < 0 || hud_side > 2) hud_side = 1;
+    hud_layout = hud_layout ? 1 : 0;
+    if (hud_font < 0 || hud_font > 3) hud_font = 0;
+    if (hud_size < 0 || hud_size > 3) hud_size = 1;
+    if (hud_color < 0 || hud_color > 7) hud_color = 0;
     const int recording   = __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0;
-    const int side_hud    = (!g_aspect_16_9 && (ant_hud == 1 || ant_hud == 2)) ? ant_hud : 0;
+    const u64 dvr_sec     = (recording && g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
+                                ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
 
-    static int s_prev_side_hud = -1;
-    int hud_layout_changed = (side_hud != s_prev_side_hud);
-    if (hud_layout_changed) {
-        s_prev_side_hud = side_hud;
-        if (!g_aspect_16_9) {
-            /* Wipe both side HUD regions in SHM before sflags flips so sdr-view never copies stale pixels */
-            px_fill_clip(dst, 0u,   ANT_HUD_Y0 - 2u, 80u, ANT_HUD_H + 4u, 0xff000000u, 0u, CANVAS_H);
-            px_fill_clip(dst, 560u, ANT_HUD_Y0 - 2u, 80u, ANT_HUD_H + 4u, 0xff000000u, 0u, CANVAS_H);
-        }
-    }
-
-    /* Draw 4:3 pillarbox Antenna Visual cleanly clipped to [dy0..dy1) (or full HUD on layout change) */
-    u64 dvr_sec = (recording && g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
-                      ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
-    if (side_hud) {
-        draw_ant_hud_band(dst, side_hud, ant_sel, g_auto_ant_idx, sig_db, band_lbl, ch_num,
-                          cvbs_ok, recording, dvr_sec,
-                          hud_layout_changed ? 0u : dy0,
-                          hud_layout_changed ? CANVAS_H : dy1);
-    }
-
-    /* Draw optional compact top OSD strip (16 px) on top strip or full-frame updates */
+    /* Draw optional compact top debug OSD strip (16 px, OFF by default) */
     if (is_first && show_banner) {
         px_fill_buf(dst, 0, 0, CANVAS_W, 16, 0xff08121c);
         char hud[128], *p = hud;
@@ -1284,10 +1123,9 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         }
         px_text_buf(dst, 8, 5, hud, cvbs_ok ? 0xffe8f7ff : 0xff9ec0d8);
     }
-    /* Keep REC pill visible when recording (if top bar hidden and side HUD not already showing it) */
-    if (is_first && recording && (show_banner || !side_hud)) {
-        u64 sec = (g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
-                      ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
+    /* Legacy 640x360 REC pill only when native 1080p G3 Analog HUD is OFF */
+    if (is_first && recording && hud_side == 0) {
+        u64 sec = dvr_sec;
         u32 mm = (u32)((sec / 60ULL) % 100ULL);
         u32 ss = (u32)(sec % 60ULL);
         char rb[24];
@@ -1304,22 +1142,48 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         dvr_submit_frame(dst);
     }
     /* SHM flags:
-     *   bit 0: 4:3 pillarboxed
-     *   bit 1: rolling multi-strip beam-racing active
-     *   bit 2: live signal is 59.94 Hz NTSC (sticky to last locked standard -> zero OLED timing flicker!)
-     *   bit 3: locked field-complete marker (only when cvbs_ok so Genlock never hunts on snow!)
-     *   bit 4: left 4:3 pillarbox hosts live Antenna HUD
-     *   bit 5: right 4:3 pillarbox hosts live Antenna HUD */
+     *   bit 0     : 4:3 pillarboxed
+     *   bit 1     : rolling multi-strip beam-racing active
+     *   bit 2     : live signal is 59.94 Hz NTSC
+     *   bit 3     : locked field-complete marker
+     *   bit 4     : left 4:3 pillarbox hosts SIDE MIDDLE HUD
+     *   bit 5     : right 4:3 pillarbox hosts SIDE MIDDLE HUD
+     *   bit 6     : native 1080p G3 Analog HUD enabled (hud_side != 0)
+     *   bits 8..9 : hud_font (0..3)
+     *   bits 10..11: hud_size (0..3)
+     *   bits 12..14: hud_color (0..7)
+     *   bit 15    : hud_layout (0=G3 BAR, 1=SIDE MIDDLE)
+     *   bits 16..17: hud_side (0=OFF, 1=RIGHT, 2=LEFT) */
     int std_ntsc = cvbs_ok ? ((g_demod.detected_std == CVBS_STD_NTSC) ? 1 : 0)
                            : (g_locked_ntsc ? 1 : 0);
+    int left_mid  = (!g_aspect_16_9 && hud_side == 2 && hud_layout == 1) ? 1 : 0;
+    int right_mid = (!g_aspect_16_9 && hud_side == 1 && hud_layout == 1) ? 1 : 0;
     u32 sflags = (g_aspect_16_9 ? 0u : 1u) |
                  (is_strip ? 2u : 0u) |
                  (std_ntsc ? 4u : 0u) |
                  ((cvbs_ok && is_last) ? 8u : 0u) |
-                 ((side_hud == 1) ? 16u : 0u) |
-                 ((side_hud == 2) ? 32u : 0u);
+                 (left_mid  ? 16u : 0u) |
+                 (right_mid ? 32u : 0u) |
+                 ((hud_side != 0) ? 64u : 0u) |
+                 (((u32)hud_font   & 3u) << 8)  |
+                 (((u32)hud_size   & 3u) << 10) |
+                 (((u32)hud_color  & 7u) << 12) |
+                 (((u32)hud_layout & 1u) << 15) |
+                 (((u32)hud_side   & 3u) << 16);
+    /* Packed native 1080p HUD metadata in sdr_shm_buf.reserved3 (zero ABI break!) */
+    u32 dvr_clamp = (dvr_sec > 8191ULL) ? 8191u : (u32)dvr_sec;
+    u32 ch_m1     = (ch_num >= 1u && ch_num <= 8u) ? (ch_num - 1u) : 0u;
+    u32 hud_meta  = (g_auto_ant_idx & 3u) |
+                    ((band_lbl_to_idx(band_lbl) & 0xfu) << 2) |
+                    ((ch_m1 & 7u) << 6) |
+                    ((cvbs_ok ? 1u : 0u) << 9) |
+                    ((recording ? 1u : 0u) << 10) |
+                    ((dvr_clamp & 0x1fffu) << 11) |
+                    (((u32)hud_side & 3u) << 24) |
+                    ((show_banner ? 1u : 0u) << 26) |
+                    (1u << 27); /* G3H_META_VALID_BIT */
     shm_commit_draw_buf_band(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score,
-                             seq, dy0, dy1, sflags);
+                             seq, dy0, dy1, sflags, hud_meta);
 }
 
 static void render_live_video_canvas(u32 freq_mhz, const char *band_lbl, u32 ch_num,
@@ -2077,11 +1941,35 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
         } else if (starts_with(line, "banner=")) {
             int v = parse_dec(line + 7);
             __atomic_store_n(&g_show_banner, v ? 1 : 0, __ATOMIC_RELAXED);
-        } else if (starts_with(line, "ant_hud=")) {
-            int v = parse_dec(line + 8);
+        } else if (starts_with(line, "hud_side=")) {
+            int v = parse_dec(line + 9);
             if (v < 0) v = 0;
             if (v > 2) v = 2;
-            __atomic_store_n(&g_ant_hud, v, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_hud_side, v, __ATOMIC_RELAXED);
+        } else if (starts_with(line, "hud_layout=")) {
+            int v = parse_dec(line + 11) ? 1 : 0;
+            __atomic_store_n(&g_hud_layout, v, __ATOMIC_RELAXED);
+        } else if (starts_with(line, "hud_font=")) {
+            int v = parse_dec(line + 9);
+            if (v < 0) v = 0;
+            if (v > 3) v = 3;
+            __atomic_store_n(&g_hud_font, v, __ATOMIC_RELAXED);
+        } else if (starts_with(line, "hud_size=")) {
+            int v = parse_dec(line + 9);
+            if (v < 0) v = 0;
+            if (v > 3) v = 3;
+            __atomic_store_n(&g_hud_size, v, __ATOMIC_RELAXED);
+        } else if (starts_with(line, "hud_color=")) {
+            int v = parse_dec(line + 10);
+            if (v < 0) v = 0;
+            if (v > 7) v = 7;
+            __atomic_store_n(&g_hud_color, v, __ATOMIC_RELAXED);
+        } else if (starts_with(line, "ant_hud=")) {
+            int v = parse_dec(line + 8);
+            if (v == 0)      { __atomic_store_n(&g_hud_side, 0, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 0, __ATOMIC_RELAXED); }
+            else if (v == 1) { __atomic_store_n(&g_hud_side, 1, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 0, __ATOMIC_RELAXED); }
+            else if (v == 2) { __atomic_store_n(&g_hud_side, 2, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 1, __ATOMIC_RELAXED); }
+            else if (v == 3) { __atomic_store_n(&g_hud_side, 1, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 1, __ATOMIC_RELAXED); }
         } else if (starts_with(line, "standard=")) {
             g_std_override = parse_dec(line + 9);
         } else if (starts_with(line, "video_mode=")) {
@@ -3258,17 +3146,36 @@ static void dvr_write_all(int fd, const void *buf, size_t len)
     }
 }
 
+static int dir_exists(const char *path)
+{
+    s64 fd = sys_open(path, O_RDONLY, 0);
+    if (fd >= 0) { sys_close((int)fd); return 1; }
+    return 0;
+}
+
 static int dvr_open_clip(char path_out[128])
 {
-    static const char *const ROOTS[2] = { "/sdcard/DCIM/AnalG3N", ODJI_DIR "/dvr" };
-    sys_mkdir("/sdcard/DCIM", 0775);
-    sys_mkdir("/sdcard/DCIM/AnalG3N", 0775);
+    const char *roots[4];
+    int n_roots = 0;
+    if (dir_exists("/mnt/media_rw/sdcard0/DCIM")) {
+        sys_mkdir("/mnt/media_rw/sdcard0/DCIM/AnalG3N", 0775);
+        roots[n_roots++] = "/mnt/media_rw/sdcard0/DCIM/AnalG3N";
+    }
+    if (dir_exists("/sdcard/DCIM")) {
+        sys_mkdir("/sdcard/DCIM/AnalG3N", 0775);
+        roots[n_roots++] = "/sdcard/DCIM/AnalG3N";
+    }
+    if (dir_exists("/mnt/media_rw/emulated/DCIM")) {
+        sys_mkdir("/mnt/media_rw/emulated/DCIM/AnalG3N", 0775);
+        roots[n_roots++] = "/mnt/media_rw/emulated/DCIM/AnalG3N";
+    }
     sys_mkdir(ODJI_DIR "/dvr", 0775);
+    roots[n_roots++] = ODJI_DIR "/dvr";
 
-    for (int ri = 0; ri < 2; ri++) {
+    for (int ri = 0; ri < n_roots; ri++) {
         for (u32 num = 1u; num <= 9999u; num++) {
             char *p = path_out;
-            p = buf_str(p, ROOTS[ri]);
+            p = buf_str(p, roots[ri]);
             p = buf_str(p, "/AnalG3N_");
             *p++ = (char)('0' + ((num / 1000u) % 10u));
             *p++ = (char)('0' + ((num / 100u)  % 10u));
@@ -3460,11 +3367,10 @@ int c_main(int argc, char **argv)
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     size_t cmd_pos = 0u;
     {
-        static char tmpc[16384];
         s64 cfd = sys_open(PATH_ANALOG_CMD, O_RDONLY, 0);
         if (cfd >= 0) {
-            s64 n = sys_read((int)cfd, tmpc, sizeof(tmpc));
-            if (n > 0) cmd_pos = (size_t)n;
+            s64 sz = sys_lseek((int)cfd, 0, SEEK_END);
+            if (sz > 0) cmd_pos = (size_t)sz;
             sys_close((int)cfd);
         }
     }
@@ -3610,17 +3516,23 @@ int c_main(int argc, char **argv)
             }
         }
 
-        /* 2. Check /data/local/tmp/odji/analog.cmd for new lines */
+        /* 2. Check /data/local/tmp/odji/analog.cmd for new lines (lseek-based: works at ANY file size!) */
         {
             static char cbuf[16384];
             s64 cfd = sys_open(PATH_ANALOG_CMD, O_RDONLY, 0);
             if (cfd >= 0) {
-                s64 cn = sys_read((int)cfd, cbuf, sizeof(cbuf) - 1);
+                s64 fsz = sys_lseek((int)cfd, 0, SEEK_END);
+                if (fsz < 0) fsz = 0;
+                if ((size_t)fsz < cmd_pos) cmd_pos = 0u; /* truncated */
+                s64 cn = 0;
+                if ((size_t)fsz > cmd_pos) {
+                    sys_lseek((int)cfd, (s64)cmd_pos, SEEK_SET);
+                    cn = sys_read((int)cfd, cbuf, sizeof(cbuf) - 1);
+                }
                 sys_close((int)cfd);
                 if (cn > 0) {
                     cbuf[cn] = 0;
-                    if ((size_t)cn < cmd_pos) cmd_pos = 0u; /* truncated */
-                    char *line = cbuf + cmd_pos;
+                    char *line = cbuf;
                     while (*line) {
                         char *nl = line;
                         while (*nl && *nl != '\n' && *nl != '\r') nl++;
@@ -3822,18 +3734,45 @@ int c_main(int argc, char **argv)
                             else if (starts_with(bv, "on") || starts_with(bv, "show")) on = 1;
                             else on = parse_dec(bv) ? 1 : 0;
                             __atomic_store_n(&g_show_banner, on, __ATOMIC_RELAXED);
+                        } else if (starts_with(line, "set-hud-cfg ")) {
+                            const char *p = line + 12;
+                            int vals[5] = { 1, 0, 0, 1, 0 };
+                            for (int k = 0; k < 5; k++) {
+                                while (*p == ' ') p++;
+                                if (!*p) break;
+                                vals[k] = parse_dec(p);
+                                while (*p && *p != ' ') p++;
+                            }
+                            if (vals[0] < 0 || vals[0] > 2) vals[0] = 1;
+                            vals[1] = vals[1] ? 1 : 0;
+                            if (vals[2] < 0 || vals[2] > 3) vals[2] = 0;
+                            if (vals[3] < 0 || vals[3] > 3) vals[3] = 1;
+                            if (vals[4] < 0 || vals[4] > 7) vals[4] = 0;
+                            __atomic_store_n(&g_hud_side,   vals[0], __ATOMIC_RELAXED);
+                            __atomic_store_n(&g_hud_layout, vals[1], __ATOMIC_RELAXED);
+                            __atomic_store_n(&g_hud_font,   vals[2], __ATOMIC_RELAXED);
+                            __atomic_store_n(&g_hud_size,   vals[3], __ATOMIC_RELAXED);
+                            __atomic_store_n(&g_hud_color,  vals[4], __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-ant-hud ")) {
                             const char *hv = line + 12;
-                            int h = 1;
-                            if (starts_with(hv, "off")) h = 0;
-                            else if (starts_with(hv, "left")) h = 1;
-                            else if (starts_with(hv, "right")) h = 2;
-                            else {
-                                h = parse_dec(hv);
-                                if (h < 0) h = 0;
-                                if (h > 2) h = 2;
+                            if (starts_with(hv, "off")) {
+                                __atomic_store_n(&g_hud_side, 0, __ATOMIC_RELAXED);
+                            } else if (starts_with(hv, "bottom") || starts_with(hv, "g3")) {
+                                __atomic_store_n(&g_hud_side, 1, __ATOMIC_RELAXED);
+                                __atomic_store_n(&g_hud_layout, 0, __ATOMIC_RELAXED);
+                            } else if (starts_with(hv, "left")) {
+                                __atomic_store_n(&g_hud_side, 2, __ATOMIC_RELAXED);
+                                __atomic_store_n(&g_hud_layout, 1, __ATOMIC_RELAXED);
+                            } else if (starts_with(hv, "right")) {
+                                __atomic_store_n(&g_hud_side, 1, __ATOMIC_RELAXED);
+                                __atomic_store_n(&g_hud_layout, 1, __ATOMIC_RELAXED);
+                            } else {
+                                int h = parse_dec(hv);
+                                if (h == 0)      { __atomic_store_n(&g_hud_side, 0, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 0, __ATOMIC_RELAXED); }
+                                else if (h == 1) { __atomic_store_n(&g_hud_side, 1, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 0, __ATOMIC_RELAXED); }
+                                else if (h == 2) { __atomic_store_n(&g_hud_side, 2, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 1, __ATOMIC_RELAXED); }
+                                else if (h == 3) { __atomic_store_n(&g_hud_side, 1, __ATOMIC_RELAXED); __atomic_store_n(&g_hud_layout, 1, __ATOMIC_RELAXED); }
                             }
-                            __atomic_store_n(&g_ant_hud, h, __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-standard ")) {
                             g_std_override = parse_dec(line + 13);
                         } else if (starts_with(line, "set-vmode ")) {
@@ -3890,7 +3829,7 @@ int c_main(int argc, char **argv)
                         line = nl + 1;
                         while (*line == '\n' || *line == '\r') line++;
                     }
-                    cmd_pos = (size_t)cn;
+                    cmd_pos += (size_t)cn;
                 }
             }
         }

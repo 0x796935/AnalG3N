@@ -4033,24 +4033,34 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         segs[primary_s].vs_orig  = segs[primary_s].dark_orig;
     }
 
-    /* Propagate exact vertical origin across verified Sparrow2 6.0000 ms (92,160-sample) DMA pauses!
-     * Strict kp=1 only, +-0.025 line (+-24 samples) tolerance -> eliminates wrong-kp vertical jumps! */
-    const double pause_6ms = fs_d * 0.006;
+    /* Propagate exact vertical origin across verified Sparrow2 DMA pauses:
+     *   - 6.0000 ms (737,280 B @ dup2=0, tol +-0.025 line)
+     *   - 3.0000 ms (737,280 B @ dup2=1, tol +-0.020 line)
+     *   - 10.600/10.667 ms SHARERAM ring wrap (tol +-0.020 line)
+     * All 3 are well separated mod L_exact on both NTSC and PAL (0% aliasing!). */
+    const double pause_6ms  = fs_d * 0.006;
+    const double pause_3ms  = fs_d * 0.003;
+    const double pause_ring = fs_d * ((fs < 12000000.0f) ? (162816.0 / 15360000.0) : (163840.0 / 15360000.0));
+    const double pauses[3]  = { pause_6ms, pause_3ms, pause_ring };
+    const double ptols[3]   = { 0.025,     0.020,     0.020 };
     for (int s = primary_s + 1; s < n_vsegs; s++) {
         if (segs[s].has_orig || !segs[s - 1].has_orig) continue;
         double L_avg   = 0.5 * (segs[s - 1].L_exact + segs[s].L_exact);
         double t_end_a = segs[s - 1].t0 + (double)(segs[s - 1].n_lines - 1) * segs[s - 1].L_exact;
         double dt_buf  = segs[s].t0 - t_end_a;
-        double dl_f    = (dt_buf + pause_6ms) / L_avg;
-        int    dl_i    = (dl_f >= 0.0) ? (int)(dl_f + 0.5) : (int)(dl_f - 0.5);
-        double err     = dl_f - (double)dl_i;
-        if (err < 0.0) err = -err;
-        if (err < 0.025) {
-            int fl_b0 = (segs[s - 1].n_lines - 1 - segs[s - 1].vs_orig + dl_i) % field_lines;
-            if (fl_b0 < 0) fl_b0 += field_lines;
-            segs[s].vs_orig  = (-fl_b0) % field_lines;
-            if (segs[s].vs_orig < 0) segs[s].vs_orig += field_lines;
-            segs[s].has_orig = 1;
+        for (int pi = 0; pi < 3; pi++) {
+            double dl_f = (dt_buf + pauses[pi]) / L_avg;
+            int    dl_i = (dl_f >= 0.0) ? (int)(dl_f + 0.5) : (int)(dl_f - 0.5);
+            double err  = dl_f - (double)dl_i;
+            if (err < 0.0) err = -err;
+            if (err < ptols[pi]) {
+                int fl_b0 = (segs[s - 1].n_lines - 1 - segs[s - 1].vs_orig + dl_i) % field_lines;
+                if (fl_b0 < 0) fl_b0 += field_lines;
+                segs[s].vs_orig  = (-fl_b0) % field_lines;
+                if (segs[s].vs_orig < 0) segs[s].vs_orig += field_lines;
+                segs[s].has_orig = 1;
+                break;
+            }
         }
     }
     for (int s = primary_s - 1; s >= 0; s--) {
@@ -4058,16 +4068,43 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         double L_avg   = 0.5 * (segs[s].L_exact + segs[s + 1].L_exact);
         double t_end_a = segs[s].t0 + (double)(segs[s].n_lines - 1) * segs[s].L_exact;
         double dt_buf  = segs[s + 1].t0 - t_end_a;
-        double dl_f    = (dt_buf + pause_6ms) / L_avg;
-        int    dl_i    = (dl_f >= 0.0) ? (int)(dl_f + 0.5) : (int)(dl_f - 0.5);
-        double err     = dl_f - (double)dl_i;
-        if (err < 0.0) err = -err;
-        if (err < 0.025) {
-            int fl_a_last = (0 - segs[s + 1].vs_orig - dl_i) % field_lines;
-            if (fl_a_last < 0) fl_a_last += field_lines;
-            segs[s].vs_orig  = (segs[s].n_lines - 1 - fl_a_last) % field_lines;
-            if (segs[s].vs_orig < 0) segs[s].vs_orig += field_lines;
-            segs[s].has_orig = 1;
+        for (int pi = 0; pi < 3; pi++) {
+            double dl_f = (dt_buf + pauses[pi]) / L_avg;
+            int    dl_i = (dl_f >= 0.0) ? (int)(dl_f + 0.5) : (int)(dl_f - 0.5);
+            double err  = dl_f - (double)dl_i;
+            if (err < 0.0) err = -err;
+            if (err < ptols[pi]) {
+                int fl_a_last = (0 - segs[s + 1].vs_orig - dl_i) % field_lines;
+                if (fl_a_last < 0) fl_a_last += field_lines;
+                segs[s].vs_orig  = (segs[s].n_lines - 1 - fl_a_last) % field_lines;
+                if (segs[s].vs_orig < 0) segs[s].vs_orig += field_lines;
+                segs[s].has_orig = 1;
+                break;
+            }
+        }
+    }
+
+    /* Guard against half-stale checkerboard tears: if DMA overruns shattered this field into
+     * multiple segments and verified segments cover < 50% of active video, return 0 cleanly BEFORE
+     * touching d->fb[] instead of overwriting only half the screen with a new frame! */
+    if (d->frames_completed >= 4u && n_vsegs > 1) {
+        const int first_act_chk = is_pal ? 23 : 20;
+        uint8_t cov[CVBS_OUT_H_MAX];
+        for (int y = 0; y < active_h; y++) cov[y] = 0u;
+        int cov_cnt = 0;
+        for (int s = 0; s < n_vsegs; s++) {
+            if (!segs[s].has_orig) continue;
+            for (int m = 0; m < segs[s].n_lines; m++) {
+                int fl = (m - segs[s].vs_orig) % field_lines;
+                if (fl < 0) fl += field_lines;
+                int y = fl - first_act_chk;
+                if (y >= 0 && y < active_h && !cov[y]) { cov[y] = 1u; cov_cnt++; }
+            }
+        }
+        if (cov_cnt < (active_h >> 1)) {
+            d->tbc_last_nsegs = n_vsegs;
+            d->tbc_has_vsync  = 0;
+            return 0;
         }
     }
 
@@ -5463,16 +5500,17 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
 
     /* Unified Full-Frame Interlaced Raster Pipeline (480p NTSC / 576p PAL -> 640x360, 0 ms latency!):
      *   - Mode 1 (ELA):      missing lines reconstructed at exact 0.50 midpoint via 3-dir MELA (zero phase shift!)
-     *   - Mode 2 (WEAVE):    missing lines taken directly from opposite-parity prev_fb (falls back to BOB if none)
-     *   - Mode 3 (ADAPTIVE): static = WEAVE, moving = MELA via YADIF-lite (falls back to MELA if no prev_fb) */
+     *   - Mode 2 (WEAVE):    missing lines taken directly from opposite-parity prev_fb (interlaced only; else BOB)
+     *   - Mode 3 (ADAPTIVE): static = WEAVE, moving = MELA via YADIF-lite (interlaced only; 240p uses clean MELA!) */
+    const int is_il = c->interlaced;
     const int use_full_frame = (dmode == CVBS_DEINT_ELA) ||
                                (dmode == CVBS_DEINT_ADAPTIVE) ||
-                               (dmode == CVBS_DEINT_WEAVE && c->prev_fb != (const uint32_t *)0);
+                               (is_il && dmode == CVBS_DEINT_WEAVE && c->prev_fb != (const uint32_t *)0);
     if (use_full_frame) {
         const int full_h = src_h * 2;
-        const int cur_p  = (dmode == CVBS_DEINT_ELA && !c->interlaced) ? 0 : (c->cur_parity & 1);
-        const int do_weave = (dmode == CVBS_DEINT_WEAVE && c->prev_fb != (const uint32_t *)0) ? 1 : 0;
-        const int do_adapt = (dmode == CVBS_DEINT_ADAPTIVE && c->prev_fb != (const uint32_t *)0) ? 1 : 0;
+        const int cur_p  = (!is_il) ? 0 : (c->cur_parity & 1);
+        const int do_weave = (is_il && dmode == CVBS_DEINT_WEAVE && c->prev_fb != (const uint32_t *)0) ? 1 : 0;
+        const int do_adapt = (is_il && dmode == CVBS_DEINT_ADAPTIVE && c->prev_fb != (const uint32_t *)0) ? 1 : 0;
         uint32_t miss_cache[CVBS_OUT_W];
         int cached_fy = -1;
 

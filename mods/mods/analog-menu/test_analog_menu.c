@@ -362,6 +362,8 @@ int main(int argc, char **argv)
     am_input(&ui, &s, &st, 103, 1000, g_theme_count);
     CHECK(ui.cat == AM_CAT_ANALOG, "DOWN wraps rail back to ANALOG");
     am_input(&ui, &s, &st, 103, 1000, g_theme_count);
+    CHECK(ui.cat == AM_CAT_HUD, "DOWN moves to ANALOG HUD");
+    am_input(&ui, &s, &st, 103, 1000, g_theme_count);
     CHECK(ui.cat == AM_CAT_AUDIO, "DOWN moves to AUDIO & BEEPS");
 
     /* OK enters Depth 1 (Submenu) */
@@ -542,44 +544,66 @@ int main(int argc, char **argv)
         int has_row_n3 = 0;
         for (int i = 0; i < cnt_n3; i++)
             if (rows_n3[i] == R_OLED_HZ) has_row_n3 = 1;
-        CHECK(has_row_n3 == 0 && cnt_n3 == 15, "N3 hides OLED REFRESH row");
+        CHECK(has_row_n3 == 0 && cnt_n3 == 13, "N3 hides OLED REFRESH row");
 
         g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
         const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
-        int oled_pos = -1, deint_pos = -1, bar_pos = -1, hud_pos = -1;
+        int oled_pos = -1, deint_pos = -1;
         for (int i = 0; i < cnt_g3; i++) {
             if (rows_g3[i] == R_OLED_HZ) oled_pos = i;
             if (rows_g3[i] == R_DEINTERLACE) deint_pos = i;
-            if (rows_g3[i] == R_TOP_BAR) bar_pos = i;
-            if (rows_g3[i] == R_ANT_HUD) hud_pos = i;
         }
         CHECK(deint_pos == 5, "DEINTERLACE row exposed at index 5");
-        CHECK(oled_pos == 7 && cnt_g3 == 16, "G3 exposes OLED REFRESH row at index 7");
-        CHECK(bar_pos == 9 && hud_pos == 10, "TOP INFO BAR and 4:3 ANTENNA HUD exposed after ANTENNA");
+        CHECK(oled_pos == 7 && cnt_g3 == 14, "G3 exposes OLED REFRESH row at index 7");
 
-        /* Test TOP INFO BAR toggle and 4:3 ANTENNA HUD picker + conf persistence */
-        am_settings_defaults(&s);
-        CHECK(s.banner == 1 && s.ant_hud == 1, "TOP INFO BAR defaults ON and 4:3 ANTENNA HUD defaults LEFT");
-        init_ui(&ui);
-        ui.cat = AM_CAT_ANALOG;
-        ui.depth = AM_DEPTH_SUB;
-        ui.sub_row[AM_CAT_ANALOG] = bar_pos;
-        rc = am_input(&ui, &s, &st, 28, 1510, g_theme_count);
-        CHECK(rc == AM_RES_APPLY && s.banner == 0 && ui.backend_dirty == 1 &&
-              strstr(ui.toast, "HIDDEN") != NULL, "TOP INFO BAR toggles OFF");
-        ui.sub_row[AM_CAT_ANALOG] = hud_pos;
-        CHECK(am_input(&ui, &s, &st, 28, 1515, g_theme_count) == AM_RES_NONE &&
-              ui.depth == AM_DEPTH_PICK && ui.pick_idx == 1, "OK opens 4:3 ANTENNA HUD picker at LEFT");
-        am_input(&ui, &s, &st, 103, 1515, g_theme_count); /* RIGHT (2) */
-        rc = am_input(&ui, &s, &st, 28, 1515, g_theme_count);
-        CHECK(rc == AM_RES_APPLY && s.ant_hud == 2 && ui.backend_dirty == 1 &&
-              strstr(ui.toast, "RIGHT") != NULL, "4:3 ANTENNA HUD commits RIGHT");
+        /* Test dedicated ANALOG HUD customization menu (side, layout, font, size, color, top bar + L/R quick cycle) */
         {
+            int hcnt = 0;
+            const int *hrows = am_cat_rows(AM_CAT_HUD, &hcnt);
+            CHECK(hcnt == 6 && hrows[0] == R_HUD_SIDE && hrows[1] == R_HUD_LAYOUT &&
+                  hrows[2] == R_HUD_FONT && hrows[3] == R_HUD_SIZE &&
+                  hrows[4] == R_HUD_COLOR && hrows[5] == R_TOP_BAR,
+                  "ANALOG HUD category order: SIDE, LAYOUT, FONT, SIZE, COLOR, TOP BAR");
+            am_settings_defaults(&s);
+            CHECK(s.banner == 0 && s.hud_side == G3H_SIDE_RIGHT && s.hud_layout == G3H_LAY_BAR &&
+                  s.hud_font == G3H_FONT_DJI_ITALIC && s.hud_size == G3H_SIZE_MEDIUM && s.hud_color == G3H_COL_AUTO,
+                  "ANALOG HUD defaults cleanly (debug bar OFF, RIGHT, G3 BAR, DJI ITALIC, MEDIUM, AUTO)");
+            init_ui(&ui);
+            ui.cat = AM_CAT_HUD;
+            ui.depth = AM_DEPTH_SUB;
+            ui.sub_row[AM_CAT_HUD] = 0; /* R_HUD_SIDE -> RIGHT -> LEFT via RIGHT key (105) */
+            rc = am_input(&ui, &s, &st, 105, 1510, g_theme_count);
+            CHECK(rc == AM_RES_APPLY && s.hud_side == G3H_SIDE_LEFT, "L/R quick-cycles HUD SIDE to LEFT");
+            ui.sub_row[AM_CAT_HUD] = 1; /* R_HUD_LAYOUT -> SIDE MIDDLE */
+            rc = am_input(&ui, &s, &st, 105, 1512, g_theme_count);
+            CHECK(rc == AM_RES_APPLY && s.hud_layout == G3H_LAY_SIDE_MID, "L/R quick-cycles HUD LAYOUT to SIDE MIDDLE");
+            ui.sub_row[AM_CAT_HUD] = 2; /* R_HUD_FONT -> TACTICAL via picker */
+            CHECK(am_input(&ui, &s, &st, 28, 1515, g_theme_count) == AM_RES_NONE &&
+                  ui.depth == AM_DEPTH_PICK && ui.pick_idx == 0, "OK opens HUD FONT picker");
+            am_input(&ui, &s, &st, 103, 1515, g_theme_count);
+            am_input(&ui, &s, &st, 103, 1515, g_theme_count);
+            rc = am_input(&ui, &s, &st, 28, 1515, g_theme_count);
+            CHECK(rc == AM_RES_APPLY && s.hud_font == G3H_FONT_TACTICAL, "HUD FONT commits TACTICAL");
+            ui.sub_row[AM_CAT_HUD] = 3; /* R_HUD_SIZE -> LARGE (2) */
+            rc = am_input(&ui, &s, &st, 105, 1518, g_theme_count);
+            CHECK(rc == AM_RES_APPLY && s.hud_size == G3H_SIZE_LARGE, "HUD SIZE steps to LARGE");
+            ui.sub_row[AM_CAT_HUD] = 4; /* R_HUD_COLOR -> WHITE (1) -> EMERALD (2) */
+            am_input(&ui, &s, &st, 105, 1520, g_theme_count);
+            rc = am_input(&ui, &s, &st, 105, 1522, g_theme_count);
+            CHECK(rc == AM_RES_APPLY && s.hud_color == G3H_COL_EMERALD, "HUD COLOR steps to EMERALD");
+            ui.sub_row[AM_CAT_HUD] = 5; /* R_TOP_BAR toggle ON */
+            rc = am_input(&ui, &s, &st, 28, 1525, g_theme_count);
+            CHECK(rc == AM_RES_APPLY && s.banner == 1, "TOP DEBUG BAR toggles ON");
+            /* Verify big live preview rect expands effective cascade bounds cleanly */
+            am_rect_t bnd = am_effective_cascade_rect(&s, &ui, g_theme_count);
+            CHECK(bnd.w > 1600, "ANALOG HUD expands composite rect for big live preview panel");
             char hbuf[2048];
             am_settings_t sp;
             am_settings_format(hbuf, sizeof hbuf, &s);
             am_settings_parse(hbuf, &sp);
-            CHECK(sp.banner == 0 && sp.ant_hud == 2, "banner and ant_hud persist via analog.conf");
+            CHECK(sp.banner == 1 && sp.hud_side == G3H_SIDE_LEFT && sp.hud_layout == G3H_LAY_SIDE_MID &&
+                  sp.hud_font == G3H_FONT_TACTICAL && sp.hud_size == G3H_SIZE_LARGE && sp.hud_color == G3H_COL_EMERALD,
+                  "all ANALOG HUD settings persist cleanly via analog.conf");
         }
 
         /* Test DEINTERLACE 4-mode picker (BOB -> ELA -> WEAVE -> ADAPTIVE) */

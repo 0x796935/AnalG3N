@@ -93,14 +93,14 @@ int main(int argc, char **argv)
         sv_blit_3x_direct_rows(surfs, 1, src, k * 90, (k + 1) * 90, 1, 0);
     assert(memcmp(fb, fb_band, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
 
-    /* 4:3 side Antenna HUD mask (bit1=LEFT, bit2=RIGHT on y=[116..244)) updates active sidebar only */
-    src[150 * SV_CANVAS_W + 20]  = 0xff28f29cu; /* left HUD pixel */
-    src[150 * SV_CANVAS_W + 600] = 0xff2ae8ffu; /* right HUD pixel */
-    sv_blit_3x_direct_rows(surfs, 1, src, 90, 180, 1 | 2, 0); /* LEFT HUD enabled */
-    assert(fb_band[(150 * 3) * SV_FRAME_W + (20 * 3)]  == 0xff28f29cu);
-    assert(fb_band[(150 * 3) * SV_FRAME_W + (600 * 3)] == 0xff000000u); /* right bar untouched */
-    sv_blit_3x_direct_rows(surfs, 1, src, 90, 180, 1 | 4, 0); /* RIGHT HUD enabled */
-    assert(fb_band[(150 * 3) * SV_FRAME_W + (600 * 3)] == 0xff2ae8ffu);
+    /* 4:3 side Antenna HUD mask (bit1=LEFT, bit2=RIGHT on y=[112..248)) updates active sidebar only */
+    src[180 * SV_CANVAS_W + 20]  = 0xff28f29cu; /* left HUD pixel */
+    src[180 * SV_CANVAS_W + 600] = 0xff2ae8ffu; /* right HUD pixel */
+    sv_blit_3x_direct_rows(surfs, 1, src, 110, 250, 1 | 2, 0); /* LEFT HUD enabled */
+    assert(fb_band[(180 * 3) * SV_FRAME_W + (20 * 3)]  == 0xff28f29cu);
+    assert(fb_band[(180 * 3) * SV_FRAME_W + (600 * 3)] == 0xff000000u); /* right bar untouched */
+    sv_blit_3x_direct_rows(surfs, 1, src, 110, 250, 1 | 4, 0); /* RIGHT HUD enabled */
+    assert(fb_band[(180 * 3) * SV_FRAME_W + (600 * 3)] == 0xff2ae8ffu);
     free(fb_band);
 
     /* Popup parsing tests */
@@ -133,6 +133,65 @@ int main(int argc, char **argv)
     sv_draw_popup(fb, SV_FRAME_W, SV_FRAME_H, &pop);
     assert(fb[SV_POP_Y * SV_FRAME_W + SV_POP_X] == 0xffffb830u); /* amber REVERT border */
     if (argc >= 3) dump_ppm(argv[2], fb, SV_FRAME_W, SV_FRAME_H);
+
+    /* Native 1080p DJI G3 Design #4 HUD unpack, customization (side/layout/font/size/color), and composite tests */
+    {
+        static g3h_cache_t hcache;
+        memset(&hcache, 0, sizeof(hcache));
+        g3h_params_t hp;
+        uint32_t sflags = 1u | 64u | (2u << 8) | (2u << 10) | (3u << 12) | (0u << 15) | (1u << 16);
+        uint32_t meta = (2u) | (4u << 2) | (4u << 6) | (1u << 9) | (1u << 10) |
+                        (84u << 11) | (1u << 24) | (0u << 26) | G3H_META_VALID_BIT;
+        g3h_unpack_params(sflags, meta, 5u, -36, 75, &hp);
+        assert(hp.is_4_3 == 1 && hp.hud_side == G3H_SIDE_RIGHT && hp.hud_layout == G3H_LAY_BAR);
+        assert(hp.hud_font == G3H_FONT_TACTICAL && hp.hud_size == G3H_SIZE_LARGE && hp.hud_color == G3H_COL_CYAN);
+        assert(hp.show_banner == 0 && hp.cvbs_ok == 1 && hp.recording == 1 && hp.dvr_sec == 84u && hp.bat_pct == 75);
+
+        for (size_t i = 0; i < (size_t)SV_FRAME_W * SV_FRAME_H; i++) fb[i] = 0xff223344u;
+        for (size_t i = 0; i < (size_t)SV_CANVAS_W * SV_CANVAS_H; i++) src[i] = 0xff223344u;
+        g3h_update_cache(&hcache, &hp);
+        assert(hcache.main_valid == 1 && hcache.rec_valid == 1);
+        assert(hcache.main_w > 450 && hcache.main_w <= 564); /* LARGE scale */
+        uint32_t *one[1] = { fb };
+        g3h_composite_band(&hcache, one, 1, src, 0, (int)SV_CANVAS_H);
+        assert(fb[0] == 0xff223344u);
+        int hud_lit = 0, rec_lit = 0;
+        for (int y = hcache.main_y; y < hcache.main_y + hcache.main_h; y++)
+            for (int x = hcache.main_x; x < hcache.main_x + hcache.main_w; x++)
+                if (fb[y * SV_FRAME_W + x] != 0xff223344u) hud_lit++;
+        for (int y = hcache.rec_y; y < hcache.rec_y + G3H_REC_H; y++)
+            for (int x = hcache.rec_x; x < hcache.rec_x + G3H_REC_W; x++)
+                if (fb[y * SV_FRAME_W + x] != 0xff223344u) rec_lit++;
+        assert(hud_lit > 3000 && rec_lit > 600);
+
+        /* Verify SIDE MIDDLE (LEFT, 4:3, RETRO PIXEL, XLARGE) stays centered inside left 0..240 pillarbox */
+        hp.hud_side = G3H_SIDE_LEFT;
+        hp.hud_layout = G3H_LAY_SIDE_MID;
+        hp.hud_font = G3H_FONT_RETRO_PX;
+        hp.hud_size = G3H_SIZE_XLARGE;
+        hp.hud_color = G3H_COL_AMBER;
+        hp.recording = 0;
+        for (size_t i = 0; i < (size_t)SV_FRAME_W * SV_FRAME_H; i++) fb[i] = 0xff000000u;
+        g3h_update_cache(&hcache, &hp);
+        assert(hcache.main_valid == 1 && hcache.rec_valid == 0);
+        assert(hcache.main_x >= 0 && (hcache.main_x + hcache.main_w) <= 240);
+        assert(hcache.main_y >= 340 && (hcache.main_y + hcache.main_h) <= 740); /* middle of side! */
+        g3h_composite_band(&hcache, one, 1, src, 0, (int)SV_CANVAS_H);
+        assert(fb[540 * SV_FRAME_W + 250] == 0xff000000u); /* video area untouched */
+
+        /* Verify G3 BAR on LEFT places horizontally at bottom-left of 4:3 frame */
+        hp.hud_layout = G3H_LAY_BAR;
+        hp.hud_font = G3H_FONT_CLEAN_SANS;
+        hp.hud_size = G3H_SIZE_SMALL;
+        g3h_update_cache(&hcache, &hp);
+        assert(hcache.main_valid == 1 && hcache.main_x == 256 && hcache.main_y > 960);
+
+        /* Verify OFF hides both main HUD and REC */
+        hp.hud_side = G3H_SIDE_OFF;
+        hp.recording = 1;
+        g3h_update_cache(&hcache, &hp);
+        assert(hcache.main_valid == 0 && hcache.rec_valid == 0);
+    }
 
     free(src);
     free(fb);

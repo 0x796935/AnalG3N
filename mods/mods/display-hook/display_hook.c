@@ -386,6 +386,52 @@ int odji_display_hook_push_sync(void (*blit_cb)(void *ctx), void *ctx)
     return rc;
 }
 
+/* True hardware double-buffered page-flip: blits into the INACTIVE DMA-BUF surface
+ * (while the OLED controller scans out g_last_buf -> 0% front-buffer tearing!), then
+ * atomically flips g_last_buf to that surface via duss_hal_display_push_frame.
+ * Falls back cleanly to g_last_buf until both EW surfaces have been observed. */
+__attribute__((visibility("default")))
+int odji_display_hook_push_flip(void (*blit_cb)(uint32_t *dst_surf, int is_backbuf, void *ctx),
+                                void *ctx)
+{
+    pthread_mutex_lock(&g_push_mtx);
+    if (!g_real)
+        g_real = (dh_push_fn)dlsym(RTLD_NEXT, "duss_hal_display_push_frame");
+    if (!g_have_args || !g_real) {
+        pthread_mutex_unlock(&g_push_mtx);
+        return -1;
+    }
+    void *push_buf = g_last_buf;
+    uint32_t *dst_va = __atomic_load_n(&g_active_vaddr, __ATOMIC_ACQUIRE);
+    int dst_idx = g_active_surf;
+    int is_back = 0;
+#ifndef ODJI_DISPLAY_HOOK_TEST
+    if (g_buf_map_cnt >= 2) {
+        for (int k = 0; k < g_buf_map_cnt; k++) {
+            if (g_buf_map[k].frame_buf != g_last_buf && g_buf_map[k].vaddr != NULL) {
+                push_buf = g_buf_map[k].frame_buf;
+                dst_va   = g_buf_map[k].vaddr;
+                dst_idx  = g_buf_map[k].surf_idx;
+                is_back  = 1;
+                break;
+            }
+        }
+    }
+#endif
+    if (blit_cb) blit_cb(dst_va, is_back, ctx);
+    if (is_back) {
+        g_last_buf = push_buf;
+        g_active_surf = dst_idx;
+        __atomic_store_n(&g_active_vaddr, dst_va, __ATOMIC_RELEASE);
+    }
+    dh_mirror_capture_locked(DH_FLAG_LIVE_PUSH);
+    g_pushes++;
+    int rc = g_real(g_last_handle, g_last_plane, push_buf);
+    pthread_mutex_unlock(&g_push_mtx);
+    if (rc == 0) odji_health_frame();
+    return rc;
+}
+
 /* ---- Keep OLED displays awake while a PC mirror client is connected ----
  *
  * Instead of spoofing ProximityManager (which would also enable off-head IMU
@@ -1266,6 +1312,7 @@ static void *dh_vsync_worker(void *arg)
     int      last_mode      = -1;
     int      last_ntsc      = -1;
     uint32_t seen_pseq      = 0u;
+    uint64_t last_pseq_us   = 0ULL;
     uint64_t last_cfg_us    = 0ULL;
     uint64_t switches       = 0ULL;
     dh_genlock_t gl;
@@ -1350,9 +1397,15 @@ static void *dh_vsync_worker(void *arg)
                 uint32_t pseq = __atomic_load_n(&g_analog_present_seq, __ATOMIC_ACQUIRE);
                 if (pseq != seen_pseq) {
                     seen_pseq = pseq;
+                    last_pseq_us = v_us;
                     uint64_t p_us = __atomic_load_n(&g_analog_present_us, __ATOMIC_ACQUIRE);
                     int next_slew = dh_genlock_step(&gl, p_us, v_us, period_us, v_us);
                     dh_select_timing(mode, ntsc, next_slew, &want_tm, &period_us);
+                } else if (gl.slew_state != 0 &&
+                           (last_pseq_us == 0ULL || v_us > last_pseq_us + 120000ULL)) {
+                    /* Signal lost / snow: return smoothly to steady nominal 100 Hz (0 timing thrashing) */
+                    dh_genlock_reset(&gl);
+                    dh_select_timing(mode, ntsc, 0, &want_tm, &period_us);
                 }
             } else {
                 usleep(20000);

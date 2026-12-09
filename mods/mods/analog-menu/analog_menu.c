@@ -52,6 +52,7 @@
 
 #include "api.h"
 #include "log_cleaner.h"
+#include "../sdr-view/g3_analog_hud.h"
 
 #define AM_FRAME_W 1920
 #define AM_FRAME_H 1080
@@ -88,7 +89,7 @@
 #define AM_SUB_VIS   9
 #define AM_POP_VIS   10
 
-#define AM_CAT_COUNT 5
+#define AM_CAT_COUNT 6
 #define AM_MAX_BGS   16
 
 /* ------------------------------------------------------------- types ---- */
@@ -129,7 +130,11 @@ typedef struct {
 
     /* Display & UI */
     int menu_side;       /* 0 LEFT, 1 RIGHT */
-    int ant_hud;         /* 4:3 side antenna visual: 0 OFF, 1 LEFT, 2 RIGHT */
+    int hud_side;        /* 0 OFF, 1 RIGHT (default), 2 LEFT */
+    int hud_layout;      /* 0 G3 BAR (original), 1 SIDE MIDDLE (4:3 pillarbox) */
+    int hud_font;        /* 0 DJI ITALIC, 1 CLEAN SANS, 2 TACTICAL, 3 RETRO PIXEL */
+    int hud_size;        /* 0 SMALL, 1 MEDIUM (default), 2 LARGE, 3 XLARGE */
+    int hud_color;       /* 0 AUTO SIGNAL, 1 WHITE, 2 EMERALD, 3 CYAN, 4 AMBER, 5 NIGHT GREEN, 6 CRIMSON, 7 VIOLET */
     int theme_idx;
     char theme[64];
     int night_stock_ui;  /* 1 = tint stock DJI UI/OSD Night Green, 0 = stock */
@@ -176,10 +181,11 @@ enum {
 
 enum {
     AM_CAT_ANALOG   = 0,
-    AM_CAT_AUDIO    = 1,
-    AM_CAT_DISPLAY  = 2,
-    AM_CAT_WARNINGS = 3,
-    AM_CAT_SYSTEM   = 4
+    AM_CAT_HUD      = 1,
+    AM_CAT_AUDIO    = 2,
+    AM_CAT_DISPLAY  = 3,
+    AM_CAT_WARNINGS = 4,
+    AM_CAT_SYSTEM   = 5
 };
 
 /* Return codes from am_input() */
@@ -770,8 +776,12 @@ void am_settings_defaults(am_settings_t *s)
     s->sound_pack      = 0;
     s->hide_cam_cal    = 1; /* AUTO (15S) default */
 
-    s->banner = 1;
-    s->ant_hud = 1; /* 4:3 side antenna visual: LEFT default */
+    s->banner     = 0; /* Top debug bar OFF by default */
+    s->hud_side   = G3H_SIDE_RIGHT;
+    s->hud_layout = G3H_LAY_BAR;
+    s->hud_font   = G3H_FONT_DJI_ITALIC;
+    s->hud_size   = G3H_SIZE_MEDIUM;
+    s->hud_color  = G3H_COL_AUTO;
     s->signal_readout = 2;
     s->without_signal = 0;
     s->dvr_source = 0;
@@ -870,11 +880,29 @@ void am_settings_parse(const char *text, am_settings_t *s)
     am_get_int(text, "sound_pack", &s->sound_pack);
     am_get_int(text, "hide_cam_cal", &s->hide_cam_cal);
 
-    /* Legacy compatibility + Analog HUD */
+    /* Analog HUD customization (with seamless legacy ant_hud= migration) */
     am_get_int(text, "banner", &s->banner);
-    am_get_int(text, "ant_hud", &s->ant_hud);
-    s->banner  = s->banner ? 1 : 0;
-    s->ant_hud = am_clampi(s->ant_hud, 0, 2);
+    if (am_find_key(text, "hud_side")) {
+        am_get_int(text, "hud_side", &s->hud_side);
+        am_get_int(text, "hud_layout", &s->hud_layout);
+        am_get_int(text, "hud_font", &s->hud_font);
+        am_get_int(text, "hud_size", &s->hud_size);
+        am_get_int(text, "hud_color", &s->hud_color);
+    } else {
+        int leg = -1;
+        if (am_get_int(text, "ant_hud", &leg)) {
+            if (leg == 0)      { s->hud_side = G3H_SIDE_OFF;   s->hud_layout = G3H_LAY_BAR; }
+            else if (leg == 1) { s->hud_side = G3H_SIDE_RIGHT; s->hud_layout = G3H_LAY_BAR; }
+            else if (leg == 2) { s->hud_side = G3H_SIDE_LEFT;  s->hud_layout = G3H_LAY_SIDE_MID; }
+            else if (leg == 3) { s->hud_side = G3H_SIDE_RIGHT; s->hud_layout = G3H_LAY_SIDE_MID; }
+        }
+    }
+    s->banner     = s->banner ? 1 : 0;
+    s->hud_side   = am_clampi(s->hud_side, 0, 2);
+    s->hud_layout = am_clampi(s->hud_layout, 0, 1);
+    s->hud_font   = am_clampi(s->hud_font, 0, G3H_FONT_COUNT - 1);
+    s->hud_size   = am_clampi(s->hud_size, 0, G3H_SIZE_COUNT - 1);
+    s->hud_color  = am_clampi(s->hud_color, 0, G3H_COL_COUNT - 1);
     am_get_int(text, "signal_readout", &s->signal_readout);
     am_get_int(text, "without_signal", &s->without_signal);
     am_get_int(text, "dvr_source", &s->dvr_source);
@@ -932,7 +960,8 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "night_stock_ui=%d\nbrightness=%d\nhome_bg=%s\nidle_bg=%s\nbg_rev=%d\n"
         "dji_menu_beeps=%d\ndji_warnings=%d\nodji_menu_beeps=%d\n"
         "sound_vol=%d\nsound_pack=%d\nhide_cam_cal=%d\n"
-        "banner=%d\nant_hud=%d\nsignal_readout=%d\nwithout_signal=%d\ndvr_source=%d\n"
+        "banner=%d\nhud_side=%d\nhud_layout=%d\nhud_font=%d\nhud_size=%d\nhud_color=%d\n"
+        "signal_readout=%d\nwithout_signal=%d\ndvr_source=%d\n"
         "dvr_log=%d\ndvr_quality=%d\ndebug=%d\ncontrast=%d\nsaturation=%d\n"
         "mirror=%d\nflip=%d\npreset_slot=%d\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
@@ -941,7 +970,8 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         s->night_stock_ui, s->brightness, s->home_bg, s->idle_bg, s->bg_rev,
         s->dji_menu_beeps, s->dji_warnings, s->odji_menu_beeps,
         s->sound_vol, s->sound_pack, s->hide_cam_cal,
-        s->banner, s->ant_hud, s->signal_readout, s->without_signal, s->dvr_source,
+        s->banner, s->hud_side, s->hud_layout, s->hud_font, s->hud_size, s->hud_color,
+        s->signal_readout, s->without_signal, s->dvr_source,
         s->dvr_log, s->dvr_quality, s->debug, s->contrast, s->saturation,
         s->mirror, s->flip, s->preset_slot);
 }
@@ -994,7 +1024,9 @@ static int am_scan_found(const am_status_t *st, int band, int ch)
 enum {
     /* Analog FPV */
     R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_OLED_HZ,
-    R_ANTENNA, R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID,
+    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID,
+    /* Analog HUD Customization */
+    R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR,
     /* Audio & Beeps */
     R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET,
     /* Display & UI */
@@ -1029,22 +1061,36 @@ static const char *const AM_CAL_MODE_NAMES[3] = {
 };
 
 static const char *const AM_CAT_NAMES[AM_CAT_COUNT] = {
-    "ANALOG FPV", "AUDIO & BEEPS", "DISPLAY & UI", "WARNINGS & QOL", "SYSTEM & LOGS"
+    "ANALOG FPV", "ANALOG HUD", "AUDIO & BEEPS", "DISPLAY & UI", "WARNINGS & QOL", "SYSTEM & LOGS"
 };
 
 static const int AM_CAT_ANALOG_G3[20] = {
     R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_OLED_HZ,
-    R_ANTENNA, R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1
+    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1
 };
 
 static const int AM_CAT_ROWS[AM_CAT_COUNT][20] = {
     { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_ANTENNA,
-      R_TOP_BAR, R_ANT_HUD, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
+      R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
+    { R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR, -1 },
     { R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET, -1 },
     { R_THEME, R_NIGHT_STOCK, R_MENU_SIDE, R_HOME_BG, R_IDLE_BG, R_BRIGHT, -1 },
     { R_HIDE_CAL, R_CAL_CRIT_INFO, R_CAL_STAT_INFO, R_STARTUP, -1 },
     { R_CLEAN_LOGS, R_RESCAN_LOGS, R_STATS, R_DIAG, R_SD_SAFE_INFO, R_ABOUT, -1 }
 };
+
+static const char *const AM_HUD_FONT_SHORT[G3H_FONT_COUNT] = {
+    "DJI ITALIC", "CLEAN SANS", "TACTICAL", "RETRO PIXEL"
+};
+static const char *const AM_HUD_SIZE_SHORT[G3H_SIZE_COUNT] = {
+    "SMALL 80%", "MEDIUM 100%", "LARGE 120%", "XLARGE 135%"
+};
+static const char *const AM_HUD_COLOR_NAMES[G3H_COL_COUNT] = {
+    "AUTO SIGNAL", "STOCK WHITE", "EMERALD", "CYAN",
+    "AMBER", "NIGHT GREEN", "CRIMSON", "VIOLET"
+};
+static int am_hud_side_val_to_pick(int v) { return v == G3H_SIDE_RIGHT ? 0 : (v == G3H_SIDE_LEFT ? 1 : 2); }
+static int am_hud_side_pick_to_val(int p) { return p == 0 ? G3H_SIDE_RIGHT : (p == 1 ? G3H_SIDE_LEFT : G3H_SIDE_OFF); }
 
 static const int *am_cat_rows(int cat, int *count)
 {
@@ -1075,13 +1121,18 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
     case R_ASPECT:        return (am_row_meta_t){ "ASPECT RATIO", AM_RK_CHOICE, 0 };
     case R_OLED_HZ:       return (am_row_meta_t){ "OLED REFRESH", AM_RK_CHOICE, 0 };
     case R_ANTENNA:       return (am_row_meta_t){ "ANTENNA", AM_RK_CHOICE, 0 };
-    case R_TOP_BAR:       return (am_row_meta_t){ "TOP INFO BAR", AM_RK_TOGGLE, 0 };
-    case R_ANT_HUD:       return (am_row_meta_t){ "4:3 ANTENNA HUD", AM_RK_CHOICE, 0 };
     case R_GAIN:          return (am_row_meta_t){ "RX GAIN", AM_RK_CHOICE, 0 };
     case R_STANDARD:      return (am_row_meta_t){ "TV STANDARD", AM_RK_CHOICE, 0 };
     case R_FINE:          return (am_row_meta_t){ "FINE TUNE", AM_RK_CHOICE, 0 };
     case R_SEARCH:        return (am_row_meta_t){ "AUTO SEARCH 5.8G", AM_RK_ACTION, 0 };
     case R_CH_GRID:       return (am_row_meta_t){ "CHANNEL GRID", AM_RK_ACTION, 0 };
+
+    case R_HUD_SIDE:      return (am_row_meta_t){ "HUD SIDE", AM_RK_CHOICE, 0 };
+    case R_HUD_LAYOUT:    return (am_row_meta_t){ "HUD LAYOUT", AM_RK_CHOICE, 0 };
+    case R_HUD_FONT:      return (am_row_meta_t){ "HUD FONT", AM_RK_CHOICE, 0 };
+    case R_HUD_SIZE:      return (am_row_meta_t){ "HUD SIZE", AM_RK_CHOICE, 0 };
+    case R_HUD_COLOR:     return (am_row_meta_t){ "HUD COLOR", AM_RK_CHOICE, 0 };
+    case R_TOP_BAR:       return (am_row_meta_t){ "TOP DEBUG BAR", AM_RK_TOGGLE, 0 };
 
     case R_DJI_BEEPS:     return (am_row_meta_t){ "DJI MENU BEEPS", AM_RK_TOGGLE, 0 };
     case R_DJI_WARNS:     return (am_row_meta_t){ "DJI WARNING TONES", AM_RK_TOGGLE, 0 };
@@ -1130,6 +1181,14 @@ static void am_cat_badge(int cat, const am_settings_t *s, const am_status_t *st,
             snprintf(buf, n, "%s%d  %dM", AM_BANDS[s->band], s->channel + 1, s->freq_mhz);
         else
             snprintf(buf, n, "DIGITAL O4");
+        break;
+    case AM_CAT_HUD:
+        if (s->hud_side == G3H_SIDE_OFF)
+            snprintf(buf, n, "HUD OFF");
+        else
+            snprintf(buf, n, "%s  %s",
+                     s->hud_side == G3H_SIDE_LEFT ? "LEFT" : "RIGHT",
+                     s->hud_layout == G3H_LAY_SIDE_MID ? "MID" : "BAR");
         break;
     case AM_CAT_AUDIO:
         if (s->sound_vol <= 0 || (!s->dji_menu_beeps && !s->dji_warnings && !s->odji_menu_beeps))
@@ -1197,14 +1256,26 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
         if (s->antenna == 0 && !g_has_oled_100hz) snprintf(buf, n, "AUTO 2CH");
         else snprintf(buf, n, "%s", ant[am_clampi(s->antenna, 0, 5)]);
         return;
+    case R_HUD_SIDE:
+        snprintf(buf, n, "%s",
+                 s->hud_side == G3H_SIDE_RIGHT ? "RIGHT" :
+                 (s->hud_side == G3H_SIDE_LEFT ? "LEFT" : "OFF"));
+        return;
+    case R_HUD_LAYOUT:
+        snprintf(buf, n, "%s", s->hud_layout == G3H_LAY_SIDE_MID ? "SIDE MIDDLE" : "G3 BAR (ORIG)");
+        return;
+    case R_HUD_FONT:
+        snprintf(buf, n, "%s", AM_HUD_FONT_SHORT[am_clampi(s->hud_font, 0, G3H_FONT_COUNT - 1)]);
+        return;
+    case R_HUD_SIZE:
+        snprintf(buf, n, "%s", AM_HUD_SIZE_SHORT[am_clampi(s->hud_size, 0, G3H_SIZE_COUNT - 1)]);
+        return;
+    case R_HUD_COLOR:
+        snprintf(buf, n, "%s", AM_HUD_COLOR_NAMES[am_clampi(s->hud_color, 0, G3H_COL_COUNT - 1)]);
+        return;
     case R_TOP_BAR:
         snprintf(buf, n, "%s", s->banner ? "SHOW" : "HIDE");
         return;
-    case R_ANT_HUD: {
-        static const char *const ah[3] = { "OFF", "LEFT", "RIGHT" };
-        snprintf(buf, n, "%s", ah[am_clampi(s->ant_hud, 0, 2)]);
-        return;
-    }
     case R_GAIN:
         if (s->gain == 0) snprintf(buf, n, "AUTO");
         else              snprintf(buf, n, "%d / 10", s->gain);
@@ -1295,7 +1366,11 @@ static int am_pick_count(int row_id, int theme_count)
     case R_ASPECT:      return 3;
     case R_OLED_HZ:    return 3;
     case R_ANTENNA:    return g_has_oled_100hz ? 6 : 4;
-    case R_ANT_HUD:    return 3; /* OFF, LEFT, RIGHT */
+    case R_HUD_SIDE:   return 3; /* RIGHT, LEFT, OFF */
+    case R_HUD_LAYOUT: return 2; /* G3 BAR (ORIG), SIDE MIDDLE (4:3) */
+    case R_HUD_FONT:   return G3H_FONT_COUNT;
+    case R_HUD_SIZE:   return G3H_SIZE_COUNT;
+    case R_HUD_COLOR:  return G3H_COL_COUNT;
     case R_GAIN:       return 11; /* AUTO, 1..10 */
     case R_STANDARD:   return 3;
     case R_FINE:       return 8;  /* AUTO, -3..+3 */
@@ -1320,7 +1395,11 @@ static int am_pick_current(int row_id, const am_settings_t *s)
     case R_ASPECT:      return am_clampi(s->aspect, 0, 2);
     case R_OLED_HZ:    return am_clampi(s->oled_hz_mode, 0, 2);
     case R_ANTENNA:    return am_ant_val_to_pick(am_clampi(s->antenna, 0, 5));
-    case R_ANT_HUD:    return am_clampi(s->ant_hud, 0, 2);
+    case R_HUD_SIDE:   return am_hud_side_val_to_pick(s->hud_side);
+    case R_HUD_LAYOUT: return am_clampi(s->hud_layout, 0, 1);
+    case R_HUD_FONT:   return am_clampi(s->hud_font, 0, G3H_FONT_COUNT - 1);
+    case R_HUD_SIZE:   return am_clampi(s->hud_size, 0, G3H_SIZE_COUNT - 1);
+    case R_HUD_COLOR:  return am_clampi(s->hud_color, 0, G3H_COL_COUNT - 1);
     case R_GAIN:       return am_clampi(s->gain, 0, 10);
     case R_STANDARD:   return am_clampi(s->standard, 0, 2);
     case R_FINE:       return (s->fine_tune == 99) ? 0 : am_clampi(s->fine_tune + 4, 1, 7);
@@ -1399,13 +1478,26 @@ static void am_pick_label(int row_id, int idx, const am_settings_t *s,
         else snprintf(buf, n, "%s", a[am_clampi(val, 0, 5)]);
         return;
     }
-    case R_ANT_HUD: {
-        static const char *const ah[3] = {
-            "OFF (CLEAN 4:3)", "LEFT SIDEBAR", "RIGHT SIDEBAR"
-        };
-        snprintf(buf, n, "%s", ah[am_clampi(idx, 0, 2)]);
+    case R_HUD_SIDE: {
+        static const char *const hs[3] = { "RIGHT SIDE (G3)", "LEFT SIDE", "OFF (HIDDEN)" };
+        snprintf(buf, n, "%s", hs[am_clampi(idx, 0, 2)]);
         return;
     }
+    case R_HUD_LAYOUT: {
+        static const char *const hl[2] = { "ORIGINAL G3 BAR", "MIDDLE OF SIDES (4:3)" };
+        snprintf(buf, n, "%s", hl[am_clampi(idx, 0, 1)]);
+        return;
+    }
+    case R_HUD_FONT:
+        snprintf(buf, n, "%s", AM_HUD_FONT_SHORT[am_clampi(idx, 0, G3H_FONT_COUNT - 1)]);
+        return;
+    case R_HUD_SIZE:
+        snprintf(buf, n, "%s", AM_HUD_SIZE_SHORT[am_clampi(idx, 0, G3H_SIZE_COUNT - 1)]);
+        return;
+    case R_HUD_COLOR:
+        snprintf(buf, n, "%s", AM_HUD_COLOR_NAMES[am_clampi(idx, 0, G3H_COL_COUNT - 1)]);
+        if (out_swatch) *out_swatch = 0xFF000000u | g3h_color_swatch(idx);
+        return;
     case R_GAIN:
         if (idx == 0) snprintf(buf, n, "AUTO (AGC)");
         else          snprintf(buf, n, "%d / 10%s", idx, idx == 1 ? " (CLOSE VTX)" : (idx == 10 ? " (MAX)" : ""));
@@ -1513,6 +1605,19 @@ static am_rect_t am_union_rect(am_rect_t a, am_rect_t b)
     return u;
 }
 
+static am_rect_t am_hud_preview_rect(const am_settings_t *s, const am_ui_t *ui)
+{
+    am_rect_t r;
+    r.y = AM_TOP_Y;
+    r.h = AM_COL_H;
+    int col_used = AM_RAIL_W + AM_COL_GAP + AM_SUB_W + AM_COL_GAP;
+    if (ui->depth >= AM_DEPTH_PICK) col_used += AM_POP_W + AM_COL_GAP;
+    r.w = AM_FRAME_W - 2 * AM_EDGE_MGN - col_used;
+    if (r.w < 360) r.w = 360;
+    r.x = s->menu_side ? AM_EDGE_MGN : (AM_EDGE_MGN + col_used);
+    return r;
+}
+
 /* Exact screen bounding box of the currently visible cascade state (with shadow pad). */
 static am_rect_t am_effective_cascade_rect(const am_settings_t *s,
                                            const am_ui_t *ui, int theme_count)
@@ -1530,6 +1635,9 @@ static am_rect_t am_effective_cascade_rect(const am_settings_t *s,
             int sel = am_clampi(ui->sub_row[am_clampi(ui->cat, 0, AM_CAT_COUNT - 1)], 0, cnt - 1);
             int opt_n = am_pick_count(rows[sel], theme_count);
             if (opt_n > 0) r = am_union_rect(r, am_pop_rect(s, opt_n));
+        }
+        if (ui->cat == AM_CAT_HUD && ui->depth >= AM_DEPTH_SUB) {
+            r = am_union_rect(r, am_hud_preview_rect(s, ui));
         }
     }
     r.x -= AM_SHAD_PAD;
@@ -1685,6 +1793,181 @@ static void am_draw_stats_card(uint32_t *fb, int stride, const am_theme_t *t,
     }
 }
 
+static g3h_cache_t g_menu_hud_cache;
+
+/* Dedicated Big Live Analog HUD Customization Preview Panel (shown whenever
+ * browsing ANALOG HUD in SUB or PICK depth; live-previews highlighted picker choice!). */
+static void am_draw_hud_preview(uint32_t *fb, int stride, const am_theme_t *t,
+                                const am_settings_t *s, const am_status_t *st,
+                                const am_ui_t *ui, int base_alpha)
+{
+    am_rect_t pr = am_hud_preview_rect(s, ui);
+    am_draw_glass_box(fb, stride, pr, t, am_clampi(base_alpha + 4, 175, 248), t->border, 58);
+
+    /* Apply highlighted picker choice live (non-destructive preview until OK!) */
+    int side   = s->hud_side;
+    int layout = s->hud_layout;
+    int font   = s->hud_font;
+    int sz     = s->hud_size;
+    int col    = s->hud_color;
+    if (ui->depth == AM_DEPTH_PICK) {
+        int cnt = 0;
+        const int *rows = am_cat_rows(AM_CAT_HUD, &cnt);
+        int sel = am_clampi(ui->sub_row[AM_CAT_HUD], 0, cnt - 1);
+        int aid = rows[sel];
+        if (aid == R_HUD_SIDE)   side   = am_hud_side_pick_to_val(ui->pick_idx);
+        if (aid == R_HUD_LAYOUT) layout = am_clampi(ui->pick_idx, 0, 1);
+        if (aid == R_HUD_FONT)   font   = am_clampi(ui->pick_idx, 0, G3H_FONT_COUNT - 1);
+        if (aid == R_HUD_SIZE)   sz     = am_clampi(ui->pick_idx, 0, G3H_SIZE_COUNT - 1);
+        if (aid == R_HUD_COLOR)  col    = am_clampi(ui->pick_idx, 0, G3H_COL_COUNT - 1);
+    }
+
+    am_text(fb, stride, pr.x + 22, pr.y + 21,
+            pr.w >= 700 ? "LIVE HUD PREVIEW" : "HUD PREVIEW", 2, t->text);
+    const char *pbadge = (side == G3H_SIDE_OFF) ? "HIDDEN"
+                       : (layout == G3H_LAY_SIDE_MID ? "SIDE MID" : "G3 BAR");
+    int pbw = am_text_w(pbadge, 1) + 22;
+    am_draw_pill(fb, stride, pr.x + pr.w - 20 - pbw, pr.y + 17, 26,
+                 pbadge, 1, t->accent, 52, t->border, t->text);
+
+    /* 1. Big Magnified Live Render Showcase Box */
+    int bx = pr.x + 20;
+    int by = pr.y + 72;
+    int bw = pr.w - 40;
+    int is_vert = (side != G3H_SIDE_OFF && layout == G3H_LAY_SIDE_MID && s->aspect == 0);
+    int bh = is_vert ? 320 : 254;
+
+    /* Warm realistic FPV horizon backdrop inside showcase box (pure OLED black for 4:3 side dock) */
+    am_round_blend_rect(fb, stride, bx, by, bw, bh, 8, is_vert ? 0xFF040608u : 0xFF1A1E24u, 255);
+    if (!is_vert) {
+        int hy = by + (bh * 42) / 100;
+        for (int y = by + 2; y < by + bh - 2; y++) {
+            uint32_t row_c;
+            if (y < hy) {
+                int k = ((y - by) * 180) / (hy - by + 1);
+                row_c = am_mix_rgb(0xFF3E5B6Au, 0xFF9CB4B8u, k);
+            } else {
+                int k = ((y - hy) * 200) / (by + bh - hy + 1);
+                row_c = am_mix_rgb(0xFF5A4433u, 0xFF1E1712u, k);
+            }
+            am_blend_rect(fb, stride, bx + 2, y, bw - 4, 1, row_c, 255);
+        }
+    }
+    am_round_frame_rect(fb, stride, bx, by, bw, bh, 8, 1, t->border);
+
+    g3h_params_t hp;
+    memset(&hp, 0, sizeof(hp));
+    hp.hud_side     = side;
+    hp.hud_layout   = layout;
+    hp.hud_font     = font;
+    hp.hud_size     = sz;
+    hp.hud_color    = col;
+    hp.is_4_3       = (s->aspect == 0) ? 1 : 0;
+    hp.show_banner  = s->banner ? 1 : 0;
+    hp.ant_sel      = (uint32_t)am_clampi(s->antenna, 0, 5);
+    hp.auto_ant_idx = 0u;
+    hp.band_idx     = (uint32_t)am_clampi(s->band, 0, 10);
+    hp.ch_idx       = (uint32_t)am_clampi(s->channel, 0, 7);
+    hp.sig_db       = (st && st->link && st->signal_db > -80) ? st->signal_db : -36;
+    hp.cvbs_ok      = 1; /* Always show vivid locked preview so font/color/size are crystal clear! */
+    hp.bat_pct      = 78;
+    hp.recording    = 0;
+
+    if (side == G3H_SIDE_OFF) {
+        const char *off_s = "ANALOG HUD OFF (PURE VIDEO)";
+        int ow = am_text_w(off_s, 2);
+        if (ow > bw - 24) {
+            off_s = "HUD OFF (CLEAN)";
+            ow = am_text_w(off_s, 2);
+        }
+        am_text(fb, stride, bx + (bw - ow) / 2, by + bh / 2 - 7, off_s, 2, t->quiet);
+    } else {
+        g3h_update_cache(&g_menu_hud_cache, &hp);
+        /* Fixed reference zoom so SMALL/MEDIUM/LARGE/XLARGE visibly scale in the big box! */
+        float zoom = is_vert ? (bw >= 700 ? 0.90f : 0.78f)
+                             : (bw >= 700 ? 1.50f : 0.86f);
+        g3h_blit_preview_centered(&g_menu_hud_cache, fb, stride, bx, by, bw, bh, zoom);
+    }
+
+    /* 2. Mini 16:9 / 4:3 OLED Screen Position Map underneath */
+    int my = by + bh + 18;
+    int avail_h = (pr.y + pr.h - 56) - my;
+    int mw = (bw >= 700) ? 448 : (bw - 24);
+    int mh = (mw * 9) / 16;
+    if (mh > avail_h - 26) {
+        mh = avail_h - 26;
+        if (mh < 96) mh = 96;
+        mw = (mh * 16) / 9;
+    }
+    int mx = pr.x + (pr.w - mw) / 2;
+
+    /* Pure black OLED bezel + 4:3 or 16:9 live video area */
+    am_round_blend_rect(fb, stride, mx, my, mw, mh, 6, 0xFF040608u, 255);
+    int vx = (s->aspect == 0) ? (mx + mw / 8) : (mx + 2);
+    int vw = (s->aspect == 0) ? ((mw * 3) / 4) : (mw - 4);
+    am_blend_rect(fb, stride, vx, my + 2, vw, mh - 4, 0xFF233240u, 220);
+    if (s->aspect == 0) {
+        am_blend_rect(fb, stride, vx, my + 2, 1, mh - 4, 0xFF445A70u, 180);
+        am_blend_rect(fb, stride, vx + vw - 1, my + 2, 1, mh - 4, 0xFF445A70u, 180);
+    }
+    am_round_frame_rect(fb, stride, mx, my, mw, mh, 6, 1, t->line);
+
+    /* Optional Top Debug Bar indicator */
+    if (s->banner) {
+        am_blend_rect(fb, stride, mx + 2, my + 2, mw - 4, 11, 0xFF18344Au, 245);
+        am_blend_rect(fb, stride, mx + 8, my + 6, mw / 2, 3, 0xFF9EC0D8u, 230);
+    }
+
+    /* Highlighted live HUD footprint inside the OLED mini-map */
+    uint32_t mcol = 0xFF000000u | g3h_color_swatch(col);
+    if (side != G3H_SIDE_OFF) {
+        if (is_vert) {
+            int pw = (mw / 8) - 8;
+            if (pw < 16) pw = 16;
+            int ph = (mh * 34) / 100;
+            int px = (side == G3H_SIDE_LEFT) ? (mx + (mw / 8 - pw) / 2)
+                                             : (mx + mw - mw / 8 + (mw / 8 - pw) / 2);
+            int py = my + (mh - ph) / 2;
+            am_round_blend_rect(fb, stride, px, py, pw, ph, 4, mcol, 130);
+            am_round_frame_rect(fb, stride, px, py, pw, ph, 4, 2, mcol);
+        } else {
+            int pw = (mw * (22 + sz * 3)) / 100;
+            int ph = 14 + sz * 3;
+            int px = (side == G3H_SIDE_LEFT) ? (vx + 8) : (vx + vw - 8 - pw);
+            int py = my + mh - 10 - ph;
+            am_round_blend_rect(fb, stride, px, py, pw, ph, 4, mcol, 130);
+            am_round_frame_rect(fb, stride, px, py, pw, ph, 4, 2, mcol);
+        }
+    }
+
+    /* Placement caption directly below mini-map */
+    char pos_lbl[64];
+    if (side == G3H_SIDE_OFF) {
+        snprintf(pos_lbl, sizeof pos_lbl, "POSITION: HIDDEN");
+    } else if (is_vert) {
+        snprintf(pos_lbl, sizeof pos_lbl, "4:3  MIDDLE OF %s SIDE",
+                 side == G3H_SIDE_LEFT ? "LEFT" : "RIGHT");
+    } else {
+        snprintf(pos_lbl, sizeof pos_lbl, "%s  BOTTOM %s BAR",
+                 s->aspect == 0 ? "4:3" : "16:9",
+                 side == G3H_SIDE_LEFT ? "LEFT" : "RIGHT");
+    }
+    int plw = am_text_w(pos_lbl, 1);
+    am_text(fb, stride, pr.x + (pr.w - plw) / 2, my + mh + 9, pos_lbl, 1, t->data);
+
+    /* Footer spec bar */
+    am_blend_rect(fb, stride, pr.x + 18, pr.y + pr.h - 46, pr.w - 36, 1, t->line, 180);
+    char spec[96];
+    if (pr.w >= 700) {
+        snprintf(spec, sizeof spec, "FONT: %s   SIZE: %s   COLOR: %s",
+                 AM_HUD_FONT_SHORT[font], AM_HUD_SIZE_SHORT[sz], AM_HUD_COLOR_NAMES[col]);
+    } else {
+        snprintf(spec, sizeof spec, "%s  /  %s",
+                 AM_HUD_FONT_SHORT[font], AM_HUD_SIZE_SHORT[sz]);
+    }
+    am_text_clipped(fb, stride, pr.x + 22, pr.y + pr.h - 28, spec, 1, t->quiet, pr.w - 44);
+}
+
 static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
                             const am_settings_t *s, const am_status_t *st,
                             const am_ui_t *ui, int theme_count)
@@ -1709,29 +1992,29 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
                      ver, 1, t->accent, 42, t->border, t->text);
     }
 
-    int cy = rail.y + 74;
+    int cy = rail.y + 72;
     for (int i = 0; i < AM_CAT_COUNT; i++) {
         int active = (i == ui->cat);
-        int rh = 96;
+        int rh = 82;
         if (active) {
-            am_round_blend_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 8, 8,
+            am_round_blend_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 6, 8,
                                 t->accent, rail_focused ? 62 : 36);
-            am_round_frame_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 8, 8, 1,
+            am_round_frame_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 6, 8, 1,
                                 rail_focused ? t->accent : t->border);
         } else {
-            am_round_blend_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 8, 6,
+            am_round_blend_rect(fb, stride, rail.x + 14, cy, rail.w - 28, rh - 6, 6,
                                 sub_tint, 56);
         }
         uint32_t lbl_col = active ? t->text : (rail_focused ? t->quiet : am_mix_rgb(t->quiet, t->ground, 80));
-        am_text(fb, stride, rail.x + 26, cy + 16, AM_CAT_NAMES[i], 2, lbl_col);
+        am_text(fb, stride, rail.x + 26, cy + 12, AM_CAT_NAMES[i], 2, lbl_col);
 
         char badge[48];
         am_cat_badge(i, s, st, badge, sizeof badge);
         uint32_t bcol = active ? t->accent : t->data;
         if (!rail_focused && !active) bcol = am_mix_rgb(bcol, t->ground, 96);
-        am_text_clipped(fb, stride, rail.x + 26, cy + 48, badge, 2, bcol, rail.w - 72);
+        am_text_clipped(fb, stride, rail.x + 26, cy + 42, badge, 2, bcol, rail.w - 72);
 
-        am_text(fb, stride, rail.x + rail.w - 34, cy + 32, chev, 2,
+        am_text(fb, stride, rail.x + rail.w - 34, cy + 27, chev, 2,
                 active ? t->accent : t->quiet);
         cy += rh;
     }
@@ -1839,6 +2122,13 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
                                    s->gain == 0 ? 5 : s->gain, 10,
                                    s->gain == 0 ? t->data : t->accent, t->line);
                 }
+            } else if (id == R_HUD_COLOR) {
+                int sw_x = vx - 26;
+                if (sw_x > lbl_end) {
+                    uint32_t sw_c = 0xFF000000u | g3h_color_swatch(s->hud_color);
+                    am_round_blend_rect(fb, stride, sw_x, ry + 17, 16, 16, 4, sw_c, 255);
+                    am_round_frame_rect(fb, stride, sw_x, ry + 17, 16, 16, 4, 1, t->text);
+                }
             }
         } else if (m.kind == AM_RK_SLIDER) {
             char sv[24];
@@ -1880,8 +2170,15 @@ static void am_draw_cascade(uint32_t *fb, int stride, const am_theme_t *t,
         am_row_meta_t sel_m = am_row_meta(rows[sel], s, st);
         const char *fhint = (sel_m.kind == AM_RK_SLIDER)
             ? "L/R ADJUST VOLUME   OK PICKER   BACK PARENT"
-            : "UP/DN ROW   OK TOGGLE/PICK   BACK PARENT";
+            : ((ui->cat == AM_CAT_HUD)
+                   ? "L/R QUICK CHANGE   OK LIST   BACK PARENT"
+                   : "UP/DN ROW   OK TOGGLE/PICK   BACK PARENT");
         am_text(fb, stride, sub.x + 24, sub.y + sub.h - 28, fhint, 1, t->quiet);
+    }
+
+    /* Draw the dedicated Big Live HUD Preview Panel whenever inside ANALOG HUD! */
+    if (ui->cat == AM_CAT_HUD && ui->depth >= AM_DEPTH_SUB) {
+        am_draw_hud_preview(fb, stride, t, s, st, ui, base_alpha);
     }
 
     /* ---- Column 3: Compact Radio-List Picker Popover (depth == PICK) ---- */
@@ -2028,13 +2325,42 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
         am_toast(ui, at[s->antenna]);
         return AM_RES_APPLY;
     }
-    case R_ANT_HUD: {
-        static const char *const aht[3] = {
-            "4:3 ANTENNA HUD: OFF", "4:3 ANTENNA HUD: LEFT", "4:3 ANTENNA HUD: RIGHT"
+    case R_HUD_SIDE: {
+        static const char *const hst[3] = {
+            "HUD SIDE: OFF", "HUD SIDE: RIGHT", "HUD SIDE: LEFT"
         };
-        s->ant_hud = am_clampi(idx, 0, 2);
+        s->hud_side = am_hud_side_pick_to_val(idx);
         ui->dirty = 1; ui->backend_dirty = 1;
-        am_toast(ui, aht[s->ant_hud]);
+        am_toast(ui, hst[am_clampi(s->hud_side, 0, 2)]);
+        return AM_RES_APPLY;
+    }
+    case R_HUD_LAYOUT:
+        s->hud_layout = am_clampi(idx, 0, 1);
+        ui->dirty = 1; ui->backend_dirty = 1;
+        am_toast(ui, s->hud_layout == G3H_LAY_SIDE_MID ? "HUD: MIDDLE OF SIDES (4:3)" : "HUD: ORIGINAL G3 BAR");
+        return AM_RES_APPLY;
+    case R_HUD_FONT: {
+        char msg[48];
+        s->hud_font = am_clampi(idx, 0, G3H_FONT_COUNT - 1);
+        ui->dirty = 1; ui->backend_dirty = 1;
+        snprintf(msg, sizeof msg, "HUD FONT: %s", AM_HUD_FONT_SHORT[s->hud_font]);
+        am_toast(ui, msg);
+        return AM_RES_APPLY;
+    }
+    case R_HUD_SIZE: {
+        char msg[48];
+        s->hud_size = am_clampi(idx, 0, G3H_SIZE_COUNT - 1);
+        ui->dirty = 1; ui->backend_dirty = 1;
+        snprintf(msg, sizeof msg, "HUD SIZE: %s", AM_HUD_SIZE_SHORT[s->hud_size]);
+        am_toast(ui, msg);
+        return AM_RES_APPLY;
+    }
+    case R_HUD_COLOR: {
+        char msg[48];
+        s->hud_color = am_clampi(idx, 0, G3H_COL_COUNT - 1);
+        ui->dirty = 1; ui->backend_dirty = 1;
+        snprintf(msg, sizeof msg, "HUD COLOR: %s", AM_HUD_COLOR_NAMES[s->hud_color]);
+        am_toast(ui, msg);
         return AM_RES_APPLY;
     }
     case R_GAIN:
@@ -2168,14 +2494,15 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
     }
     if (ui->stats) return AM_RES_NONE;
 
-    /* LEFT/RIGHT (106=LEFT, 105=RIGHT on G3) ignored everywhere in cascade
-     * EXCEPT inline on AM_RK_SLIDER rows (e.g. BUZZER VOLUME)! */
+    /* LEFT/RIGHT (106=LEFT, 105=RIGHT on G3): inline slider step on BUZZER VOLUME
+     * AND instant live quick-cycling on all ANALOG HUD customization rows! */
     if (key == 105 || key == 106) {
         if (ui->depth == AM_DEPTH_SUB) {
             int cnt = 0;
             const int *rows_lr = am_cat_rows(ui->cat, &cnt);
             int sel_lr = am_clampi(ui->sub_row[ui->cat], 0, cnt - 1);
-            if (rows_lr[sel_lr] == R_VOL_SLIDER) {
+            int row_lr = rows_lr[sel_lr];
+            if (row_lr == R_VOL_SLIDER) {
                 int step = (key == 105) ? 10 : -10; /* 105=RIGHT (+), 106=LEFT (-) */
                 int nv = am_clampi(s->sound_vol + step, 0, 100);
                 if (nv != s->sound_vol) {
@@ -2189,6 +2516,21 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
                     else snprintf(msg, sizeof msg, "BUZZER VOLUME: %d%%", s->sound_vol);
                     am_toast(ui, msg);
                     return AM_RES_APPLY;
+                }
+            } else if (ui->cat == AM_CAT_HUD) {
+                if (row_lr == R_TOP_BAR) {
+                    s->banner ^= 1;
+                    ui->dirty = 1; ui->backend_dirty = 1;
+                    ui->tick_kind = 1;
+                    am_toast(ui, s->banner ? "TOP DEBUG BAR: SHOWN" : "TOP DEBUG BAR: HIDDEN");
+                    return AM_RES_APPLY;
+                }
+                int opt_n = am_pick_count(row_lr, theme_count);
+                if (opt_n > 1) {
+                    int cur = am_pick_current(row_lr, s);
+                    int next = (cur + ((key == 105) ? 1 : (opt_n - 1))) % opt_n;
+                    ui->tick_kind = 1;
+                    return am_apply_pick(row_lr, next, ui, s, theme_count);
                 }
             }
         }
@@ -2690,7 +3032,12 @@ static void am_apply_actions(void)
     am_append_cmd("set-aspect %d", g_set.aspect);
     am_append_cmd("set-antenna %d", g_set.antenna);
     am_append_cmd("set-banner %d", g_set.banner ? 1 : 0);
-    am_append_cmd("set-ant-hud %d", am_clampi(g_set.ant_hud, 0, 2));
+    am_append_cmd("set-hud-cfg %d %d %d %d %d",
+                  am_clampi(g_set.hud_side, 0, 2),
+                  am_clampi(g_set.hud_layout, 0, 1),
+                  am_clampi(g_set.hud_font, 0, G3H_FONT_COUNT - 1),
+                  am_clampi(g_set.hud_size, 0, G3H_SIZE_COUNT - 1),
+                  am_clampi(g_set.hud_color, 0, G3H_COL_COUNT - 1));
     am_append_cmd("set-finetune %d", g_set.fine_tune == 99 ? 0 : g_set.fine_tune);
     am_append_cmd("set-gain %d", g_set.gain);
 }

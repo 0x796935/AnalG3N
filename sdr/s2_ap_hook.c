@@ -793,9 +793,9 @@ static inline int32_t ssat8(int32_t v)
 
 /* Zero-Spill, Zero-TBB, 32-Byte Aligned LDMIA 10.24 MSPS Complex-Interpolated 3:2 FM Discriminator!
  * Dispatches ONCE via 12-entry TBH before the loop (ZERO TBB/mode branches inside ANY inner loop!):
- *  - Modes 0..5 dup2=0 (8 B/s: ANT2/ANT3 & dup=0 DUAL 2+3): 12 samples (96 B = 3x 32B-aligned LDMIA8)
- *    -> 8 out bytes via shared dual-issue atan2_2_strh -> ~55 ms/PAL epoch (ovr=0 on BOTH NTSC & PAL!).
- *  - Modes 0..5 dup2=1 (16 B/s: dup=1 DUAL 2+3): 6 samples (96 B = 3x 32B-aligned LDMIA8) -> 4 out bytes
+ *  - Modes 0..5 dup2=0 (8 B/s: ANT2/ANT3 & clean DUAL 2+3): 12 samples (96 B = 3x 32B-aligned LDMIA8)
+ *    -> 8 out bytes via shared dual-issue atan2_2_strh -> ~82 ms/PAL epoch (ovr=0 on BOTH NTSC & PAL!).
+ *  - Modes 0..5 dup2=1 (16 B/s fallback): 6 samples (96 B = 3x 32B-aligned LDMIA8) -> 4 out bytes
  *    (1x STR), 100% inline zero-BL, phase-invariant (r2,r5) & (r6,r9) clean pairs (works for eq_o & eq_e!).
  *  - packed_ctrl = [prev_ph:8 | dup2:1 | 0:4 | mode:3 | agc_q10:16].
  *  - n_groups6 MUST be an even number of 6-sample groups (multiple of 12 input / 8 output bytes). */
@@ -977,7 +977,7 @@ static __attribute__((naked, noinline)) uint32_t m7_fm_32_asm(
             "shsax   r2, r2, r3\n\t", "shsax   r4, r4, r5\n\t",
             "shsax   r6, r6, r7\n\t", "shsax   r8, r8, r10\n\t", "shsax   r10, r8, r10\n\t")
 
-        /* ---- Fast Path B: dup2=1 (DUAL 2+3 16 B/s), 6 dedicated inline zero-TBB 32B-aligned loops ---- */
+        /* ---- Fast Path B: dup2=1 (DUAL 2+3 16 B/s fallback), 6 dedicated inline zero-TBB 32B-aligned loops ---- */
         M7_DUP2_6SAMP_LOOP("20",
             "", "mov r10, r6\n\t",
             "", "mov r4, r6\n\t",
@@ -1154,7 +1154,7 @@ static __attribute__((naked, noinline)) void m7_fm_dual_coh_decim2_asm(
         "cmp     r1, r2\n\t"
         "bne     1b\n\t"
         "b       19f\n\t"
-        /* ---- dup2=1 (16 B/sample): 2x 32B-aligned LDMIA8 (phase-invariant (r3,r6)&(r7,r10)) -> 2 out bytes ---- */
+        /* ---- dup2=1 (16 B/sample fallback): 2x 32B-aligned LDMIA8 -> 2 out bytes ---- */
         "10:\n\t"
         "ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}\n\t" /* Burst 1: a0=r3, b0=r6, a1=r7, b1=r10 */
         "ldr     r2,  [sp, #0]\n\t"
@@ -1339,7 +1339,7 @@ static __attribute__((noinline)) void burst_pack_fm_dual(
         m7_fm_dual_coh_decim2_asm(src, (uint16_t *)dst, n_units | (dup2 ? 0x80000000u : 0u),
                                   io_state, dc_ab, g_atan2_6x6, thr);
     } else {
-        /* Single-Pass Zero-Tile 4-Quadrant Coherent Block MRC @ 10.24 MSPS (960-sample = 62.5 us = 1 TV line) */
+        /* Single-Pass Zero-Tile 4-Quadrant Coherent Block MRC @ 10.24 MSPS (250 us = 4 kHz tracking!) */
         uint32_t *dst32 = (uint32_t *)dst;
         int32_t re_ema = (int32_t)io_state[2];
         int32_t im_ema = (int32_t)io_state[3];
@@ -1348,7 +1348,7 @@ static __attribute__((noinline)) void burst_pack_fm_dual(
         uint32_t prev_a = io_state[0], prev_b = io_state[1];
         uint32_t dca = dc_ab[0], dcb = dc_ab[1];
         while (n_units > 0u) {
-            uint32_t blk  = (n_units > 320u) ? 320u : n_units; /* multiple of 4 -> up to 960 samp (1 TV line) */
+            uint32_t blk  = (n_units > 1280u) ? 1280u : n_units; /* multiple of 4 -> 250 us (4 kHz MRC tracking, 4x less C overhead!) */
             uint32_t step = (blk >= 4u) ? (blk >> 2) : 1u;
             uint32_t ea = 0u, eb = 0u;
             int32_t cre = 0, cim = 0;
@@ -1981,8 +1981,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         if (!dma_frozen) {
             uint32_t now_tk = XTASK_GET_TICK();
             uint32_t dt_tk  = now_tk - last_yield_tick;
-            if ((dt_tk >= 12u && avail < (ring_len >> 2)) ||
-                (dt_tk >= 36u && avail < (ring_len >> 1))) {
+            if ((dt_tk >= 25u && avail < (ring_len >> 3)) ||
+                (dt_tk >= 50u && avail < (ring_len >> 2))) {
                 VTASK_DELAY(1);
                 last_yield_tick = XTASK_GET_TICK();
             }

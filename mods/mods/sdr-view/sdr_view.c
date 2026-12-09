@@ -42,6 +42,7 @@
 #endif
 
 #include "../../api.h"
+#include "g3_analog_hud.h"
 
 #define SV_FRAME_W      1920
 #define SV_FRAME_H      1080
@@ -94,8 +95,8 @@ typedef struct {
     uint64_t frame_ts_us;
     uint32_t dirty_y0;    /* dirty canvas start row [0..360) */
     uint32_t dirty_y1;    /* dirty canvas end row (0..360]; 0 -> full [0..360] */
-    uint32_t flags;       /* bit0=4:3, bit1=beam-racing strips, bit2=NTSC, bit3=field_end, bit4=left HUD, bit5=right HUD */
-    uint32_t reserved3;
+    uint32_t flags;       /* bit0=4:3, bit1=beam-racing strips, bit2=NTSC, bit3=field_end, bit4=4:3 left HUD, bit5=4:3 right HUD, bit6=native HUD active */
+    uint32_t hud_meta;    /* packed G3H telemetry metadata (G3H_META_VALID_BIT in bit 27) */
     uint32_t pixels[2][SV_CANVAS_W * SV_CANVAS_H];
 } sv_shm_buf_t;
 
@@ -423,21 +424,25 @@ static inline void sv_wc_copy_u32(uint32_t *__restrict__ dst,
 
 /* Direct L1-row NEON 3x upscaler over source rows [y0..y1) straight into DMA-BUF surfaces.
  * Thread-safe across disjoint [y0..y1) slices for 3-core parallel blitting (~1.8 ms/half-field!).
- * is_4_3 bitmask: bit0 = 4:3 pillarbox skip, bit1 = left 4:3 HUD [116..244), bit2 = right 4:3 HUD [116..244). */
-void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
-                            int y0, int y1, int is_4_3, int full_clear_bars)
+ * When hud != NULL, composites native 1080p HUD pixels in L1 cache BEFORE the single WC copy
+ * to DMA-BUF -> 100% flicker-free & tear-free on 100 Hz OLED and USB mirror!
+ * is_4_3 bitmask: bit0 = 4:3 pillarbox skip, bit1 = left 4:3 HUD [238..352), bit2 = right 4:3 HUD [238..352). */
+static void sv_blit_3x_direct_rows_hud(uint32_t **surfs, int nsurf, const uint32_t *src_px,
+                                       int y0, int y1, int is_4_3, int full_clear_bars,
+                                       const g3h_cache_t *hud)
 {
     if (!surfs || nsurf <= 0 || !src_px) return;
     if (y0 < 0) y0 = 0;
     if (y1 > (int)SV_CANVAS_H) y1 = (int)SV_CANVAS_H;
     uint32_t row_buf[SV_FRAME_W] __attribute__((aligned(64)));
+    uint32_t hud_buf[SV_FRAME_W] __attribute__((aligned(64)));
     int skip_bars = (is_4_3 & 1) && !full_clear_bars;
     int left_hud  = (is_4_3 & 2) != 0;
     int right_hud = (is_4_3 & 4) != 0;
 
     for (int y = y0; y < y1; y++) {
         const uint32_t *srow = src_px + (size_t)y * (size_t)SV_CANVAS_W;
-        int in_hud_y = (y >= 116 && y < 244);
+        int in_hud_y = (y >= 112 && y < 248); /* 4:3 SIDE MIDDLE spans OLED y=336..744 */
         int sx0 = (skip_bars && y >= 16 && !(left_hud  && in_hud_y)) ? 80 : 0;
         int sx1 = (skip_bars && y >= 16 && !(right_hud && in_hud_y)) ? 560 : (int)SV_CANVAS_W;
         uint32_t *out = row_buf + sx0 * 3;
@@ -455,16 +460,36 @@ void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
             out[0] = p; out[1] = p; out[2] = p;
             out += 3;
         }
-        size_t dx0 = (size_t)(sx0 * 3);
-        size_t span_u32 = (size_t)((sx1 - sx0) * 3);
-        const uint32_t *src_span = row_buf + dx0;
-        for (int i = 0; i < nsurf; i++) {
-            uint32_t *d0 = surfs[i] + (size_t)(y * 3) * (size_t)SV_FRAME_W + dx0;
-            sv_wc_copy_u32(d0,                  src_span, span_u32);
-            sv_wc_copy_u32(d0 + SV_FRAME_W,     src_span, span_u32);
-            sv_wc_copy_u32(d0 + SV_FRAME_W * 2, src_span, span_u32);
+        int ox0 = sx0 * 3;
+        int ox1 = sx1 * 3;
+        size_t dx0 = (size_t)ox0;
+        size_t span_u32 = (size_t)(ox1 - ox0);
+        int oy_base = y * 3;
+        if (g3h_row_hits(hud, oy_base, oy_base + 3)) {
+            for (int r = 0; r < 3; r++) {
+                memcpy(hud_buf + dx0, row_buf + dx0, span_u32 * sizeof(uint32_t));
+                g3h_blend_row_1080p(hud, hud_buf, oy_base + r, ox0, ox1);
+                for (int i = 0; i < nsurf; i++) {
+                    uint32_t *dr = surfs[i] + (size_t)(oy_base + r) * (size_t)SV_FRAME_W + dx0;
+                    sv_wc_copy_u32(dr, hud_buf + dx0, span_u32);
+                }
+            }
+        } else {
+            const uint32_t *src_span = row_buf + dx0;
+            for (int i = 0; i < nsurf; i++) {
+                uint32_t *d0 = surfs[i] + (size_t)oy_base * (size_t)SV_FRAME_W + dx0;
+                sv_wc_copy_u32(d0,                  src_span, span_u32);
+                sv_wc_copy_u32(d0 + SV_FRAME_W,     src_span, span_u32);
+                sv_wc_copy_u32(d0 + SV_FRAME_W * 2, src_span, span_u32);
+            }
         }
     }
+}
+
+void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
+                            int y0, int y1, int is_4_3, int full_clear_bars)
+{
+    sv_blit_3x_direct_rows_hud(surfs, nsurf, src_px, y0, y1, is_4_3, full_clear_bars, NULL);
 }
 
 /* Exact 3x integer full-screen upscale (640x360 -> 1920x1080) over source rows [y0..y1) into cached RAM. */
@@ -531,6 +556,7 @@ static int g_vid_have[SV_MAX_SURF];
 static int g_nsurf = 0;
 static int (*g_repush)(void) = NULL;
 static int (*g_push_sync)(void (*)(void *), void *) = NULL;
+static int (*g_push_flip)(void (*)(uint32_t *, int, void *), void *) = NULL;
 static void (*g_set_sdr_pre_push)(void (*)(void)) = NULL;
 static void (*g_notify_analog_present)(uint64_t, int, int, int) = NULL;
 static uint32_t *(*g_get_active_surf)(void) = NULL;
@@ -556,7 +582,70 @@ static volatile unsigned long g_stock_push_gen = 0;
 static const sv_shm_buf_t *g_shm = NULL;
 static long g_shm_last_stat_ms = 0;
 
+/* Native 1080p DJI Goggles 3 style Analog HUD cache + live battery reader */
+static g3h_cache_t      g_hud_cache;
+static pthread_mutex_t  g_hud_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+typedef void *(*sv_ew_get_auto_fn)(const void *desc, const void *vmt);
+typedef void  (*sv_ew_lock_obj_fn)(void *obj);
+typedef int   (*sv_ew_get_int_fn)(void *obj);
+
+static sv_ew_get_auto_fn g_ew_get_auto   = NULL;
+static sv_ew_lock_obj_fn g_ew_lock_obj   = NULL;
+static const void       *g_bat_desc      = NULL;
+static const void       *g_bat_vmt       = NULL;
+static sv_ew_get_int_fn  g_bat_get_pct   = NULL;
+static void             *g_bat_obj       = NULL;
+static volatile int      g_bat_pct       = -1;
+static long              g_bat_last_ms   = 0;
+
 static void sv_log(const char *fmt, ...);
+
+static void sv_resolve_battery_api(void)
+{
+    g_ew_get_auto = (sv_ew_get_auto_fn)dlsym(RTLD_DEFAULT, "EwGetAutoObject");
+    g_ew_lock_obj = (sv_ew_lock_obj_fn)dlsym(RTLD_DEFAULT, "EwLockObject");
+    g_bat_desc    = dlsym(RTLD_DEFAULT, "DeviceMiscgGlassBattery");
+    g_bat_vmt     = dlsym(RTLD_DEFAULT, "__vmt_DeviceMiscGlassBattery");
+    g_bat_get_pct = (sv_ew_get_int_fn)dlsym(RTLD_DEFAULT, "DeviceMiscGlassBattery_OnGetPercent");
+}
+
+/* Called strictly on dji_glasses's EW main thread (inside sv_pre_push) to bind & pin
+ * the live DeviceMiscgGlassBattery singleton once, then read live battery %. */
+static void sv_battery_poll_ew_thread(void)
+{
+    void *obj = __atomic_load_n(&g_bat_obj, __ATOMIC_ACQUIRE);
+    if (!obj) {
+        if (!g_ew_get_auto || !g_bat_desc || !g_bat_vmt || !g_bat_get_pct) return;
+        obj = g_ew_get_auto(g_bat_desc, g_bat_vmt);
+        if (!obj) return;
+        if (g_ew_lock_obj) g_ew_lock_obj(obj); /* pin autoobject against EW GC */
+        __atomic_store_n(&g_bat_obj, obj, __ATOMIC_RELEASE);
+        int pct = g_bat_get_pct(obj);
+        if (pct >= 0 && pct <= 100) __atomic_store_n(&g_bat_pct, pct, __ATOMIC_RELAXED);
+        sv_log("live goggles battery telemetry bound (obj=%p pct=%d%%)", obj, pct);
+        return;
+    }
+    if (g_bat_get_pct) {
+        int pct = g_bat_get_pct(obj);
+        if (pct >= 0 && pct <= 100) __atomic_store_n(&g_bat_pct, pct, __ATOMIC_RELAXED);
+    }
+}
+
+/* Lock-free worker-thread read of the pinned DeviceMiscGlassBattery::Percent field
+ * (DeviceMiscGlassBattery_OnGetPercent is a 2-instruction leaf load: ldr w0, [x0, #0x2c]). */
+static int sv_battery_read_pct(long now_ms)
+{
+    if (now_ms - g_bat_last_ms >= 500L) {
+        g_bat_last_ms = now_ms;
+        void *obj = __atomic_load_n(&g_bat_obj, __ATOMIC_ACQUIRE);
+        if (obj && g_bat_get_pct) {
+            int pct = g_bat_get_pct(obj);
+            if (pct >= 0 && pct <= 100) __atomic_store_n(&g_bat_pct, pct, __ATOMIC_RELAXED);
+        }
+    }
+    return __atomic_load_n(&g_bat_pct, __ATOMIC_RELAXED);
+}
 
 static long sv_now_us(void)
 {
@@ -732,19 +821,20 @@ typedef struct {
     const uint32_t *src_px;
     int is_4_3;
     int full_clear_bars;
+    const g3h_cache_t *hud;
 } sv_direct_par_t;
 
 static void sv_direct_par_slice(int y0, int y1, void *arg)
 {
     const sv_direct_par_t *p = (const sv_direct_par_t *)arg;
-    sv_blit_3x_direct_rows(p->surfs, p->nsurf, p->src_px, y0, y1, p->is_4_3, p->full_clear_bars);
+    sv_blit_3x_direct_rows_hud(p->surfs, p->nsurf, p->src_px, y0, y1, p->is_4_3, p->full_clear_bars, p->hud);
 }
 
 /* Ultra-low-latency 3-core parallel direct L1-row NEON 3x upscaler straight into DMA-BUF surfaces!
- * Blits ONLY the dirty source band [dirty_y0..dirty_y1) (half-field = 50% fewer bytes -> ~1.8 ms!). */
+ * Blits ONLY the dirty source band [dirty_y0..dirty_y1) with HUD fused in L1 cache! */
 static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint32_t *src_px,
                                          int dirty_y0, int dirty_y1, uint32_t shm_flags,
-                                         int *io_pillar_cleared)
+                                         int *io_pillar_cleared, const g3h_cache_t *hud)
 {
     int is_4_3 = (shm_flags & 1u) ? 1 :
                  (src_px[180u * SV_CANVAS_W + 0u]   == 0xff000000u &&
@@ -760,7 +850,7 @@ static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint
         y0 = 0;
         y1 = (int)SV_CANVAS_H;
     }
-    sv_direct_par_t ctx = { surfs, nsurf, src_px, bar_mask, full_clear_bars };
+    sv_direct_par_t ctx = { surfs, nsurf, src_px, bar_mask, full_clear_bars, hud };
     sv_par_dispatch(y0, y1, sv_direct_par_slice, &ctx);
     if (is_4_3 && y0 == 0 && y1 == (int)SV_CANVAS_H) *io_pillar_cleared = 1;
 }
@@ -798,22 +888,31 @@ static void sv_copy_par_slice(int y0, int y1, void *arg)
     }
 }
 
-static void sv_sync_copy_cb(void *arg)
+static int sv_surf_index(const uint32_t *va)
+{
+    if (!va) return -1;
+    for (int i = 0; i < g_nsurf; i++) {
+        if (g_surfs[i] == va) return i;
+    }
+    return -1;
+}
+
+static void sv_sync_copy_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg)
 {
     sv_copy_ctx_t *c = (sv_copy_ctx_t *)arg;
-    uint32_t *act = sv_get_verified_active_surf();
+    int sidx = sv_surf_index(dst_surf);
     uint32_t *one[1];
     int y0 = c->y0, y1 = c->y1;
-    if (act) {
-        if (act != g_last_blit_surf) {
+    if (sidx >= 0) {
+        if (is_backbuf || dst_surf != g_last_blit_surf) {
             y0 = 0;
             y1 = SV_FRAME_H;
-            g_last_blit_surf = act;
+            g_last_blit_surf = dst_surf;
         }
-        one[0] = act;
+        one[0] = dst_surf;
         c->surfs = one;
         c->nsurf = 1;
-        c->used_single = 1;
+        c->used_single = is_backbuf ? 2 : 1;
     } else {
         c->surfs = g_surfs;
         c->nsurf = g_nsurf;
@@ -821,6 +920,11 @@ static void sv_sync_copy_cb(void *arg)
         g_last_blit_surf = NULL;
     }
     sv_par_dispatch(y0, y1, sv_copy_par_slice, (void *)c);
+}
+
+static void sv_sync_copy_cb(void *arg)
+{
+    sv_sync_copy_flip_cb(sv_get_verified_active_surf(), 0, arg);
 }
 
 typedef struct {
@@ -847,36 +951,64 @@ typedef struct {
     long blit_end_us;
 } sv_direct_ctx_t;
 
-static void sv_sync_direct_cb(void *arg)
+static void sv_sync_direct_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg)
 {
     sv_direct_ctx_t *c = (sv_direct_ctx_t *)arg;
-    uint32_t *act = sv_get_verified_active_surf();
-    if (act) {
+    int sidx = sv_surf_index(dst_surf);
+    if (sidx >= 0) {
         int dy0 = c->dirty_y0, dy1 = c->dirty_y1;
         int ey0 = c->extra_y0, ey1 = c->extra_y1;
-        if (act != g_last_blit_surf) {
-            /* Surface switched (or first frame): repaint full frame cleanly once */
+        int pc_local = 0;
+        int sbit = (sidx < 16) ? (1 << sidx) : 0;
+        if (is_backbuf) {
+            /* Hardware double-buffered backbuffer: always paint complete frame off-screen (0% OLED tear!) */
             dy0 = 0;
             dy1 = (int)SV_CANVAS_H;
             ey0 = ey1 = 0;
-            if (c->pillar_cleared) *c->pillar_cleared = 0;
-            g_last_blit_surf = act;
+            pc_local = (c->pillar_cleared && (*c->pillar_cleared & sbit)) ? 1 : 0;
+            g_last_blit_surf = dst_surf;
+        } else {
+            if (dst_surf != g_last_blit_surf) {
+                dy0 = 0;
+                dy1 = (int)SV_CANVAS_H;
+                ey0 = ey1 = 0;
+                if (c->pillar_cleared) *c->pillar_cleared &= ~sbit;
+                g_last_blit_surf = dst_surf;
+            }
+            pc_local = (c->pillar_cleared && (*c->pillar_cleared & sbit)) ? 1 : 0;
         }
-        uint32_t *one[1] = { act };
-        c->used_single = 1;
+        uint32_t *one[1] = { dst_surf };
+        c->used_single = is_backbuf ? 2 : 1;
+        int locked = (pthread_mutex_trylock(&g_hud_mtx) == 0);
+        const g3h_cache_t *hud = locked ? &g_hud_cache : NULL;
         if (ey1 > ey0) {
-            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, c->pillar_cleared);
+            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, &pc_local, hud);
         }
-        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, c->pillar_cleared);
+        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, &pc_local, hud);
+        if (locked) pthread_mutex_unlock(&g_hud_mtx);
+        if (c->pillar_cleared && sbit) {
+            if (pc_local) *c->pillar_cleared |= sbit;
+            else          *c->pillar_cleared &= ~sbit;
+        }
     } else {
         c->used_single = 0;
         g_last_blit_surf = NULL;
+        int pc_all = (c->pillar_cleared && *c->pillar_cleared == 0x0f) ? 1 : 0;
+        int locked = (pthread_mutex_trylock(&g_hud_mtx) == 0);
+        const g3h_cache_t *hud = locked ? &g_hud_cache : NULL;
         if (c->extra_y1 > c->extra_y0) {
-            sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->extra_y0, c->extra_y1, c->shm_flags, c->pillar_cleared);
+            sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->extra_y0, c->extra_y1, c->shm_flags, &pc_all, hud);
         }
-        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->shm_flags, c->pillar_cleared);
+        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->shm_flags, &pc_all, hud);
+        if (locked) pthread_mutex_unlock(&g_hud_mtx);
+        if (c->pillar_cleared) *c->pillar_cleared = pc_all ? 0x0f : 0;
     }
     c->blit_end_us = sv_now_us();
+}
+
+static void sv_sync_direct_cb(void *arg)
+{
+    sv_sync_direct_flip_cb(sv_get_verified_active_surf(), 0, arg);
 }
 
 static void sv_sync_popup_cb(void *arg)
@@ -894,6 +1026,7 @@ static void sv_sync_popup_cb(void *arg)
 
 static void sv_pre_push(void)
 {
+    sv_battery_poll_ew_thread();
     if (g_nsurf <= 0) return;
     __atomic_add_fetch(&g_stock_push_gen, 1UL, __ATOMIC_RELAXED);
 
@@ -925,7 +1058,10 @@ static void sv_pre_push(void)
         (g_shm->mode == 1u || g_shm->mode == 2u)) {
         int dummy = 0;
         uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H, g_shm->flags, &dummy);
+        int locked = (pthread_mutex_trylock(&g_hud_mtx) == 0);
+        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H,
+                                     g_shm->flags, &dummy, locked ? &g_hud_cache : NULL);
+        if (locked) pthread_mutex_unlock(&g_hud_mtx);
         if (act) g_last_blit_surf = act;
         return;
     }
@@ -983,13 +1119,15 @@ static int sv_read_canvas(uint32_t last_seq, int *seq_changed);
 /* Zero-copy lock-free mmap() reader for /tmp/odji-sdr-shm.bin (10 ns atomic load, 0 I/O!) */
 static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
                                      uint64_t *out_ts_us, int *out_dy0, int *out_dy1,
-                                     uint32_t *out_flags, int *seq_changed)
+                                     uint32_t *out_flags, g3h_params_t *out_hud,
+                                     int *seq_changed)
 {
     if (seq_changed) *seq_changed = 0;
     if (out_ts_us) *out_ts_us = 0ULL;
     if (out_dy0) *out_dy0 = 0;
     if (out_dy1) *out_dy1 = (int)SV_CANVAS_H;
     if (out_flags) *out_flags = 8u; /* full-frame default -> field_end=1 */
+    if (out_hud) memset(out_hud, 0, sizeof(*out_hud));
     long now = sv_now_ms();
 
     if (!g_shm) {
@@ -1031,6 +1169,11 @@ static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
         if (out_dy0) *out_dy0 = (int)dy0;
         if (out_dy1) *out_dy1 = (int)dy1;
         if (out_flags) *out_flags = g_shm->flags;
+        if (out_hud) {
+            g3h_unpack_params(g_shm->flags, g_shm->hud_meta,
+                              g_shm->ant_sel, g_shm->signal_db,
+                              sv_battery_read_pct(now), out_hud);
+        }
         if (seq != last_seq && seq != 0u) {
             if (seq_changed) *seq_changed = 1;
         }
@@ -1342,13 +1485,14 @@ static void *sv_worker_main(void *arg)
     sleep(3); /* allow dji_glasses + display-hook to settle */
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     g_push_sync = (int (*)(void (*)(void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_sync");
+    g_push_flip = (int (*)(void (*)(uint32_t *, int, void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_flip");
     g_set_sdr_pre_push = (void (*)(void (*)(void)))dlsym(RTLD_DEFAULT, "odji_display_hook_set_sdr_pre_push");
     g_notify_analog_present = (void (*)(uint64_t, int, int, int))dlsym(RTLD_DEFAULT, "odji_display_hook_notify_analog_present");
     g_get_active_surf = (uint32_t *(*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_get_active_surface");
     if (g_set_sdr_pre_push) {
         g_set_sdr_pre_push(sv_pre_push);
-        sv_log("registered lock-free sdr pre-push hook (push_sync=%p genlock=%p act=%p)",
-               (void *)g_push_sync, (void *)g_notify_analog_present, (void *)g_get_active_surf);
+        sv_log("registered lock-free sdr pre-push hook (push_flip=%p push_sync=%p genlock=%p act=%p)",
+               (void *)g_push_flip, (void *)g_push_sync, (void *)g_notify_analog_present, (void *)g_get_active_surf);
     }
     for (int b = 0; b < 2; b++) {
         if (posix_memalign((void **)&g_framebuf[b], 64, SV_FRAME_BYTES) != 0) g_framebuf[b] = NULL;
@@ -1356,6 +1500,7 @@ static void *sv_worker_main(void *arg)
     }
     sv_par_init();
     sv_resolve_menu_api();
+    sv_resolve_battery_api();
     int ns = sv_find_surfaces();
     sv_log("online: surfaces=%d par3=%d repush=%p push_sync=%p fb0=%p fb1=%p",
            ns, g_par_alive, (void *)g_repush, (void *)g_push_sync, (void *)g_framebuf[0], (void *)g_framebuf[1]);
@@ -1475,12 +1620,17 @@ static void *sv_worker_main(void *arg)
         uint32_t cur_seq = 0;
         uint64_t frame_ts_us = 0ULL;
         uint32_t shm_flags = 8u;
+        g3h_params_t hud_params;
         int dirty_y0 = 0, dirty_y1 = (int)SV_CANVAS_H;
         const uint32_t *src_px = (g_nsurf > 0 && g_framebuf[0] && g_framebuf[1])
                                      ? sv_poll_video(last_seq, &cur_seq, &frame_ts_us,
-                                                     &dirty_y0, &dirty_y1, &shm_flags, &seq_changed)
+                                                     &dirty_y0, &dirty_y1, &shm_flags,
+                                                     &hud_params, &seq_changed)
                                      : NULL;
         if (src_px) {
+            pthread_mutex_lock(&g_hud_mtx);
+            g3h_update_cache(&g_hud_cache, &hud_params);
+            pthread_mutex_unlock(&g_hud_mtx);
             if (!video_active) {
                 sv_save_video_bg();
                 video_active = 1;
@@ -1537,9 +1687,9 @@ static void *sv_worker_main(void *arg)
                         dctx.dirty_y0 = 0;
                         dctx.dirty_y1 = (int)SV_CANVAS_H;
                     }
-                    uint32_t layout_flags = shm_flags & (1u | 16u | 32u);
+                    uint32_t layout_flags = shm_flags & (1u | 16u | 32u | 64u | (3u << 10) | (1u << 15) | (3u << 16));
                     if (layout_flags != prev_layout_flags) {
-                        /* Aspect or 4:3 side HUD position changed -> clear old pillarboxes cleanly once */
+                        /* Aspect or HUD side/layout/size changed -> clear old pillarboxes cleanly once */
                         pillar_cleared = 0;
                         prev_layout_flags = layout_flags;
                     }
@@ -1547,7 +1697,9 @@ static void *sv_worker_main(void *arg)
                     dctx.pillar_cleared = &pillar_cleared;
                     dctx.used_single = 0;
                     dctx.blit_end_us = t0;
-                    if (g_push_sync) {
+                    if (g_push_flip) {
+                        g_push_flip(sv_sync_direct_flip_cb, &dctx);
+                    } else if (g_push_sync) {
                         g_push_sync(sv_sync_direct_cb, &dctx);
                     } else {
                         sv_sync_direct_cb(&dctx);
@@ -1569,6 +1721,9 @@ static void *sv_worker_main(void *arg)
                      * across 3 cores (~0.7 ms in cached RAM, ZERO locks held!). */
                     sv_up_par_t upctx = { dst_fb, src_px };
                     sv_par_dispatch(0, (int)SV_CANVAS_H, sv_up_par_slice, &upctx);
+                    pthread_mutex_lock(&g_hud_mtx);
+                    g3h_composite_band(&g_hud_cache, &dst_fb, 1, src_px, 0, (int)SV_CANVAS_H);
+                    pthread_mutex_unlock(&g_hud_mtx);
                     t1 = sv_now_us();
 
                     int mx = 0, my = 0, mw = 0, mh = 0;
@@ -1613,7 +1768,9 @@ static void *sv_worker_main(void *arg)
                     cctx.y0 = copy_y0;
                     cctx.y1 = copy_y1;
                     cctx.used_single = 0;
-                    if (g_push_sync) {
+                    if (g_push_flip) {
+                        g_push_flip(sv_sync_copy_flip_cb, &cctx);
+                    } else if (g_push_sync) {
                         g_push_sync(sv_sync_copy_cb, &cctx);
                     } else {
                         sv_sync_copy_cb(&cctx);
@@ -1624,10 +1781,11 @@ static void *sv_worker_main(void *arg)
                 }
                 long t4 = sv_now_us();
                 if (g_notify_analog_present) {
+                    /* Only drive OLED genlock phase slew when CVBS sync is genuinely locked! */
                     g_notify_analog_present((uint64_t)t4,
                                             (shm_flags & 4u) ? 1 : 0,
                                             1,
-                                            (shm_flags & 8u) ? 1 : 0);
+                                            ((shm_flags & 8u) && hud_params.cvbs_ok) ? 1 : 0);
                 }
 
                 long tot = t4 - t0;

@@ -692,9 +692,12 @@ static s16 g_demod_iq[245760 * 2];    /* DC-centered de-interleaved I/Q for lega
 static fm_cvbs_demod_t g_demod;
 static int g_demod_inited;
 static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
+static volatile int g_show_banner = 1; /* 1 = show top 16 px OSD bar, 0 = hide top bar */
+static volatile int g_ant_hud     = 1; /* 4:3 side antenna visual: 0 = OFF, 1 = LEFT, 2 = RIGHT */
 static int g_invert_fm    = 0;        /* 0 = standard FPV FM polarity, 1 = inverted */
 static int g_std_override = 0;        /* 0 = AUTO, 1 = NTSC, 2 = PAL */
-static volatile int g_video_mode = 0; /* 0 = QUALITY (Color ~31FPS), 1 = FAST B/W (7.68M ~40FPS), 2 = RAW CLR */
+static volatile int g_video_mode  = 0; /* 0 = QUALITY (Color ~31FPS), 1 = FAST B/W (7.68M ~40FPS), 2 = RAW CLR */
+static volatile int g_deinterlace = 0; /* 0 = BOB (Fast), 1 = ELA (Sharp), 2 = WEAVE (Detail), 3 = ADAPTIVE (Auto) */
 static int g_rf_hooked    = 0;        /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
 static u32 g_nf_override  = 0;        /* optional explicit NF hex override */
 static u32 g_psd_db[256];             /* latest 256-bin FFT PSD (0..100 dB) */
@@ -900,6 +903,181 @@ static void px_text_buf(u32 *dst, u32 x, u32 y, const char *s, u32 col)
     }
 }
 
+static void px_fill_clip(u32 *dst, u32 x, u32 y, u32 w, u32 h, u32 col, u32 dy0, u32 dy1)
+{
+    u32 y0 = y < dy0 ? dy0 : y;
+    u32 y1 = y + h;
+    if (y1 > dy1) y1 = dy1;
+    if (y1 > CANVAS_H) y1 = CANVAS_H;
+    u32 x1 = x + w;
+    if (x1 > CANVAS_W) x1 = CANVAS_W;
+    for (u32 yy = y0; yy < y1; yy++) {
+        u32 *row = &dst[yy * CANVAS_W];
+        for (u32 xx = x; xx < x1; xx++) row[xx] = col;
+    }
+}
+
+static void px_text_clip(u32 *dst, u32 x, u32 y, const char *s, u32 col, u32 dy0, u32 dy1)
+{
+    while (*s && x + 6u <= CANVAS_W) {
+        for (u32 r = 0u; r < 7u; r++) {
+            u32 yy = y + r;
+            if (yy < dy0 || yy >= dy1 || yy >= CANVAS_H) continue;
+            u8 bits = font5x7_row(*s, (int)r);
+            u32 *row = &dst[yy * CANVAS_W];
+            for (u32 c = 0u; c < 5u; c++) {
+                if ((bits & (0x10u >> c)) && (x + c) < CANVAS_W)
+                    row[x + c] = col;
+            }
+        }
+        x += 6u;
+        s++;
+    }
+}
+
+/* Compact 4:3 pillarbox Antenna Visual (68x124 canvas px = 204x372 on 1080p OLED):
+ * drawn strictly inside the unused left (x=6..73) or right (x=566..633) black bar
+ * with zero video pixels obscured and row-clipped cleanly to [dy0..dy1) for SYNC4. */
+#define ANT_HUD_Y0 118u
+#define ANT_HUD_H  124u
+#define ANT_HUD_W  68u
+
+static void draw_ant_hud_band(u32 *dst, int side, u32 ant_sel, u32 auto_ant_idx,
+                              s32 sig_db, const char *band_lbl, u32 ch_num, int cvbs_ok,
+                              int recording, u64 dvr_sec, u32 dy0, u32 dy1)
+{
+    if (side != 1 && side != 2) return;
+    if (dy1 <= ANT_HUD_Y0 || dy0 >= (ANT_HUD_Y0 + ANT_HUD_H)) return;
+
+    const u32 bx = (side == 1) ? 6u : (CANVAS_W - 6u - ANT_HUD_W);
+    const u32 by = ANT_HUD_Y0;
+    const u32 bw = ANT_HUD_W;
+    const u32 bh = ANT_HUD_H;
+
+    u32 act_mask = 0u;
+    if (ant_sel >= 5u)      act_mask = 0x03u; /* DUAL MRC: ANT2 + ANT3 */
+    else if (ant_sel == 0u) act_mask = 1u << (auto_ant_idx & 3u);
+    else                    act_mask = 1u << ((ant_sel - 1u) & 3u);
+
+    const u32 col_bg     = 0xff09111au;
+    const u32 col_border = 0xff1e3448u;
+    const u32 col_div    = 0xff162838u;
+    const u32 col_on     = cvbs_ok ? ((ant_sel >= 5u) ? 0xff28f29cu : 0xff2ae8ffu) : 0xffffb830u;
+    const u32 col_glow   = cvbs_ok ? ((ant_sel >= 5u) ? 0xff126844u : 0xff105e70u) : 0xff6e4c14u;
+    const u32 col_off    = 0xff273748u;
+    const u32 col_body   = 0xff121f2cu;
+    const u32 col_rim    = 0xff2f4a62u;
+
+    /* Card backdrop, subtle 1 px border, top accent bar */
+    px_fill_clip(dst, bx, by, bw, bh, col_bg, dy0, dy1);
+    px_fill_clip(dst, bx, by, bw, 1u, col_border, dy0, dy1);
+    px_fill_clip(dst, bx, by + bh - 1u, bw, 1u, col_border, dy0, dy1);
+    px_fill_clip(dst, bx, by, 1u, bh, col_border, dy0, dy1);
+    px_fill_clip(dst, bx + bw - 1u, by, 1u, bh, col_border, dy0, dy1);
+    px_fill_clip(dst, bx + 1u, by + 1u, bw - 2u, 2u, cvbs_ok ? col_on : col_glow, dy0, dy1);
+
+    /* Mode header */
+    const char *hdr = (ant_sel >= 5u) ? "MRC 2+3" : ((ant_sel == 0u) ? "AUTO RX" : "FIX ANT");
+    px_text_clip(dst, bx + 13u, by + 6u, hdr, col_on, dy0, dy1);
+    px_fill_clip(dst, bx + 4u, by + 16u, bw - 8u, 1u, col_div, dy0, dy1);
+
+    /* Stylized Goggles 3 top paddles: A2 (left) & A3 (right) */
+    const u32 ax[2] = { bx + 15u, bx + 49u };
+    for (u32 k = 0u; k < 2u; k++) {
+        int on = (act_mask & (1u << k)) != 0u;
+        if (on) {
+            /* Radiating RF wave arcs above active paddle */
+            px_fill_clip(dst, ax[k] - 2u, by + 19u, 8u, 1u, col_glow, dy0, dy1);
+            px_fill_clip(dst, ax[k] - 3u, by + 20u, 1u, 1u, col_glow, dy0, dy1);
+            px_fill_clip(dst, ax[k] + 6u, by + 20u, 1u, 1u, col_glow, dy0, dy1);
+            px_fill_clip(dst, ax[k] - 1u, by + 21u, 6u, 1u, col_on,   dy0, dy1);
+            px_fill_clip(dst, ax[k] - 1u, by + 24u, 6u, 15u, col_glow, dy0, dy1);
+        }
+        px_fill_clip(dst, ax[k] + 1u, by + 23u, 2u, 1u,  on ? col_on : col_off, dy0, dy1);
+        px_fill_clip(dst, ax[k],      by + 24u, 4u, 15u, on ? col_on : col_off, dy0, dy1);
+    }
+    /* Coherent MRC bridge indicator between A2 & A3 in DUAL mode */
+    if (ant_sel >= 5u) {
+        for (u32 xx = ax[0] + 6u; xx + 2u < ax[1]; xx += 4u)
+            px_fill_clip(dst, xx, by + 31u, 2u, 1u, col_glow, dy0, dy1);
+        px_fill_clip(dst, bx + 33u, by + 29u, 2u, 5u, col_on, dy0, dy1);
+        px_fill_clip(dst, bx + 31u, by + 31u, 6u, 1u, col_on, dy0, dy1);
+    }
+
+    /* Stylized Goggles visor silhouette (48x18 at bx+10, by+39) with nose bridge notch */
+    px_fill_clip(dst, bx + 11u, by + 39u, 46u, 1u,  col_rim,  dy0, dy1);
+    px_fill_clip(dst, bx + 10u, by + 40u, 48u, 16u, col_body, dy0, dy1);
+    px_fill_clip(dst, bx + 10u, by + 40u, 1u,  16u, col_rim,  dy0, dy1);
+    px_fill_clip(dst, bx + 57u, by + 40u, 1u,  16u, col_rim,  dy0, dy1);
+    px_fill_clip(dst, bx + 11u, by + 56u, 19u, 1u,  col_rim,  dy0, dy1);
+    px_fill_clip(dst, bx + 38u, by + 56u, 19u, 1u,  col_rim,  dy0, dy1);
+    /* Nose bridge cutout */
+    px_fill_clip(dst, bx + 30u, by + 54u, 8u,  3u,  col_bg,   dy0, dy1);
+    px_fill_clip(dst, bx + 31u, by + 53u, 6u,  1u,  col_rim,  dy0, dy1);
+    px_fill_clip(dst, bx + 30u, by + 54u, 1u,  2u,  col_rim,  dy0, dy1);
+    px_fill_clip(dst, bx + 37u, by + 54u, 1u,  2u,  col_rim,  dy0, dy1);
+
+    /* Internal patch antennas inside visor: R0 (left) & R1 (right) */
+    const u32 rx[2] = { bx + 15u, bx + 41u };
+    for (u32 k = 0u; k < 2u; k++) {
+        int on = (act_mask & (1u << (k + 2u))) != 0u;
+        u32 rim_c = on ? col_on : col_off;
+        u32 in_c  = on ? col_glow : 0xff080f16u;
+        px_fill_clip(dst, rx[k],      by + 44u, 12u, 8u, rim_c, dy0, dy1);
+        px_fill_clip(dst, rx[k] + 1u, by + 45u, 10u, 6u, in_c,  dy0, dy1);
+        if (on) px_fill_clip(dst, rx[k] + 3u, by + 47u, 6u, 2u, col_on, dy0, dy1);
+    }
+
+    px_fill_clip(dst, bx + 4u, by + 60u, bw - 8u, 1u, col_div, dy0, dy1);
+
+    /* Four live antenna status rows (A2, A3, R0, R1) with 6-segment signal meter */
+    static const char *const anames[4] = { "A2", "A3", "R0", "R1" };
+    s32 bars_active = (sig_db + 96) / 11;
+    if (bars_active < 1) bars_active = 1;
+    if (bars_active > 6) bars_active = 6;
+    if (!cvbs_ok && sig_db <= -85) bars_active = 1;
+    u32 bar_col = (bars_active <= 1) ? 0xffff4848u : ((bars_active <= 2) ? 0xffffb830u : col_on);
+
+    for (u32 k = 0u; k < 4u; k++) {
+        u32 ry = by + 64u + k * 11u;
+        int on = (act_mask & (1u << k)) != 0u;
+        if (on) px_fill_clip(dst, bx + 3u, ry - 1u, bw - 6u, 9u, 0xff0f2330u, dy0, dy1);
+        px_fill_clip(dst, bx + 6u, ry + 1u, 4u, 5u, on ? col_on : 0xff1e2d3bu, dy0, dy1);
+        px_text_clip(dst, bx + 13u, ry, anames[k], on ? 0xffeef8ffu : 0xff4f6478u, dy0, dy1);
+        for (s32 b = 0; b < 6; b++) {
+            u32 sx = bx + 30u + (u32)b * 5u;
+            u32 sh = (u32)(2 + (b * 5) / 6); /* stepped ascending bars: 2..6 px tall */
+            u32 sy = ry + 6u - sh;
+            u32 sc = (on && b < bars_active) ? bar_col : 0xff152230u;
+            px_fill_clip(dst, sx, sy, 4u, sh, sc, dy0, dy1);
+        }
+    }
+
+    /* Footer divider + compact REC or channel/RSSI readout */
+    px_fill_clip(dst, bx + 4u, by + 108u, bw - 8u, 1u, col_div, dy0, dy1);
+    if (recording) {
+        u32 mm = (u32)((dvr_sec / 60ULL) % 100ULL);
+        u32 ss = (u32)(dvr_sec % 60ULL);
+        char rb[16];
+        rb[0] = 'R'; rb[1] = 'E'; rb[2] = 'C'; rb[3] = ' ';
+        rb[4] = (char)('0' + (mm / 10u)); rb[5] = (char)('0' + (mm % 10u));
+        rb[6] = ':';
+        rb[7] = (char)('0' + (ss / 10u)); rb[8] = (char)('0' + (ss % 10u));
+        rb[9] = 0;
+        px_fill_clip(dst, bx + 3u, by + 110u, bw - 6u, 11u, 0xff3b0b0bu, dy0, dy1);
+        if ((dvr_sec & 1ULL) == 0ULL) px_fill_clip(dst, bx + 5u, by + 113u, 4u, 5u, 0xffff3838u, dy0, dy1);
+        px_text_clip(dst, bx + 11u, by + 112u, rb, 0xffffd8d8u, dy0, dy1);
+    } else {
+        char ft[24], *fp = ft;
+        fp = buf_str(fp, band_lbl);
+        fp = buf_u64(fp, ch_num);
+        fp = buf_str(fp, " ");
+        fp = buf_s64(fp, sig_db);
+        fp = buf_str(fp, "dB");
+        px_text_clip(dst, bx + 7u, by + 112u, ft, cvbs_ok ? 0xff8ab4ccu : 0xff6a7f92u, dy0, dy1);
+    }
+}
+
 static void px_fill(u32 x, u32 y, u32 w, u32 h, u32 col)
 {
     px_fill_buf(g_canvas.pixels, x, y, w, h, col);
@@ -1037,8 +1215,34 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         }
     }
 
-    /* Draw minimal compact top OSD strip (16 px) on top strip or full-frame updates */
-    if (is_first) {
+    const int show_banner = __atomic_load_n(&g_show_banner, __ATOMIC_RELAXED) ? 1 : 0;
+    const int ant_hud     = __atomic_load_n(&g_ant_hud, __ATOMIC_RELAXED);
+    const int recording   = __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0;
+    const int side_hud    = (!g_aspect_16_9 && (ant_hud == 1 || ant_hud == 2)) ? ant_hud : 0;
+
+    static int s_prev_side_hud = -1;
+    int hud_layout_changed = (side_hud != s_prev_side_hud);
+    if (hud_layout_changed) {
+        s_prev_side_hud = side_hud;
+        if (!g_aspect_16_9) {
+            /* Wipe both side HUD regions in SHM before sflags flips so sdr-view never copies stale pixels */
+            px_fill_clip(dst, 0u,   ANT_HUD_Y0 - 2u, 80u, ANT_HUD_H + 4u, 0xff000000u, 0u, CANVAS_H);
+            px_fill_clip(dst, 560u, ANT_HUD_Y0 - 2u, 80u, ANT_HUD_H + 4u, 0xff000000u, 0u, CANVAS_H);
+        }
+    }
+
+    /* Draw 4:3 pillarbox Antenna Visual cleanly clipped to [dy0..dy1) (or full HUD on layout change) */
+    u64 dvr_sec = (recording && g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
+                      ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
+    if (side_hud) {
+        draw_ant_hud_band(dst, side_hud, ant_sel, g_auto_ant_idx, sig_db, band_lbl, ch_num,
+                          cvbs_ok, recording, dvr_sec,
+                          hud_layout_changed ? 0u : dy0,
+                          hud_layout_changed ? CANVAS_H : dy1);
+    }
+
+    /* Draw optional compact top OSD strip (16 px) on top strip or full-frame updates */
+    if (is_first && show_banner) {
         px_fill_buf(dst, 0, 0, CANVAS_W, 16, 0xff08121c);
         char hud[128], *p = hud;
         p = buf_str(p, "ANALOG ");
@@ -1067,6 +1271,11 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
             } else {
                 p = buf_str(p, g_demod.color_locked ? "RAW " : "BW ");
             }
+            {
+                static const char *const dtag[4] = { "BOB ", "ELA ", "WVE ", "ADP " };
+                u32 dm = (u32)g_demod.deinterlace_mode;
+                if (dm < 4u) p = buf_str(p, dtag[dm]);
+            }
             if (g_live_fps > 0u) { p = buf_u64(p, g_live_fps); p = buf_str(p, "FPS"); }
         } else {
             if (g_video_mode == 1) p = buf_str(p, "FAST ");
@@ -1074,21 +1283,22 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
             p = buf_str(p, "NO SIGNAL | HOLD UP: MENU");
         }
         px_text_buf(dst, 8, 5, hud, cvbs_ok ? 0xffe8f7ff : 0xff9ec0d8);
-        if (__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE)) {
-            u64 sec = (g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
-                          ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
-            u32 mm = (u32)((sec / 60ULL) % 100ULL);
-            u32 ss = (u32)(sec % 60ULL);
-            char rb[24];
-            rb[0] = 'R'; rb[1] = 'E'; rb[2] = 'C'; rb[3] = ' ';
-            rb[4] = (char)('0' + (mm / 10u)); rb[5] = (char)('0' + (mm % 10u));
-            rb[6] = ':';
-            rb[7] = (char)('0' + (ss / 10u)); rb[8] = (char)('0' + (ss % 10u));
-            rb[9] = 0;
-            px_fill_buf(dst, 562, 2, 74, 12, 0xff400a0a);
-            if ((sec & 1ULL) == 0ULL) px_fill_buf(dst, 566, 5, 6, 6, 0xffff3838);
-            px_text_buf(dst, 576, 5, rb, 0xffffd8d8);
-        }
+    }
+    /* Keep REC pill visible when recording (if top bar hidden and side HUD not already showing it) */
+    if (is_first && recording && (show_banner || !side_hud)) {
+        u64 sec = (g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
+                      ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
+        u32 mm = (u32)((sec / 60ULL) % 100ULL);
+        u32 ss = (u32)(sec % 60ULL);
+        char rb[24];
+        rb[0] = 'R'; rb[1] = 'E'; rb[2] = 'C'; rb[3] = ' ';
+        rb[4] = (char)('0' + (mm / 10u)); rb[5] = (char)('0' + (mm % 10u));
+        rb[6] = ':';
+        rb[7] = (char)('0' + (ss / 10u)); rb[8] = (char)('0' + (ss % 10u));
+        rb[9] = 0;
+        px_fill_buf(dst, 562, 2, 74, 12, 0xff400a0a);
+        if ((sec & 1ULL) == 0ULL) px_fill_buf(dst, 566, 5, 6, 6, 0xffff3838);
+        px_text_buf(dst, 576, 5, rb, 0xffffd8d8);
     }
     if (is_last) {
         dvr_submit_frame(dst);
@@ -1097,13 +1307,17 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
      *   bit 0: 4:3 pillarboxed
      *   bit 1: rolling multi-strip beam-racing active
      *   bit 2: live signal is 59.94 Hz NTSC (sticky to last locked standard -> zero OLED timing flicker!)
-     *   bit 3: locked field-complete marker (only when cvbs_ok so Genlock never hunts on snow!) */
+     *   bit 3: locked field-complete marker (only when cvbs_ok so Genlock never hunts on snow!)
+     *   bit 4: left 4:3 pillarbox hosts live Antenna HUD
+     *   bit 5: right 4:3 pillarbox hosts live Antenna HUD */
     int std_ntsc = cvbs_ok ? ((g_demod.detected_std == CVBS_STD_NTSC) ? 1 : 0)
                            : (g_locked_ntsc ? 1 : 0);
     u32 sflags = (g_aspect_16_9 ? 0u : 1u) |
                  (is_strip ? 2u : 0u) |
                  (std_ntsc ? 4u : 0u) |
-                 ((cvbs_ok && is_last) ? 8u : 0u);
+                 ((cvbs_ok && is_last) ? 8u : 0u) |
+                 ((side_hud == 1) ? 16u : 0u) |
+                 ((side_hud == 2) ? 32u : 0u);
     shm_commit_draw_buf_band(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score,
                              seq, dy0, dy1, sflags);
 }
@@ -1860,6 +2074,14 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
         if (starts_with(line, "aspect=")) {
             int v = parse_dec(line + 7);
             g_aspect_16_9 = (v == 1 || v == 2) ? 1 : 0;
+        } else if (starts_with(line, "banner=")) {
+            int v = parse_dec(line + 7);
+            __atomic_store_n(&g_show_banner, v ? 1 : 0, __ATOMIC_RELAXED);
+        } else if (starts_with(line, "ant_hud=")) {
+            int v = parse_dec(line + 8);
+            if (v < 0) v = 0;
+            if (v > 2) v = 2;
+            __atomic_store_n(&g_ant_hud, v, __ATOMIC_RELAXED);
         } else if (starts_with(line, "standard=")) {
             g_std_override = parse_dec(line + 9);
         } else if (starts_with(line, "video_mode=")) {
@@ -1870,6 +2092,16 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
             else {
                 int v = parse_dec(vv);
                 if (v >= 0 && v <= 2) g_video_mode = v;
+            }
+        } else if (starts_with(line, "deinterlace=")) {
+            const char *dv = line + 12;
+            if (starts_with(dv, "bob")) __atomic_store_n(&g_deinterlace, 0, __ATOMIC_RELAXED);
+            else if (starts_with(dv, "ela")) __atomic_store_n(&g_deinterlace, 1, __ATOMIC_RELAXED);
+            else if (starts_with(dv, "weave")) __atomic_store_n(&g_deinterlace, 2, __ATOMIC_RELAXED);
+            else if (starts_with(dv, "adaptive") || starts_with(dv, "auto") || starts_with(dv, "yadif")) __atomic_store_n(&g_deinterlace, 3, __ATOMIC_RELAXED);
+            else {
+                int v = parse_dec(dv);
+                if (v >= 0 && v <= 3) __atomic_store_n(&g_deinterlace, v, __ATOMIC_RELAXED);
             }
         } else if (starts_with(line, "antenna=")) {
             int v = parse_dec(line + 8);
@@ -1950,10 +2182,14 @@ static void load_saved_scan_results(void)
  * USB thread writes every 2048 B (133 us!) async URB directly into a 1 MiB circular ring (g_bb_ring)
  * and wakes demod_worker_main at the EXACT packet completing each half-field (~10 ms PAL / ~8.3 ms NTSC).
  * ZERO 2-slot blocking FIFO -> ZERO stale queued fields -> ~25-35 ms glass-to-glass latency! */
-#define FM_FIELD_PAL_B      315392u               /* 20.53 ms = 320.8 PAL lines (full 288 active + VBI!) */
-#define FM_FIELD_NTSC_B     262144u               /* 17.07 ms = 268.5 NTSC lines (full 240 active + VBI!) */
-#define FM_EPOCH_PAL_B      1261568u              /* 82.13 ms = 4 PAL fields = 154x8192 B = 616x2048 B */
-#define FM_EPOCH_NTSC_B     1048576u              /* 68.27 ms = 4 NTSC fields = 128x8192 B = 512x2048 B */
+#define FM_FIELD_PAL_B       315392u              /* 20.53 ms @ 15.36M (>>1 = 157,696 B @ 7.68M) */
+#define FM_FIELD_NTSC_B      262144u              /* 17.07 ms @ 15.36M (>>1 = 131,072 B @ 7.68M) */
+#define FM_FIELD_PAL_10M_B   212992u              /* 20.80 ms @ 10.24M = 26x8192 B = 325.0 PAL lines */
+#define FM_FIELD_NTSC_10M_B  180224u              /* 17.60 ms @ 10.24M = 22x8192 B = 276.9 NTSC lines */
+#define FM_EPOCH_PAL_B       1261568u             /* 82.13 ms @ 15.36M */
+#define FM_EPOCH_NTSC_B      1048576u             /* 68.27 ms @ 15.36M */
+#define FM_EPOCH_PAL_10M_B   843776u              /* 82.40 ms @ 10.24M = 103x8192 B (4 PAL fields, ovr=0!) */
+#define FM_EPOCH_NTSC_10M_B  704512u              /* 68.80 ms @ 10.24M = 86x8192 B  (4 NTSC fields, ovr=0!) */
 #define RAW_IQ8_FIELD_BYTES 614400u
 #define BB_RING_SZ          1048576u              /* 1 MiB = 68.3 ms @ 15.36 MSPS (> 3.3 PAL fields) */
 #define BB_RING_MASK        (BB_RING_SZ - 1u)
@@ -2295,7 +2531,7 @@ static void parfor_dispatch(int total_rows, fm_cvbs_slice_fn fn, void *ctx)
         fn(0, total_rows, 0, ctx);
         return;
     }
-    u32 nhelp = (total_rows >= 100) ? 2u : 1u;
+    u32 nhelp = (total_rows >= 45) ? 2u : 1u;
     g_par_rows   = total_rows;
     g_par_active = nhelp;
     g_par_fn     = fn;
@@ -2359,8 +2595,8 @@ static int bb_wait_for_wr(u64 target, u32 expected_epoch)
 
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 {
-    u32 want_fs = (vmode == 1u) ? 7680000u : 15360000u;
-    if (reset_demod || !g_demod_inited) {
+    u32 want_fs = (vmode == 1u) ? 7680000u : 10240000u;
+    if (reset_demod || !g_demod_inited || g_demod.sample_rate_hz != want_fs) {
         fm_cvbs_init(&g_demod, want_fs, vmode != 1u);
         fm_cvbs_set_video_mode(&g_demod, (cvbs_vmode_t)vmode);
         fm_cvbs_set_parfor(&g_demod, g_par_ok ? parfor_dispatch : NULL);
@@ -2369,8 +2605,8 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
         g_last_std_applied = -1;
         g_nolock_streak = 0u;
         g_poor_streak = 0u;
-        g_locked_ntsc = 0;
         if (reset_demod) {
+            g_locked_ntsc = 0;
             g_pol_locked = 0;
             g_last_good_us = 0ULL;
             for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
@@ -2379,7 +2615,6 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
         }
     } else {
         if (g_demod.invert_fm != g_invert_fm) g_demod.invert_fm = g_invert_fm;
-        if (g_demod.sample_rate_hz != want_fs) g_demod.sample_rate_hz = want_fs;
         if (g_demod.video_mode != (cvbs_vmode_t)vmode) {
             fm_cvbs_set_video_mode(&g_demod, (cvbs_vmode_t)vmode);
         }
@@ -2389,6 +2624,14 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
                         (g_std_override == 2) ? CVBS_STD_PAL  : CVBS_STD_AUTO;
         fm_cvbs_set_standard(&g_demod, st);
         g_last_std_applied = g_std_override;
+    }
+    {
+        int want_deint = __atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
+        if (want_deint < 0) want_deint = 0;
+        if (want_deint > 3) want_deint = 3;
+        if ((int)g_demod.deinterlace_mode != want_deint) {
+            fm_cvbs_set_deinterlace(&g_demod, (cvbs_deint_t)want_deint);
+        }
     }
 }
 
@@ -2489,9 +2732,10 @@ static void demod_worker_main(void)
             const int is_last_st = (next_slice == num_strips - 1) ? 1 : 0;
             const int y1         = is_last_st ? active_h : ((next_slice + 1) * strip_h);
             const double L       = g_demod.tbc_L_exact;
-            /* Alternating 262/263 (NTSC = 525/frame) or 312/313 (PAL = 625/frame):
-             * 0.00-sample H-sync phase error AND 0.00-line cumulative V-sync drift on interlaced cameras! */
-            const double f_step  = (double)((is_pal ? 312 : 262) + (field_odd & 1)) * L;
+            /* Alternating 262/263 (NTSC = 525/frame) or 312/313 (PAL = 625/frame) on interlaced cameras,
+             * and constant 262/312 on progressive 240p/288p cameras: 0.00-line cumulative V-sync drift! */
+            const int is_il      = (g_demod.interlaced_score >= 2) ? 1 : 0;
+            const double f_step  = (double)((is_pal ? 312 : 262) + (is_il ? (field_odd & 1) : 0)) * L;
 
             double ws_d, we_d;
             if (next_slice == 0) {
@@ -2523,12 +2767,13 @@ static void demod_worker_main(void)
                 s_lag_aborts++;
                 continue;
             }
-            if (wr_now > win_end + (u64)(60.0 * L)) {
-                /* Brief OS preemption (> 3.8 ms past strip end): skip stale strip cleanly while
+            if (wr_now > win_end + (u64)(95.0 * L)) {
+                /* Brief OS preemption (> 6.0 ms past strip end): skip stale strip cleanly while
                  * keeping H-sync phase lock intact (avoids 40 ms full-field TBC fallback!) */
                 s_skip_cnt++;
+                if (next_slice == 0) fm_cvbs_notify_discontinuity(&g_demod);
                 if (is_last_st) {
-                    if (field_strips_ok >= 3 || (skipped_fields_consec >= 2 && field_strips_ok >= 2)) {
+                    if (field_strips_ok >= 2 || (skipped_fields_consec >= 1 && field_strips_ok >= 1)) {
                         g_pipe_frames++;
                         render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch,
                                                  g_pipe_dbm, cur_ant, g_pipe_hsync,
@@ -2571,7 +2816,7 @@ static void demod_worker_main(void)
                 if (post_floor < (double)ep_st) post_floor = (double)ep_st;
                 double new_v = (double)win_start + v_rel;
                 while (new_v + (double)(first_act + active_h + 2.5) * L < post_floor + (double)strip_h * L) {
-                    new_v += (double)((is_pal ? 312 : 262) + (field_odd & 1)) * L;
+                    new_v += (double)((is_pal ? 312 : 262) + (is_il ? (field_odd & 1) : 0)) * L;
                     field_odd ^= 1;
                 }
                 int picked = -1;
@@ -2591,7 +2836,7 @@ static void demod_worker_main(void)
                     new_slice = picked;
                 } else {
                     while (new_v - 10.0 * L < post_floor) {
-                        new_v += (double)((is_pal ? 312 : 262) + (field_odd & 1)) * L;
+                        new_v += (double)((is_pal ? 312 : 262) + (is_il ? (field_odd & 1) : 0)) * L;
                         field_odd ^= 1;
                     }
                     new_slice = 0;
@@ -2600,7 +2845,7 @@ static void demod_worker_main(void)
                 stream_vsync_abs = new_v;
                 next_slice = new_slice;
                 if (wrapped) {
-                    if (field_strips_ok >= 3 || (skipped_fields_consec >= 2 && field_strips_ok >= 2)) {
+                    if (field_strips_ok >= 2 || (skipped_fields_consec >= 1 && field_strips_ok >= 1)) {
                         u64 t_r0 = now_us();
                         g_pipe_frames++;
                         render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch,
@@ -2614,6 +2859,7 @@ static void demod_worker_main(void)
                         skipped_fields_consec++;
                     }
                     field_strips_ok = 0;
+                    if (new_slice > 0) fm_cvbs_notify_discontinuity(&g_demod);
                 }
                 last_full_end = win_end;
                 continue;
@@ -2627,8 +2873,9 @@ static void demod_worker_main(void)
                 if (lerr != 7 && lerr != 1 && strip_miss_streak < 2) {
                     strip_miss_streak++;
                     s_coast_cnt++;
+                    if (next_slice == 0) fm_cvbs_notify_discontinuity(&g_demod);
                     if (is_last_st) {
-                        if (field_strips_ok >= 3 || (skipped_fields_consec >= 2 && field_strips_ok >= 2)) {
+                        if (field_strips_ok >= 2 || (skipped_fields_consec >= 1 && field_strips_ok >= 1)) {
                             g_pipe_frames++;
                             render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch,
                                                      g_pipe_dbm, cur_ant, g_pipe_hsync,
@@ -2700,6 +2947,11 @@ static void demod_worker_main(void)
              * then atomically flip the complete 640x360 frame into the off-screen SHM slot ONCE per field!
              * Eliminates rolling 4-strip & mid-strip horizontal tearing completely! */
             int do_flip = 0;
+            int reset_deint_after_flip = 0;
+            if (next_slice == 0 && g_demod.field_parity_valid) {
+                /* Lock field_odd to real measured half-line V-sync parity (0->+263/313, 1->+262/312) */
+                field_odd = (g_demod.interlaced_score >= 2) ? ((g_demod.field_parity == 0) ? 1 : 0) : 0;
+            }
             if (sl_ok == 3) {
                 s_pause_trk_cnt++;
                 u64 cur_wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
@@ -2708,7 +2960,7 @@ static void demod_worker_main(void)
                 if (post_floor < (double)ep_st) post_floor = (double)ep_st;
                 double new_v = (double)win_start + v_rel;
                 while (new_v + (double)(first_act + active_h + 2.5) * L < post_floor + (double)strip_h * L) {
-                    new_v += (double)((is_pal ? 312 : 262) + (field_odd & 1)) * L;
+                    new_v += (double)((is_pal ? 312 : 262) + (is_il ? (field_odd & 1) : 0)) * L;
                     field_odd ^= 1;
                 }
                 int picked = -1;
@@ -2728,18 +2980,19 @@ static void demod_worker_main(void)
                     new_slice = picked;
                 } else {
                     while (new_v - 10.0 * L < post_floor) {
-                        new_v += (double)((is_pal ? 312 : 262) + (field_odd & 1)) * L;
+                        new_v += (double)((is_pal ? 312 : 262) + (is_il ? (field_odd & 1) : 0)) * L;
                         field_odd ^= 1;
                     }
                     new_slice = 0;
                 }
                 if (new_v > stream_vsync_abs + 100.0 || new_slice <= next_slice) {
-                    if (field_strips_ok >= 3 || (skipped_fields_consec >= 2 && field_strips_ok >= 2)) {
+                    if (field_strips_ok >= 2 || (skipped_fields_consec >= 1 && field_strips_ok >= 1)) {
                         do_flip = 1;
                     } else {
                         field_strips_ok = 0;
                         skipped_fields_consec++;
                     }
+                    if (new_slice > 0) reset_deint_after_flip = 1;
                 }
                 stream_vsync_abs = new_v;
                 next_slice = new_slice;
@@ -2747,13 +3000,14 @@ static void demod_worker_main(void)
                 /* Update sub-sample phase anchor on EVERY clean strip (0 cumulative drift!) */
                 stream_vsync_abs = (double)win_start + v_rel;
                 if (is_last_st) {
-                    if (field_strips_ok >= 3 || (skipped_fields_consec >= 2 && field_strips_ok >= 2)) {
+                    if (field_strips_ok >= 2 || (skipped_fields_consec >= 1 && field_strips_ok >= 1)) {
                         do_flip = 1;
                     } else {
                         field_strips_ok = 0;
                         skipped_fields_consec++;
                     }
-                    stream_vsync_abs += (double)((is_pal ? 312 : 262) + (field_odd & 1)) * g_demod.tbc_L_exact;
+                    int step_il = (g_demod.interlaced_score >= 2) ? (field_odd & 1) : 0;
+                    stream_vsync_abs += (double)((is_pal ? 312 : 262) + step_il) * g_demod.tbc_L_exact;
                     field_odd ^= 1;
                     next_slice = 0;
                 } else {
@@ -2779,11 +3033,16 @@ static void demod_worker_main(void)
                     write_analog_status(1, dbm, fnum, (u32)((t_dec1 - g_pipe_t_start) / 1000000ULL));
                 }
             }
+            if (reset_deint_after_flip) {
+                fm_cvbs_notify_discontinuity(&g_demod);
+            }
             s_slice_ok_cnt++;
             if ((++s_perf_cnt & 255u) == 0u) {
                 u64 fc = s_flip_cnt ? (u64)s_flip_cnt : 1ULL;
                 char pb[256], *pp = pb;
                 pp = buf_str(pp, "[perf] mode=SYNC4 vm="); pp = buf_u64(pp, (u64)cur_vmode);
+                pp = buf_str(pp, " di="); pp = buf_u64(pp, (u64)g_demod.deinterlace_mode);
+                pp = buf_str(pp, " il="); pp = buf_u64(pp, (u64)g_demod.interlaced_score);
                 pp = buf_str(pp, " ant="); pp = buf_str(pp, ant_chain_name(cur_chain));
                 pp = buf_str(pp, " fps="); pp = buf_u64(pp, (u64)g_live_fps);
                 pp = buf_str(pp, " dec_us="); pp = buf_u64(pp, s_sum_dec_us / 256ULL);
@@ -2797,7 +3056,8 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " lag="); pp = buf_u64(pp, (u64)s_lag_aborts);
                 pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_overruns, __ATOMIC_RELAXED));
                 u32 txd = __atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED);
-                pp = buf_str(pp, " txw="); pp = buf_u64(pp, (u64)((txd >> 6) & 15u));
+                pp = buf_str(pp, " dup="); pp = buf_u64(pp, (u64)((txd >> 9) & 1u));
+                pp = buf_str(pp, " txw="); pp = buf_u64(pp, (u64)((txd >> 6) & 7u));
                 pp = buf_str(pp, " drn="); pp = buf_u64(pp, (u64)(txd & 63u));
                 pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
@@ -2811,8 +3071,9 @@ static void demod_worker_main(void)
         }
 
         /* ---- FULL-FIELD TBC PATH: Initial Acquisition, Snow, or 6 ms DMA Pause Recovery ---- */
-        u32 field_b = g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B;
-        if (cur_vmode == 1u) field_b >>= 1;
+        u32 field_b = (cur_vmode == 1u)
+                          ? ((g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B) >> 1)
+                          : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B);
         u64 ep_start = __atomic_load_n(&g_bb_epoch_start_wr, __ATOMIC_ACQUIRE);
         u64 need_wr  = ep_start + (u64)field_b;
         u64 next_min = last_full_end + (u64)(field_b >> 2);
@@ -2863,6 +3124,7 @@ static void demod_worker_main(void)
         s32 qscore    = (s32)h_gain * 4 + (s32)v_gain * 180 + (s32)clr_gain * 2 - click_pen - clip_pen;
         if (cur_chain < 4u) g_ant_scores[cur_chain] = qscore;
 
+        int reset_deint_after_full = 0;
         if (cvbs_ok) {
             g_nolock_streak = 0u;
             g_pol_locked = 1;
@@ -2881,10 +3143,13 @@ static void demod_worker_main(void)
                 u64 cur_wr           = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
                 double seg_floor     = (double)win_start + g_demod.tbc_last_seg_lo;
                 if (seg_floor < (double)ep_start) seg_floor = (double)ep_start;
-                field_odd = 0;
+                const int is_il_e = (g_demod.interlaced_score >= 2) ? 1 : 0;
+                field_odd = (is_il_e && g_demod.field_parity_valid)
+                                ? ((g_demod.field_parity == 0) ? 1 : 0)
+                                : 0;
 
                 while (v_abs + (double)(first_act + active_h + 2.5) * L < (double)cur_wr - 15.0 * L) {
-                    v_abs += (double)((is_pal ? 312 : 262) + (field_odd & 1)) * L;
+                    v_abs += (double)((is_pal ? 312 : 262) + (is_il_e ? (field_odd & 1) : 0)) * L;
                     field_odd ^= 1;
                 }
                 int picked = -1;
@@ -2903,10 +3168,11 @@ static void demod_worker_main(void)
                     stream_vsync_abs = v_abs;
                     next_slice = picked;
                     slice_locked = 1;
+                    if (picked > 0) reset_deint_after_full = 1;
                 } else {
                     while (v_abs - 10.0 * L < seg_floor ||
                            v_abs + (double)(first_act + strip_h + 4.5) * L < (double)cur_wr - 15.0 * L) {
-                        v_abs += (double)((is_pal ? 312 : 262) + (field_odd & 1)) * L;
+                        v_abs += (double)((is_pal ? 312 : 262) + (is_il_e ? (field_odd & 1) : 0)) * L;
                         field_odd ^= 1;
                     }
                     stream_vsync_abs = v_abs;
@@ -2946,6 +3212,9 @@ static void demod_worker_main(void)
             }
             if (!cvbs_ok) sleep_ms(16); /* pace static snow ~30 FPS to keep E3T cool when VTX is off */
         }
+        if (reset_deint_after_full) {
+            fm_cvbs_notify_discontinuity(&g_demod);
+        }
         if ((++s_perf_cnt & 63u) == 0u) {
             char pb[240], *pp = pb;
             pp = buf_str(pp, "[perf] mode=TBC vm="); pp = buf_u64(pp, (u64)cur_vmode);
@@ -2960,7 +3229,8 @@ static void demod_worker_main(void)
             pp = buf_str(pp, " segs="); pp = buf_u64(pp, (u64)g_demod.tbc_last_nsegs);
             pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_overruns, __ATOMIC_RELAXED));
             u32 txd = __atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED);
-            pp = buf_str(pp, " txw="); pp = buf_u64(pp, (u64)((txd >> 6) & 15u));
+            pp = buf_str(pp, " dup="); pp = buf_u64(pp, (u64)((txd >> 9) & 1u));
+            pp = buf_str(pp, " txw="); pp = buf_u64(pp, (u64)((txd >> 6) & 7u));
             pp = buf_str(pp, " drn="); pp = buf_u64(pp, (u64)(txd & 63u));
             pp = buf_str(pp, " pf="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED));
             pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
@@ -3545,6 +3815,25 @@ int c_main(int argc, char **argv)
                                 int v = parse_dec(av);
                                 g_aspect_16_9 = (v == 1 || v == 2) ? 1 : 0;
                             }
+                        } else if (starts_with(line, "set-banner ")) {
+                            const char *bv = line + 11;
+                            int on;
+                            if (starts_with(bv, "off") || starts_with(bv, "hide")) on = 0;
+                            else if (starts_with(bv, "on") || starts_with(bv, "show")) on = 1;
+                            else on = parse_dec(bv) ? 1 : 0;
+                            __atomic_store_n(&g_show_banner, on, __ATOMIC_RELAXED);
+                        } else if (starts_with(line, "set-ant-hud ")) {
+                            const char *hv = line + 12;
+                            int h = 1;
+                            if (starts_with(hv, "off")) h = 0;
+                            else if (starts_with(hv, "left")) h = 1;
+                            else if (starts_with(hv, "right")) h = 2;
+                            else {
+                                h = parse_dec(hv);
+                                if (h < 0) h = 0;
+                                if (h > 2) h = 2;
+                            }
+                            __atomic_store_n(&g_ant_hud, h, __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-standard ")) {
                             g_std_override = parse_dec(line + 13);
                         } else if (starts_with(line, "set-vmode ")) {
@@ -3555,6 +3844,16 @@ int c_main(int argc, char **argv)
                             else {
                                 s32 vm = parse_dec(vv);
                                 if (vm >= 0 && vm <= 2) g_video_mode = vm;
+                            }
+                        } else if (starts_with(line, "set-deinterlace ")) {
+                            const char *dv = line + 16;
+                            if (starts_with(dv, "bob")) __atomic_store_n(&g_deinterlace, 0, __ATOMIC_RELAXED);
+                            else if (starts_with(dv, "ela")) __atomic_store_n(&g_deinterlace, 1, __ATOMIC_RELAXED);
+                            else if (starts_with(dv, "weave")) __atomic_store_n(&g_deinterlace, 2, __ATOMIC_RELAXED);
+                            else if (starts_with(dv, "adaptive") || starts_with(dv, "auto") || starts_with(dv, "yadif")) __atomic_store_n(&g_deinterlace, 3, __ATOMIC_RELAXED);
+                            else {
+                                s32 dm = parse_dec(dv);
+                                if (dm >= 0 && dm <= 3) __atomic_store_n(&g_deinterlace, dm, __ATOMIC_RELAXED);
                             }
                         } else if (starts_with(line, "set-nf ")) {
                             g_nf_override = parse_hex(line + 7);
@@ -3615,13 +3914,15 @@ int c_main(int argc, char **argv)
                 asel = g_auto_ant_idx & 3u;
             }
             int cur_vmode = g_video_mode;
-            u32 probe_bytes = g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B;
-            u32 epoch_bytes = g_locked_ntsc ? FM_EPOCH_NTSC_B : FM_EPOCH_PAL_B;
-            u32 fm_flags = is_probe ? 0u : (4u | 8u); /* v9.0 8 KiB async TX ring + warm DMA! */
+            u32 probe_bytes = g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B;
+            u32 epoch_bytes = g_locked_ntsc ? FM_EPOCH_NTSC_10M_B : FM_EPOCH_PAL_10M_B;
+            u32 fm_flags = is_probe ? 0u : (4u | 8u); /* v9.0 async TX ring + warm DMA! */
             if (cur_vmode == 1) {
-                probe_bytes >>= 1;
+                probe_bytes = (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B) >> 1;
                 epoch_bytes = g_locked_ntsc ? 524288u : 622592u; /* 4 fields, exact 8192 B multiple @ 7.68M */
                 fm_flags |= 2u;   /* Sparrow2 M7 2:1 decimator (1-ant AA / 2-ant Coherent MRC @ 7.68 MSPS) */
+            } else {
+                fm_flags |= 32u;  /* Sparrow2 M7 exact 3:2 polyphase color (10.24 MSPS, 5.12 MHz Nyquist, ovr=0!) */
             }
             if (worker_ok && is_probe) {
                 /* Ultra-fast 4 ms 4-antenna simultaneous RF+FM-SNR diversity blitz probe!
@@ -3769,9 +4070,13 @@ int c_main(int argc, char **argv)
                     recov_fast_tries = 0u;
                     last_recov_us = 0ULL;
                 }
-            } else if (s2_cmd(fd, CMD_IQ_FIELD_FM, probe_bytes, asel, 0u, 0u,
+            } else if (s2_cmd(fd, CMD_IQ_FIELD_FM, probe_bytes, asel, 0u, (cur_vmode == 1) ? 2u : 32u,
                               &rsp, g_iq_buf, FM_FIELD_PAL_B, 3000) == 0 && rsp.len > 0u) {
-                if (!g_demod_inited) { fm_cvbs_init(&g_demod, 15360000u, 1); g_demod_inited = 1; }
+                u32 fb_fs = (cur_vmode == 1) ? 7680000u : 10240000u;
+                if (!g_demod_inited || g_demod.sample_rate_hz != fb_fs) {
+                    fm_cvbs_init(&g_demod, fb_fs, cur_vmode != 1);
+                    g_demod_inited = 1;
+                }
                 u32 h0 = g_demod.hsync_count;
                 int tbc_ok = fm_cvbs_decode_field_tbc_i8(&g_demod, (const s8 *)g_iq_buf, rsp.len);
                 u32 h_gain = g_demod.hsync_count - h0;

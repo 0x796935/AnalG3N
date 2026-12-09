@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://codeberg.org/yi5/AnalG3N"><img src="https://img.shields.io/badge/Primary%20Repo-Codeberg-2185D0?style=flat-square&logo=codeberg&logoColor=white&labelColor=1B2430" alt="Primary Repo: Codeberg"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.1%20MRC%20%2B%20SYNC4-00A89B?style=flat-square&labelColor=1B2430" alt="Release v9.1 Dual-MRC + SYNC4"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.1%2010.24M%20MRC%20%2B%20Deint-00A89B?style=flat-square&labelColor=1B2430" alt="Release v9.1 10.24M Dual-MRC and Deinterlacer"></a>
   <a href="#supported-hardware"><img src="https://img.shields.io/badge/Goggles-DJI%20G3%20%7C%20N3-0284C7?style=flat-square&labelColor=1B2430" alt="DJI Goggles 3 and N3"></a>
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/SECURITY.md"><img src="https://img.shields.io/badge/RF%20Mode-100%25%20RX--Only-16A34A?style=flat-square&labelColor=1B2430" alt="100% RX-Only"></a>
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-D97706?style=flat-square&labelColor=1B2430" alt="MIT License"></a>
@@ -31,14 +31,21 @@
 
 ## See It Running Inside Stock Goggles
 
-No analog bay, no AV-in dongle, no soldering, and no permanent radio flash. **AnalG3N** runs a volatile Cortex-M7 FM/MRC demodulator directly inside your goggles' built-in **Sparrow2** 5.8 GHz radio and presents tear-free analog video natively on the micro-OLED, while switching back to 100% stock DJI O4 in one button press.
+No analog bay, no AV-in dongle, no soldering, and no permanent radio flash. **AnalG3N** runs a volatile Cortex-M7 FM/MRC demodulator directly inside your goggles' built-in **Sparrow2** 5.8 GHz radio and presents smooth, tear-free analog video natively on the micro-OLED, while switching back to 100% stock DJI O4 in one button press.
+
+> [!IMPORTANT]
+> **Latest Analog FPV Upgrade (Much Smoother, Cleaner & Rock-Solid Lock):**
+> - **10.24 MSPS 3:2 Color Dual-Antenna MRC (`45-49 FPS`, `0` overruns):** Rebuilt the Cortex-M7 color path with zero-spill 32-byte `LDMIA` 3:2 complex interpolation and automatic half-updated 16-byte DMA beat detection (`dup2`), fixing low-FPS stutter, 1/8-screen vertical jumps, and lower-third black bars.
+> - **4-Mode Deinterlacer (`DEINTERLACE`):** True half-line parity detection (NTSC 525i / PAL 625i / 240p) with selectable **`BOB`**, **`ELA`** (edge-directed diagonals), **`WEAVE`**, and **`ADAPTIVE`** (YADIF-lite: sharp static OSD + zero motion combing, zero extra latency).
+> - **Hideable Top Info Bar (`TOP INFO BAR`):** Toggle the 16 px top telemetry strip `SHOW` / `HIDE` for an unobstructed edge-to-edge FPV feed.
+> - **Live 4:3 Side Antenna HUD (`4:3 ANTENNA HUD`):** Optional compact Goggles 3 antenna schematic (`OFF` / `LEFT` / `RIGHT`) inside the unused 4:3 black pillarbox showing active `A2`/`A3` paddles (with `+` MRC bridge), internal `R0`/`R1` patches, live 6-bar signal meters, and `REC` timer without covering a single pixel of video.
 
 <table>
 <tr>
 <td width="50%" valign="top">
 <img src="docs/media/live-dual-color.jpg" alt="Real live DJI Goggles 3 capture: Dual-Antenna MRC Full Color (QUALITY CLR) from Mobula8" width="100%"><br>
-<b>Full-Color Dual-Ant MRC (<code>QUALITY CLR</code>)</b><br>
-Real live G3 capture (Mobula8, R5 5806 MHz): full NTSC/PAL chroma, zero green halo on bright highlights, crisp Betaflight OSD, and tear-free <code>SYNC4</code> double-buffered flips.
+<b>Full-Color Dual-Ant MRC (<code>QUALITY CLR · 45-49 FPS</code>)</b><br>
+Real live G3 capture (Mobula8, R5 5806 MHz): 10.24 MSPS 3:2 full NTSC/PAL chroma, zero green halo on bright highlights, selectable 4-mode deinterlacing (<code>ADAPTIVE</code> YADIF-lite), crisp Betaflight OSD, and locked tear-free <code>SYNC4</code> flips.
 </td>
 <td width="50%" valign="top">
 <img src="docs/media/live-dual-fast.jpg" alt="Real live DJI Goggles 3 capture: Ultra-Range Dual-Antenna Coherent MRC (FAST B/W 52 FPS)" width="100%"><br>
@@ -63,7 +70,7 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
 </p>
 
 > [!NOTE]
-> **Earlier-build footage:** This bench demo clip was recorded on an **earlier build**, *before* the **AnalG3N** rebrand, hardware Dual-Antenna MRC (`0x0c` `ANT2+ANT3`), tear-free `SYNC4` atomic double-buffering, zero-green-halo chroma protection, and the latest latency/signal-quality upgrades. The live captures above reflect the current `v9.1` pipeline.
+> **Earlier-build footage:** This bench demo clip was recorded on an **earlier build**, *before* the **AnalG3N** rebrand, the upgraded 10.24 MSPS Dual-Antenna MRC (`0x0c` `ANT2+ANT3`) pipeline, 4-mode deinterlacing, vertical-jump / black-bar fixes, tear-free `SYNC4` atomic double-buffering, zero-green-halo chroma protection, hideable top bar, and 4:3 side antenna visual. The live captures and feature list above reflect the current `v9.1` pipeline.
 
 ---
 
@@ -73,20 +80,20 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
 <tr>
 <td width="50%" valign="top">
 <img src="docs/media/icons/vrx.svg" width="32" alt=""><br>
-<b>Built-In 5.8 GHz Analog VRX (Zero External Hardware)</b><br>
-Uses your goggles' internal Sparrow2 radio across <b>11 bands / 88 channels</b> (4.99–6.00 GHz), with 5.8 GHz auto-scan, 11×8 channel grid, <code>4:3</code> / <code>16:9</code> / <code>ZOOM</code>, and automatic NTSC/PAL lock.
+<b>Built-In 5.8 GHz Analog VRX + Clean 4:3 HUD</b><br>
+Uses your goggles' internal Sparrow2 radio across <b>11 bands / 88 channels</b> (4.99-6.00 GHz), with auto-scan, 11×8 channel grid, <code>4:3</code> / <code>16:9</code> / <code>ZOOM</code>, hideable <code>TOP INFO BAR</code>, and a live <code>4:3 ANTENNA HUD</code> schematic (<code>OFF</code> / <code>LEFT</code> / <code>RIGHT</code>) tucked cleanly inside the pillarbox.
 </td>
 <td width="50%" valign="top">
 <img src="docs/media/icons/mrc.svg" width="32" alt=""><br>
-<b>True Dual-Antenna Coherent MRC + 4CH Blitz Diversity</b><br>
-Hardware-verified <code>0x0c</code> (<code>ANT2+ANT3</code>) Maximal-Ratio Combining right on Cortex-M7 (<b>+3 to +6 dB SNR</b>, crushes multipath nulls) on both G3 &amp; N3, plus <code>AUTO 4CH</code> 4 ms diversity blitz on G3.
+<b>True Dual-Antenna Coherent MRC (45-49 FPS Color) + 4CH Diversity</b><br>
+Hardware-verified <code>0x0c</code> (<code>ANT2+ANT3</code>) 10.24 MSPS color &amp; 7.68 MSPS fast Maximal-Ratio Combining on Cortex-M7 (<b>+3 to +6 dB SNR</b>, automatic 16-byte DMA beat tracking, zero overruns) on G3 &amp; N3, plus <code>AUTO 4CH</code> 4 ms diversity blitz on G3.
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 <img src="docs/media/icons/sync.svg" width="32" alt=""><br>
-<b>Tear-Free <code>SYNC4</code> + 100 Hz OLED VSync Genlock</b><br>
-Pause-immune 4-strip TBC feeds atomic double-buffered full-field flips (<code>SHM[0] ↔ SHM[1]</code>) with zero horizontal tear bars. G3 unlocks <code>100HZ GENLOCK</code>, <code>100HZ LOW-LAT</code>, and <code>60HZ ECO</code> (auto-hidden on 60 Hz N3).
+<b>4-Mode Deinterlacer, Tear-Free <code>SYNC4</code> &amp; 100 Hz OLED Genlock</b><br>
+True half-line interlace parity with selectable <code>BOB</code> / <code>ELA</code> / <code>WEAVE</code> / <code>ADAPTIVE</code> (YADIF-lite), locked V-sync anchoring (no jumps or lower-third black bars), and atomic <code>SHM[0] ↔ SHM[1]</code> flips. G3 unlocks <code>100HZ GENLOCK</code>, <code>100HZ LOW-LAT</code>, and <code>60HZ ECO</code> (auto-hidden on 60 Hz N3).
 </td>
 <td width="50%" valign="top">
 <img src="docs/media/icons/switch.svg" width="32" alt=""><br>
@@ -220,19 +227,21 @@ Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.1** streams dua
 </p>
 
 <details>
-<summary><strong>Technical Breakdown: Dual-Antenna MRC (<code>0x0c</code>), Tear-Free <code>SYNC4</code> &amp; On-Device Mods</strong></summary>
+<summary><strong>Technical Breakdown: 10.24 MSPS Dual-Antenna MRC (<code>0x0c</code>), 4-Mode Deinterlacer, <code>SYNC4</code> &amp; On-Device Mods</strong></summary>
 
-1. **Sparrow2 Cortex-M7 Hook (`sdr/s2_ap_hook.c`, `16,235 B` G3 / `14,433 B` N3):**
-   - Hardware-verified continuous `8 B/sample` `0x0c` (`ANT2+ANT3`) dual-antenna Maximal-Ratio Combining via 32-byte AXI INCR8 `ldmia` bursts: branchless 15.36 MSPS color MRC (`m7_fm_dual_15m_asm`) and 7.68 MSPS 2-transition coherent MRC (`m7_fm_dual_coh_decim2_asm`, **`0 overruns` @ 52 FPS `FAST B/W`**).
+1. **Sparrow2 Cortex-M7 Hook (`sdr/s2_ap_hook.c`, `16,103 B` G3 / `15,801 B` N3):**
+   - Hardware-verified continuous `0x0c` (`ANT2+ANT3`) dual-antenna Maximal-Ratio Combining via 32-byte aligned AXI INCR8 `ldmia` bursts: zero-spill 10.24 MSPS 3:2 complex-interpolated color MRC (`m7_fm_32_asm`, **`45-49 FPS` with `0 overruns`**) and 7.68 MSPS 2-transition coherent MRC (`m7_fm_dual_coh_decim2_asm`).
+   - Automatic `detect_dual_dup2()` handling for half-updated 16 B/sample `RXDFE` DMA beats (`[A[k], B[k-1]]`, `[A[k], B[k]]`), eliminating vertical sync slips and dropped fields in `DUAL 2+3`.
    - `32 × 8 KiB` (`0.533 ms`/slot) async USB 3.0 TX ring with contiguous burst coalescing, zero-wait warm-DMA header emission, `+4.9 dB` extra RFIC gain step, and hard-blocked `TXDFE` registers.
 2. **Freestanding ARM64 Daemon & CVBS Demodulator (`sdr/s2_sdr_daemon.c`, `sdr/fm_cvbs_demod.c`):**
-   - **1 MiB lock-free circular baseband ring** fed live on every `2048 B` (`133 µs`) async USB 3.0 URB completion.
-   - **Pause-Immune 4-Strip TBC + Atomic Double-Buffered `SYNC4` Presentation:** Decodes 4-strip slices internally into `g_demod.fb` (immune to 6 ms Sparrow2 DMA pauses) and commits one complete `640×360` frame per field into alternating lock-free shared-memory slots (`SHM[0] ↔ SHM[1]`), eliminating rolling horizontal tear bars completely.
+   - **1 MiB lock-free circular baseband ring** fed live on every `2048 B` async USB 3.0 URB completion, with ring-wrap & discontinuity tracking plus locked V-sync anchoring (`ancA = 0.00L`) to prevent vertical frame jumps and lower-third black bars.
+   - **4-Mode Deinterlacer (`BOB` / `ELA` / `WEAVE` / `ADAPTIVE` YADIF-lite):** Half-line interlace parity detector (`NTSC 525i`, `PAL 625i`, `240p`) combined with zero-extra-latency motion-adaptive spatial/temporal compositing (`TEST18`).
+   - **Pause-Immune 4-Strip TBC + Atomic Double-Buffered `SYNC4` Presentation:** Decodes 4-strip slices internally into `g_demod.fb` and commits one complete `640×360` frame per field into alternating lock-free shared-memory slots (`SHM[0] ↔ SHM[1]`), plus optional `TOP INFO BAR` hide and `4:3 ANTENNA HUD` (`LEFT` / `RIGHT` / `OFF`) pillarbox schematic.
    - High-luma zero-green-halo chroma protection, weak-signal H/V flywheel coasting, auto color-killer, and 4 ms 4-chain diversity blitz (`AUTO 4CH` on G3 / `AUTO 2CH` on N3).
 3. **8 Isolated `LD_PRELOAD` Mods (`mods/`):**
    - `mod_display_hook.so`: G3-gated OLED refresh & VSync Genlock (`100HZ GENLOCK` / `100HZ LOW-LAT` / `60HZ ECO`), VSync pre-push, and opt-in AG3N USB Screen Mirror (~3-5 FPS) + OLED keep-awake.
-   - `mod_sdr_view.so`: Cross-process `SYS_futex` wakeup (`< 30 µs`) and 3-core AArch64 NEON OLED blitting + volatile RF popups.
-   - `mod_analog_menu.so`: 3-column Cascade UI, 7 hot-reloadable themes, Night-Green stock UI tint, and SD-safe internal log cleaner.
+   - `mod_sdr_view.so`: Cross-process `SYS_futex` wakeup (`< 30 µs`), 3-core AArch64 NEON OLED blitting (with fast 4:3 pillarbox + active side-HUD band routing), and volatile RF popups.
+   - `mod_analog_menu.so`: 3-column Cascade UI (including `DEINTERLACE`, `TOP INFO BAR`, and `4:3 ANTENNA HUD` controls), 7 hot-reloadable themes, Night-Green stock UI tint, and SD-safe internal log cleaner.
    - `mod_input_guard.so` · `mod_sounds.so` · `mod_background.so` · `mod_cal_hide.so` · `mod_switch_aircraft.so`.
 
 </details>
@@ -243,13 +252,13 @@ Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.1** streams dua
 | Directory | Contents |
 |---|---|
 | [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click Installer, prebuilt MIT payload (mods, 7 themes, 7 wallpapers), `build_payload.sh`, and 4-tier recovery menu |
-| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 hooks (`s2_ap_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, `fm_cvbs_demod`, `TEST1..TEST17` host verification suite |
+| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 hooks (`s2_ap_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, `fm_cvbs_demod`, `TEST1..TEST20` host verification suite |
 | [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | MIT `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI / QoL / Display mods |
 | [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (1080p USB Screen Mirror & OBS Preview), DUML, ADB root, and 9-gate `safe-restore` |
 | [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR DMA layouts, bootchain/SELinux, display compositor, and firmware matrices |
 | [`docs/media/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/docs/media) | Hero banner, live Goggles 3 captures, Cascade UI renders, SVG diagrams, icons, and muted bench showcase MP4 |
 
-Rebuild every open-source binary in `installer/payload/` from source and run the full `TEST1..TEST17` + payload verification suite (requires `arm-none-eabi-gcc` + Android NDK or Docker):
+Rebuild every open-source binary in `installer/payload/` from source and run the full `TEST1..TEST20` + payload verification suite (requires `arm-none-eabi-gcc` + Android NDK or Docker):
 
 ```sh
 ./installer/build_payload.sh

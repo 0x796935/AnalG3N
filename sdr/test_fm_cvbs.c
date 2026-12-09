@@ -1353,21 +1353,94 @@ int main(int argc, char **argv)
                             fm1a[k] = pb; pAi = fAi; pAq = fAq;
                         }
                     }
-                    /* Bit-accurate mirror of branchless m7_fm_dual_15m_asm (exact shsub16 + MRC atan2!) */
+                    /* Bit-accurate mirror of zero-spill single-pass m7_fm_agc4_asm (256-samp block MRC + SMULBB+SSAT+USUB8!) */
                     {
-                        int32_t pAi = 1, pAq = 0, pBi = 1, pBq = 0;
-                        for (uint32_t k = 0u; k < N17; k++) {
-                            uint32_t wA = dma2[2u * k + 0u], wB = dma2[2u * k + 1u];
-                            int32_t fAi = ((int32_t)(int16_t)(wA & 0xffffu) - (int32_t)dcAi) >> 1;
-                            int32_t fAq = ((int32_t)(int16_t)(wA >> 16)     - (int32_t)dcAq) >> 1;
-                            int32_t fBi = ((int32_t)(int16_t)(wB & 0xffffu) - (int32_t)dcBi) >> 1;
-                            int32_t fBq = ((int32_t)(int16_t)(wB >> 16)     - (int32_t)dcBq) >> 1;
-                            int32_t dot = (fAi * pAi + fAq * pAq) + (fBi * pBi + fBq * pBq);
-                            int32_t crs = (fAq * pAi - fAi * pAq) + (fBq * pBi - fBi * pBq);
-                            uint32_t mag = (uint32_t)(dot ^ (dot >> 31)) | (uint32_t)(crs ^ (crs >> 31));
-                            int sh = 27 - __builtin_clz(mag | 16u);
-                            fm2_15[k] = g_atan2_6x6[((uint32_t)(dot >> sh) & 63u) | (((uint32_t)(crs >> sh) & 63u) << 6)];
-                            pAi = fAi; pAq = fAq; pBi = fBi; pBq = fBq;
+                        uint32_t prev_a = 1u, prev_b = 1u;
+                        int32_t re_ema = 0, im_ema = 0;
+                        uint32_t ea_ema = (maA * maA) >> 5;
+                        uint32_t eb_ema = (maB * maB) >> 5;
+                        uint32_t dca = ((uint32_t)(uint16_t)dcAi) | ((uint32_t)(uint16_t)dcAq << 16);
+                        uint32_t dcb = ((uint32_t)(uint16_t)dcBi) | ((uint32_t)(uint16_t)dcBq << 16);
+                        for (uint32_t blk0 = 0u; blk0 < N17; blk0 += 256u) {
+                            uint32_t blk_n = (N17 - blk0 > 256u) ? 256u : (N17 - blk0);
+                            uint32_t step = (blk_n >= 16u) ? (blk_n >> 2) : 4u;
+                            uint32_t ea = 0u, eb = 0u;
+                            int32_t cre = 0, cim = 0;
+                            for (uint32_t j = 0u; j < 4u && j * step < blk_n; j++) {
+                                uint32_t wa = dma2[2u * (blk0 + j * step) + 0u];
+                                uint32_t wb = dma2[2u * (blk0 + j * step) + 1u];
+                                int32_t zai = ((int32_t)(int16_t)(wa & 0xffffu) - (int32_t)dcAi) >> 1;
+                                int32_t zaq = ((int32_t)(int16_t)(wa >> 16)     - (int32_t)dcAq) >> 1;
+                                int32_t zbi = ((int32_t)(int16_t)(wb & 0xffffu) - (int32_t)dcBi) >> 1;
+                                int32_t zbq = ((int32_t)(int16_t)(wb >> 16)     - (int32_t)dcBq) >> 1;
+                                ea  += (uint32_t)(zai * zai + zaq * zaq) >> 6;
+                                eb  += (uint32_t)(zbi * zbi + zbq * zbq) >> 6;
+                                cre += (zai * zbi + zaq * zbq) >> 6;
+                                cim += (zaq * zbi - zai * zbq) >> 6;
+                            }
+                            ea_ema = (ea_ema * 3u + ea) >> 2;
+                            eb_ema = (eb_ema * 3u + eb) >> 2;
+                            re_ema = (re_ema * 7 + cre) >> 3;
+                            im_ema = (im_ema * 7 + cim) >> 3;
+                            uint32_t mode;
+                            if (ea_ema >= (eb_ema << 1)) mode = 0u;
+                            else if (eb_ema >= (ea_ema << 1)) mode = 1u;
+                            else {
+                                int32_t are = re_ema < 0 ? -re_ema : re_ema;
+                                int32_t aim = im_ema < 0 ? -im_ema : im_ema;
+                                if (are >= aim) mode = (re_ema >= 0) ? 2u : 3u;
+                                else            mode = (im_ema >= 0) ? 4u : 5u;
+                            }
+                            uint32_t ez = (mode == 0u) ? ea_ema : ((mode == 1u) ? eb_ema : ((ea_ema + eb_ema) >> 1));
+                            uint32_t rz = (uint32_t)sqrt((double)ez);
+                            if (rz < 1u) rz = 1u;
+                            int32_t agc_q10 = (int32_t)(((mode >= 2u) ? 6400u : 5632u) / rz);
+                            if (agc_q10 < 1) agc_q10 = 1;
+                            if (agc_q10 > 28672) agc_q10 = 28672;
+                            int32_t dci = 0, dcq = 0;
+                            uint8_t prev_ph = 0u;
+                            for (int pass = 0; pass < 2; pass++) {
+                                uint32_t wa = (pass == 0) ? dca : prev_a;
+                                uint32_t wb = (pass == 0) ? dcb : prev_b;
+                                int32_t ai = (int16_t)(wa & 0xffffu), aq = (int16_t)(wa >> 16);
+                                int32_t bi = (int16_t)(wb & 0xffffu), bq = (int16_t)(wb >> 16);
+                                int32_t ci, cq;
+                                if (mode == 0u)      { ci = ai; cq = aq; }
+                                else if (mode == 1u) { ci = bi; cq = bq; }
+                                else if (mode == 2u) { ci = (ai + bi) >> 1; cq = (aq + bq) >> 1; }
+                                else if (mode == 3u) { ci = (ai - bi) >> 1; cq = (aq - bq) >> 1; }
+                                else if (mode == 4u) { ci = (ai - bq) >> 1; cq = (aq + bi) >> 1; }
+                                else                 { ci = (ai + bq) >> 1; cq = (aq - bi) >> 1; }
+                                if (pass == 0) { dci = ci; dcq = cq; }
+                                else {
+                                    int32_t xi = (((ci - dci) >> 1) * agc_q10) >> 10;
+                                    int32_t xq = (((cq - dcq) >> 1) * agc_q10) >> 10;
+                                    if (xi < -32) xi = -32; else if (xi > 31) xi = 31;
+                                    if (xq < -32) xq = -32; else if (xq > 31) xq = 31;
+                                    prev_ph = (uint8_t)g_atan2_6x6[((uint32_t)xi & 63u) | (((uint32_t)xq & 63u) << 6)];
+                                }
+                            }
+                            for (uint32_t k = blk0; k < blk0 + blk_n; k++) {
+                                uint32_t wa = dma2[2u * k + 0u], wb = dma2[2u * k + 1u];
+                                int32_t ai = (int16_t)(wa & 0xffffu), aq = (int16_t)(wa >> 16);
+                                int32_t bi = (int16_t)(wb & 0xffffu), bq = (int16_t)(wb >> 16);
+                                int32_t ci, cq;
+                                if (mode == 0u)      { ci = ai; cq = aq; }
+                                else if (mode == 1u) { ci = bi; cq = bq; }
+                                else if (mode == 2u) { ci = (ai + bi) >> 1; cq = (aq + bq) >> 1; }
+                                else if (mode == 3u) { ci = (ai - bi) >> 1; cq = (aq - bq) >> 1; }
+                                else if (mode == 4u) { ci = (ai - bq) >> 1; cq = (aq + bi) >> 1; }
+                                else                 { ci = (ai + bq) >> 1; cq = (aq - bi) >> 1; }
+                                int32_t xi = (((ci - dci) >> 1) * agc_q10) >> 10;
+                                int32_t xq = (((cq - dcq) >> 1) * agc_q10) >> 10;
+                                if (xi < -32) xi = -32; else if (xi > 31) xi = 31;
+                                if (xq < -32) xq = -32; else if (xq > 31) xq = 31;
+                                uint8_t ph_c = (uint8_t)g_atan2_6x6[((uint32_t)xi & 63u) | (((uint32_t)xq & 63u) << 6)];
+                                fm2_15[k] = (int8_t)(uint8_t)(ph_c - prev_ph);
+                                prev_ph = ph_c;
+                            }
+                            prev_a = dma2[2u * (blk0 + blk_n - 1u) + 0u];
+                            prev_b = dma2[2u * (blk0 + blk_n - 1u) + 1u];
                         }
                     }
                     /* Bit-accurate mirror of m7_fm_dual_coh_decim2_asm @ 7.68 MSPS (2-transition MRC!) */
@@ -1438,6 +1511,664 @@ int main(int argc, char **argv)
                 free(fm1a);
                 free(fm2_15);
                 free(fm2_7);
+            }
+
+            /* TEST18: True Half-Line Interlace Parity (PAL 625i + NTSC 525i + 240p) & 4-Mode Deinterlacer
+             * (BOB, ELA, WEAVE, ADAPTIVE YADIF-lite) — verifies parity alternation, static 480i detail,
+             * diagonal ELA gain, zero motion combing in ADAPTIVE, 4:3/16:9 band equality, and blit speed! */
+            {
+                int pal_par[4] = { -1, -1, -1, -1 }, ntsc_par[4] = { -1, -1, -1, -1 }, p240_par[4] = { -1, -1, -1, -1 };
+                int pal_isc = 0, ntsc_isc = 0, p240_isc = 0;
+
+                /* 18a. True 525i NTSC (262.5 L/f) & 625i PAL (312.5 L/f) + 240p progressive parity checks */
+                for (int mode_p = 0; mode_p < 3; mode_p++) {
+                    const int is_pal_t = (mode_p == 1) ? 1 : 0;
+                    const int is_prog  = (mode_p == 2) ? 1 : 0;
+                    const double fs_t  = 15360000.0;
+                    const double L_t   = fs_t / (is_pal_t ? 15625.0 : 15734.265734265734);
+                    const double fl_f  = is_pal_t ? (is_prog ? 312.0 : 312.5) : (is_prog ? 262.0 : 262.5);
+                    const double tot_l = fl_f * 6.0 + 40.0;
+                    const uint32_t ns  = (uint32_t)(tot_l * L_t) + 4096u;
+                    int8_t *buf = (int8_t *)malloc(ns);
+                    if (!buf) { failures++; break; }
+                    for (uint32_t i = 0u; i < ns; i++) {
+                        double lpos = (double)i / L_t;
+                        int fld     = (int)(lpos / fl_f);
+                        double fl   = lpos - (double)fld * fl_f; /* line phase within field [0 .. 262.5/312.5) */
+                        double lmod = lpos - floor(lpos);        /* horizontal phase [0 .. 1.0) */
+                        double hmod = (lmod < 0.5) ? lmod : (lmod - 0.5);
+                        double us_h = lmod * (is_pal_t ? 64.0 : 63.5555);
+                        double us_2 = hmod * (is_pal_t ? 64.0 : 63.5555);
+                        float ire = 0.0f;
+                        if (is_pal_t) {
+                            /* ITU-R BT.470 PAL: 2.5L broad V-sync [0.0..2.5), 2.5L post-eq [2.5..5.0),
+                             * 2.5L pre-eq [310.0..312.5); odd field naturally starts at 0.5H! */
+                            if (fl < 2.5) {
+                                ire = (us_2 < 27.3) ? -40.0f : 0.0f;
+                            } else if (fl < 5.0 || fl >= fl_f - 2.5) {
+                                ire = (us_2 < 2.35) ? -40.0f : 0.0f;
+                            } else if (us_h < 4.7) {
+                                ire = -40.0f;
+                            } else if (fl >= 23.0 && us_h >= 10.5 && us_h < 62.0) {
+                                ire = 30.0f + 50.0f * (float)((int)(fl - 23.0) % 288) / 288.0f;
+                            }
+                        } else {
+                            /* SMPTE 170M NTSC: 3.0L pre-eq [0..3), 3.0L broad [3..6), 3.0L post-eq [6..9) */
+                            if (fl >= 3.0 && fl < 6.0) {
+                                ire = (us_2 < 27.1) ? -40.0f : 0.0f;
+                            } else if (fl < 3.0 || (fl >= 6.0 && fl < 9.0)) {
+                                ire = (us_2 < 2.35) ? -40.0f : 0.0f;
+                            } else if (us_h < 4.7) {
+                                ire = -40.0f;
+                            } else if (fl >= 20.0 && us_h >= 10.2 && us_h < 61.5) {
+                                ire = 30.0f + 50.0f * (float)((int)(fl - 20.0) % 240) / 240.0f;
+                            }
+                        }
+                        int v = (int)((ire - 20.0f) * 1.15f);
+                        if (v < -120) v = -120;
+                        if (v >  120) v =  120;
+                        buf[i] = (int8_t)v;
+                    }
+                    fm_cvbs_demod_t *dp = (fm_cvbs_demod_t *)calloc(1, sizeof(*dp));
+                    fm_cvbs_init(dp, 15360000u, 1);
+                    fm_cvbs_set_video_mode(dp, CVBS_VMODE_QUALITY);
+                    fm_cvbs_set_deinterlace(dp, CVBS_DEINT_ADAPTIVE);
+                    uint32_t fbytes = is_pal_t ? 315392u : 262144u;
+                    for (int fi = 0; fi < 4; fi++) {
+                        /* Start 12 lines before field (fi+2)'s V-sync so each window frames that field cleanly! */
+                        uint32_t off = (uint32_t)(((double)(fi + 2) * fl_f - 12.0) * L_t);
+                        if (off + fbytes <= ns) {
+                            fm_cvbs_decode_field_tbc_i8(dp, buf + off, fbytes);
+                            if (mode_p == 0) ntsc_par[fi] = dp->field_parity;
+                            else if (mode_p == 1) pal_par[fi] = dp->field_parity;
+                            else p240_par[fi] = dp->field_parity;
+                        }
+                    }
+                    if (mode_p == 0) ntsc_isc = dp->interlaced_score;
+                    else if (mode_p == 1) pal_isc = dp->interlaced_score;
+                    else p240_isc = dp->interlaced_score;
+                    free(dp);
+                    free(buf);
+                }
+
+                /* 18b. Quantitative quality + combing + band-equality + timing test for all 4 deinterlace modes */
+                fm_cvbs_demod_t *d18 = (fm_cvbs_demod_t *)calloc(1, sizeof(*d18));
+                uint32_t *out_bob = (uint32_t *)calloc(640u * 360u, 4u);
+                uint32_t *out_ela = (uint32_t *)calloc(640u * 360u, 4u);
+                uint32_t *out_wve = (uint32_t *)calloc(640u * 360u, 4u);
+                uint32_t *out_adp = (uint32_t *)calloc(640u * 360u, 4u);
+                uint32_t *out_bnd = (uint32_t *)calloc(640u * 360u, 4u);
+                uint32_t *out_43a = (uint32_t *)calloc(640u * 360u, 4u);
+                uint32_t *out_43b = (uint32_t *)calloc(640u * 360u, 4u);
+
+                /* Helper-free inline 3-field synthetic 480i render into d18->fb using real decode_field_tbc
+                 * parity/history plumbing via fm_cvbs_set_deinterlace -> evaluate on exact 480i ground truth! */
+                int band_eq_all = 1;
+                double bob_detail = 0.0, wve_detail = 0.0, adp_detail = 0.0;
+                double bob_diag_mse = 0.0, ela_diag_mse = 0.0;
+                double wve_comb = 0.0, adp_comb = 0.0, ela_comb = 0.0;
+                double t_ms[4] = { 0.0, 0.0, 0.0, 0.0 };
+
+                if (d18 && out_bob && out_ela && out_wve && out_adp && out_bnd && out_43a && out_43b) {
+                    /* Synthesize 3 consecutive 480i fields (F0 even, F1 odd, F2 even) with real 525i sync
+                     * plus exact pixel injection after each TBC decode so noise-free geometry is verified! */
+                    const double L_n = 15360000.0 / 15734.265734265734;
+                    const uint32_t ns3 = (uint32_t)(1650.0 * L_n) + 4096u;
+                    int8_t *bb3 = (int8_t *)malloc(ns3);
+                    for (uint32_t i = 0u; i < ns3; i++) {
+                        double lpos = (double)i / L_n;
+                        int fld = (int)(lpos / 262.5);
+                        double fl = lpos - (double)fld * 262.5;
+                        double lmod = lpos - floor(lpos);
+                        double hmod = (lmod < 0.5) ? lmod : (lmod - 0.5);
+                        double us_h = lmod * 63.5555, us_2 = hmod * 63.5555;
+                        float ire = 0.0f;
+                        if (fl >= 3.0 && fl < 6.0) ire = (us_2 < 27.1) ? -40.0f : 0.0f;
+                        else if (fl < 3.0 || (fl >= 6.0 && fl < 9.0)) ire = (us_2 < 2.35) ? -40.0f : 0.0f;
+                        else if (us_h < 4.7) ire = -40.0f;
+                        else if (fl >= 20.0 && us_h >= 10.2 && us_h < 61.5) ire = 50.0f;
+                        int v = (int)((ire - 20.0f) * 1.15f);
+                        bb3[i] = (int8_t)(v < -120 ? -120 : (v > 120 ? 120 : v));
+                    }
+
+                    /* Populate 480i scene directly into d18->fb across 4 consecutive interlaced fields
+                     * (F0=even, F1=odd, F2=even, F3=odd) so ADAPTIVE has full F_cur/F_prev/F_prev2/F_prev3! */
+                    fm_cvbs_init(d18, 15360000u, 1);
+                    fm_cvbs_set_video_mode(d18, CVBS_VMODE_QUALITY);
+                    fm_cvbs_set_deinterlace(d18, CVBS_DEINT_ADAPTIVE);
+
+                    for (int fi = 0; fi < 4; fi++) {
+                        uint32_t off = (uint32_t)(((double)(fi + 2) * 262.5 - 12.0) * L_n);
+                        fm_cvbs_decode_field_tbc_i8(d18, bb3 + off, 262144u);
+                        int p = d18->field_parity & 1;
+                        int bar_x = 390 + fi * 44; /* fast moving vertical bar: 390 -> 434 -> 478 -> 522 */
+                        for (int y = 0; y < 240; y++) {
+                            int y480 = y * 2 + p;
+                            for (int x = 0; x < 640; x++) {
+                                uint8_t lum = 40u;
+                                /* Zone A (static 1-px horizontal stripes: even=220, odd=30) */
+                                if (x >= 40 && x < 180 && y480 >= 40 && y480 < 120) {
+                                    lum = (y480 & 1) ? 30u : 220u;
+                                }
+                                /* Zone B (static 45-deg tilted horizon edge) */
+                                if (x >= 200 && x < 390 && y480 >= 140 && y480 < 290) {
+                                    lum = ((x - 200) > (y480 - 140)) ? 225u : 25u;
+                                }
+                                /* Zone C (moving vertical white bar) */
+                                if (x >= bar_x && x < bar_x + 28 && y480 >= 300 && y480 < 440) {
+                                    lum = 235u;
+                                }
+                                d18->fb[y * 640 + x] = 0xff000000u | ((uint32_t)lum << 16) | ((uint32_t)lum << 8) | lum;
+                            }
+                        }
+                    }
+
+                    /* Blit the exact same F2 + history (F1, F0) across all 4 deinterlace modes! */
+                    uint32_t *outs[4] = { out_bob, out_ela, out_wve, out_adp };
+                    const cvbs_deint_t modes[4] = {
+                        CVBS_DEINT_BOB, CVBS_DEINT_ELA, CVBS_DEINT_WEAVE, CVBS_DEINT_ADAPTIVE
+                    };
+                    /* Preserve s_deint history while switching read-only mode on d18 directly for A/B compare */
+                    for (int m = 0; m < 4; m++) {
+                        d18->deinterlace_mode = modes[m];
+                        double t0 = now_ms();
+                        for (int rep = 0; rep < 40; rep++) {
+                            fm_cvbs_blit_640x360_aspect(d18, outs[m], 640, 1);
+                        }
+                        t_ms[m] = (now_ms() - t0) / 40.0;
+
+                        /* Check 4-band == full-frame bit equality (16:9 and 4:3) */
+                        for (int k = 0; k < 4; k++)
+                            fm_cvbs_blit_band_640x360_aspect(d18, out_bnd, 640, 1, k * 90, (k + 1) * 90);
+                        if (memcmp(outs[m], out_bnd, 640u * 360u * 4u) != 0) band_eq_all = 0;
+
+                        fm_cvbs_blit_640x360_aspect(d18, out_43a, 640, 0);
+                        for (int k = 0; k < 4; k++)
+                            fm_cvbs_blit_band_640x360_aspect(d18, out_43b, 640, 0, k * 90, (k + 1) * 90);
+                        if (memcmp(out_43a, out_43b, 640u * 360u * 4u) != 0) band_eq_all = 0;
+                    }
+
+                    /* Metric 1: Zone A static 1-px vertical detail (mean |row[y] - row[y+1]| in y=[34..84]) */
+                    for (int y = 34; y < 84; y++) {
+                        for (int x = 60; x < 160; x++) {
+                            int b0 = (int)(out_bob[y * 640 + x] & 0xffu), b1 = (int)(out_bob[(y + 1) * 640 + x] & 0xffu);
+                            int w0 = (int)(out_wve[y * 640 + x] & 0xffu), w1 = (int)(out_wve[(y + 1) * 640 + x] & 0xffu);
+                            int a0 = (int)(out_adp[y * 640 + x] & 0xffu), a1 = (int)(out_adp[(y + 1) * 640 + x] & 0xffu);
+                            bob_detail += abs(b0 - b1);
+                            wve_detail += abs(w0 - w1);
+                            adp_detail += abs(a0 - a1);
+                        }
+                    }
+                    bob_detail /= 5000.0; wve_detail /= 5000.0; adp_detail /= 5000.0;
+
+                    /* Metric 2: Zone B 45-deg diagonal edge MSE vs exact 480p->360p downsampled ground truth */
+                    int diag_cnt = 0;
+                    for (int y = 112; y < 210; y++) {
+                        uint32_t fy_q8 = (uint32_t)((y * 479 * 256) / 359);
+                        int fy0 = (int)(fy_q8 >> 8);
+                        int fy1 = (fy0 + 1 < 480) ? (fy0 + 1) : fy0;
+                        double ff = (double)(fy_q8 & 0xffu) / 256.0;
+                        int cx = 200 + (fy0 - 140);
+                        for (int dx = -4; dx <= 4; dx++) {
+                            int x = cx + dx;
+                            if (x < 204 || x >= 386) continue;
+                            double r0 = ((x - 200) > (fy0 - 140)) ? 225.0 : 25.0;
+                            double r1 = ((x - 200) > (fy1 - 140)) ? 225.0 : 25.0;
+                            double ref_l = r0 * (1.0 - ff) + r1 * ff;
+                            double db = (double)(out_bob[y * 640 + x] & 0xffu) - ref_l;
+                            double de = (double)(out_ela[y * 640 + x] & 0xffu) - ref_l;
+                            bob_diag_mse += db * db;
+                            ela_diag_mse += de * de;
+                            diag_cnt++;
+                        }
+                    }
+                    bob_diag_mse /= (double)(diag_cnt ? diag_cnt : 1);
+                    ela_diag_mse /= (double)(diag_cnt ? diag_cnt : 1);
+
+                    /* Metric 3: Zone C motion combing at stale F2 bar position (x in [482..502], y in [235..320]) */
+                    for (int y = 235; y < 320; y++) {
+                        for (int x = 482; x < 502; x++) {
+                            int wg = (int)(out_wve[y * 640 + x] & 0xffu) - 40;
+                            int ag = (int)(out_adp[y * 640 + x] & 0xffu) - 40;
+                            int eg = (int)(out_ela[y * 640 + x] & 0xffu) - 40;
+                            wve_comb += (double)abs(wg);
+                            adp_comb += (double)abs(ag);
+                            ela_comb += (double)abs(eg);
+                        }
+                    }
+                    wve_comb /= (85.0 * 20.0); adp_comb /= (85.0 * 20.0); ela_comb /= (85.0 * 20.0);
+
+                    free(bb3);
+                }
+
+                int ntsc_alt = (ntsc_par[0] == 0 && ntsc_par[1] == 1 && ntsc_par[2] == 0 && ntsc_par[3] == 1);
+                int pal_alt  = (pal_par[0]  == 0 && pal_par[1]  == 1 && pal_par[2]  == 0 && pal_par[3]  == 1);
+                int p240_ok  = (p240_par[0] == 0 && p240_par[1] == 0 && p240_par[2] == 0 && p240_par[3] == 0 && p240_isc == 0);
+                printf("TEST18 4-MODE DEINTERLACE+PARITY:    ntsc=%d%d%d%d(i%d) pal=%d%d%d%d(i%d) 240p=%d%d%d%d(i%d) detail(B=%.1f/W=%.1f/A=%.1f) diagMSE(B=%.0f->E=%.0f) comb(W=%.1f->A=%.1f/E=%.1f) bEq=%d ms(B=%.3f/E=%.3f/W=%.3f/A=%.3f)\n",
+                       ntsc_par[0], ntsc_par[1], ntsc_par[2], ntsc_par[3], ntsc_isc,
+                       pal_par[0],  pal_par[1],  pal_par[2],  pal_par[3],  pal_isc,
+                       p240_par[0], p240_par[1], p240_par[2], p240_par[3], p240_isc,
+                       bob_detail, wve_detail, adp_detail,
+                       bob_diag_mse, ela_diag_mse,
+                       wve_comb, adp_comb, ela_comb,
+                       band_eq_all, t_ms[0], t_ms[1], t_ms[2], t_ms[3]);
+                if (!ntsc_alt || ntsc_isc < 4 || !pal_alt || pal_isc < 4 || !p240_ok ||
+                    !band_eq_all ||
+                    wve_detail < 40.0 || adp_detail < 40.0 || bob_detail > 2.0 ||
+                    ela_diag_mse >= bob_diag_mse * 0.90 ||
+                    wve_comb < 40.0 || adp_comb > 2.0 || ela_comb > 2.0) {
+                    fprintf(stderr, "FAIL TEST18 (4-mode deinterlacer + interlace parity verification)\n");
+                    failures++;
+                }
+                free(d18);
+                free(out_bob); free(out_ela); free(out_wve); free(out_adp);
+                free(out_bnd); free(out_43a); free(out_43b);
+            }
+
+            /* TEST19: Black-Bar Elimination (Strip-2 6ms->VBI pause), 10.667ms SHARERAM Ring-Wrap
+             * Tracking (ev=417 -> sl_ok=2!), Parity-Centered Anchor-A (0-line NTSC F0/F1 jitter),
+             * and fm_cvbs_notify_discontinuity() parity safety! */
+            {
+                const double fs19 = 15360000.0;
+                const double Ln   = fs19 / 15734.265734265734;
+                const double Lp   = fs19 / 15625.0;
+                const uint32_t n_ntsc = (uint32_t)(1900.0 * Ln) + 8192u;
+                const uint32_t n_pal  = (uint32_t)(2200.0 * Lp) + 8192u;
+                int8_t *bb_n = (int8_t *)malloc(n_ntsc);
+                int8_t *bb_p = (int8_t *)malloc(n_pal);
+                fm_cvbs_demod_t *d19 = (fm_cvbs_demod_t *)calloc(1, sizeof(*d19));
+                int t19_min_y = 255, t19_s2_ret = -1, t19_s3_ret = -1;
+                double t19_s3_err = 999.0;
+                int t19_rw_n_ok = 0, t19_rw_p_ok = 0;
+                double t19_rw_n_err = 999.0, t19_rw_p_err = 999.0;
+                double t19_anc_f0_err = 999.0, t19_anc_f1_err = 999.0;
+                int t19_disc_ok = 0;
+
+                if (bb_n && bb_p && d19) {
+                    /* Synthesize clean 75-IRE bright 525i NTSC & 625i PAL baseband streams */
+                    for (uint32_t i = 0u; i < n_ntsc; i++) {
+                        double lpos = (double)i / Ln;
+                        int fld = (int)(lpos / 262.5);
+                        double fl = lpos - (double)fld * 262.5;
+                        double lmod = lpos - floor(lpos);
+                        double hmod = (lmod < 0.5) ? lmod : (lmod - 0.5);
+                        double us_h = lmod * 63.5555, us_2 = hmod * 63.5555;
+                        float ire = 0.0f;
+                        if (fl >= 3.0 && fl < 6.0) ire = (us_2 < 27.1) ? -40.0f : 0.0f;
+                        else if (fl < 3.0 || (fl >= 6.0 && fl < 9.0)) ire = (us_2 < 2.35) ? -40.0f : 0.0f;
+                        else if (us_h < 4.7) ire = -40.0f;
+                        else if (fl >= 20.0 && us_h >= 10.2 && us_h < 61.5) ire = 75.0f;
+                        int v = (int)((ire - 20.0f) * 1.15f);
+                        bb_n[i] = (int8_t)(v < -120 ? -120 : (v > 120 ? 120 : v));
+                    }
+                    for (uint32_t i = 0u; i < n_pal; i++) {
+                        double lpos = (double)i / Lp;
+                        int fld = (int)(lpos / 312.5);
+                        double fl = lpos - (double)fld * 312.5;
+                        double lmod = lpos - floor(lpos);
+                        double hmod = (lmod < 0.5) ? lmod : (lmod - 0.5);
+                        double us_h = lmod * 64.0, us_2 = hmod * 64.0;
+                        float ire = 0.0f;
+                        if (fl < 2.5) ire = (us_2 < 27.3) ? -40.0f : 0.0f;
+                        else if (fl < 5.0 || fl >= 310.0) ire = (us_2 < 2.35) ? -40.0f : 0.0f;
+                        else if (us_h < 4.7) ire = -40.0f;
+                        else if (fl >= 23.0 && us_h >= 10.5 && us_h < 62.0) ire = 75.0f;
+                        int v = (int)((ire - 20.0f) * 1.15f);
+                        bb_p[i] = (int8_t)(v < -120 ? -120 : (v > 120 ? 120 : v));
+                    }
+
+                    /* 19a. Exact Frame #28 / #100 repro: 6.000 ms pause mid-Strip-2 jumping into NTSC VBI! */
+                    fm_cvbs_init(d19, 15360000u, 1);
+                    fm_cvbs_set_video_mode(d19, CVBS_VMODE_QUALITY);
+                    fm_cvbs_set_deinterlace(d19, CVBS_DEINT_ADAPTIVE);
+                    uint32_t off0 = (uint32_t)((2.0 * 262.5 - 12.0) * Ln);
+                    fm_cvbs_decode_field_tbc_i8(d19, bb_n + off0, 262144u);
+                    d19->frames_completed = 10u; /* enable weak_flywheel eligibility to prove old bug stays dead! */
+                    /* Fill d19->fb with bright 190-luma reference pixels (previous clean field) */
+                    for (int i = 0; i < 640 * 240; i++) d19->fb[i] = 0xffbebebeu;
+
+                    /* Build a paused stream where 92,160 samples (6.000 ms) are dropped at Strip 2 line 154 */
+                    const uint32_t s2_ws = (uint32_t)((2.0 * 262.5 + 20.0 + 117.0) * Ln);
+                    const uint32_t s2_len = (uint32_t)(67.0 * Ln);
+                    const uint32_t cut_in_s2 = (uint32_t)(37.0 * Ln); /* 35 clean lines -> < 68%, >= 25%, tail jumps into VBI! */
+                    const uint32_t p_6ms = 92160u;
+                    int8_t *s2_buf = (int8_t *)malloc(s2_len + 131072u);
+                    if (s2_buf) {
+                        memcpy(s2_buf, bb_n + s2_ws, cut_in_s2);
+                        memcpy(s2_buf + cut_in_s2, bb_n + s2_ws + cut_in_s2 + p_6ms, s2_len - cut_in_s2 + 131072u);
+                        double v_rel = (2.0 * 262.5) * Ln - (double)s2_ws;
+                        t19_s2_ret = fm_cvbs_decode_strip_tbc_i8(d19, s2_buf, s2_len, 2, 4, &v_rel);
+                        /* Check EVERY row in Strip 2 [120..180): ZERO black VBI rows allowed! */
+                        for (int y = 120; y < 180; y++) {
+                            int rsum = 0;
+                            for (int x = 64; x < 576; x += 4) rsum += (int)(d19->fb[y * 640 + x] & 0xffu);
+                            int rmean = rsum / 128;
+                            if (rmean < t19_min_y) t19_min_y = rmean;
+                        }
+                        /* Verify that Strip 3 (60 lines later, now in post-pause active video) tracks 6.000 ms! */
+                        uint32_t s3_off = (uint32_t)(60.0 * Ln);
+                        double v_rel3 = (2.0 * 262.5) * Ln - (double)(s2_ws + s3_off);
+                        t19_s3_ret = fm_cvbs_decode_strip_tbc_i8(d19, s2_buf + s3_off, s2_len, 3, 4, &v_rel3);
+                        double expected_v3 = (2.0 * 262.5) * Ln - (double)p_6ms - (double)(s2_ws + s3_off);
+                        double dv3 = v_rel3 - expected_v3;
+                        while (dv3 >  131.0 * Ln) dv3 -= 262.5 * Ln;
+                        while (dv3 < -131.0 * Ln) dv3 += 262.5 * Ln;
+                        t19_s3_err = fabs(dv3);
+                        free(s2_buf);
+                    }
+
+                    /* 19b. Full SHARERAM Ring Wrap (10.6667 ms = 163,840 samples, old ev=417) on NTSC & PAL!
+                     * Place cut at line 25 of active field so +167.8L stays purely in active video (forces Anchor B ring-wrap!) */
+                    for (int is_p = 0; is_p < 2; is_p++) {
+                        const double Lx = is_p ? Lp : Ln;
+                        const double flx = is_p ? 312.5 : 262.5;
+                        const int fa = is_p ? 23 : 20;
+                        const int sh = is_p ? 72 : 60;
+                        const int8_t *src_b = is_p ? bb_p : bb_n;
+                        fm_cvbs_init(d19, 15360000u, 1);
+                        fm_cvbs_set_video_mode(d19, CVBS_VMODE_QUALITY);
+                        uint32_t f_off = (uint32_t)((2.0 * flx - 12.0) * Lx);
+                        fm_cvbs_decode_field_tbc_i8(d19, src_b + f_off, is_p ? 315392u : 262144u);
+                        d19->frames_completed = 10u;
+
+                        /* Strip 0 starts at line -10; cut right after V-sync at line +25 so post-wrap lands at line ~193 (active!) */
+                        const double true_v0 = (double)f_off + d19->tbc_vsync_off;
+                        const uint32_t ws = (uint32_t)(true_v0 - 10.0 * Lx);
+                        const uint32_t wl = (uint32_t)((double)(fa + sh + 15) * Lx);
+                        const uint32_t cut = (uint32_t)(35.0 * Lx);
+                        const uint32_t p_ring = 163840u; /* exact 0x140000 / 8 SHARERAM wrap! */
+                        int8_t *rbuf = (int8_t *)malloc(wl);
+                        if (rbuf) {
+                            memcpy(rbuf, src_b + ws, cut);
+                            memcpy(rbuf + cut, src_b + ws + cut + p_ring, wl - cut);
+                            double vr = true_v0 - (double)ws;
+                            int rret = fm_cvbs_decode_strip_tbc_i8(d19, rbuf, wl, 0, 4, &vr);
+                            double exp_vr = true_v0 - (double)p_ring - (double)ws;
+                            double dvr = fabs(vr - exp_vr);
+                            if (!is_p) { t19_rw_n_ok = (rret == 2); t19_rw_n_err = dvr; }
+                            else       { t19_rw_p_ok = (rret == 2); t19_rw_p_err = dvr; }
+                            free(rbuf);
+                        }
+                    }
+
+                    /* 19c. Parity-centered Anchor A on NTSC Field 0 (even) & Field 1 (odd) via arbitrary non-6ms pause! */
+                    fm_cvbs_init(d19, 15360000u, 1);
+                    fm_cvbs_set_video_mode(d19, CVBS_VMODE_QUALITY);
+                    fm_cvbs_set_deinterlace(d19, CVBS_DEINT_ADAPTIVE);
+                    fm_cvbs_decode_field_tbc_i8(d19, bb_n + off0, 262144u);
+                    const double v0_base_err = ((double)off0 + d19->tbc_vsync_off) - 2.0 * 262.5 * Ln;
+                    d19->frames_completed = 10u;
+                    for (int par = 0; par < 2; par++) {
+                        /* Field 4 = Even (0), Field 5 = Odd (1): place broad V-sync at line 15 of strip! */
+                        double true_v_abs = (double)(4 + par) * 262.5 * Ln + v0_base_err;
+                        uint32_t true_s = (uint32_t)(true_v_abs - 15.0 * Ln);
+                        uint32_t wl = (uint32_t)(72.0 * Ln);
+                        /* Give wrong v_rel so seg_t0 = wrong_v + 78*Ln lands at ~5*Ln with non-6ms +333 samp offset! */
+                        double wrong_v = (5.0 - 78.0) * Ln + 333.0;
+                        int aret = fm_cvbs_decode_strip_tbc_i8(d19, bb_n + true_s, wl, 1, 4, &wrong_v);
+                        /* Expected integer line origin matching full-field TBC: F0 -> 0.0L, F1 -> +0.5L (exact 0-line jitter!) */
+                        double exp_v = (par == 0) ? (true_v_abs - (double)true_s)
+                                                  : (true_v_abs + 0.5 * Ln - (double)true_s);
+                        double lerr = fabs(wrong_v - exp_v) / Ln;
+                        if (aret == 2) {
+                            if (par == 0) t19_anc_f0_err = lerr;
+                            else          t19_anc_f1_err = lerr;
+                        }
+                    }
+
+                    /* 19d. fm_cvbs_notify_discontinuity clears field_parity_valid cleanly */
+                    d19->field_parity_valid = 1;
+                    fm_cvbs_notify_discontinuity(d19);
+                    t19_disc_ok = (d19->field_parity_valid == 0) ? 1 : 0;
+                }
+                printf("TEST19 BLACKBAR+RINGWRAP+ANCHORA:    s2(ret=%d minY=%d) s3(ret=%d err=%.1f) ringWrap(N=%d/%.1f P=%d/%.1f) ancA(f0=%.2fL f1=%.2fL) disc=%d\n",
+                       t19_s2_ret, t19_min_y, t19_s3_ret, t19_s3_err,
+                       t19_rw_n_ok, t19_rw_n_err, t19_rw_p_ok, t19_rw_p_err,
+                       t19_anc_f0_err, t19_anc_f1_err, t19_disc_ok);
+                if (t19_min_y < 150 || (t19_s2_ret != 0 && t19_s2_ret != 2) ||
+                    t19_s3_ret != 2 || t19_s3_err > 5.0 ||
+                    !t19_rw_n_ok || t19_rw_n_err > 5.0 ||
+                    !t19_rw_p_ok || t19_rw_p_err > 5.0 ||
+                    t19_anc_f0_err > 0.15 || t19_anc_f1_err > 0.15 ||
+                    !t19_disc_ok) {
+                    fprintf(stderr, "FAIL TEST19 (black-bar / ring-wrap / Anchor-A parity regression)\n");
+                    failures++;
+                }
+                free(d19);
+                free(bb_n);
+                free(bb_p);
+            }
+
+            /* ================================================================
+             * TEST 20: Exact 10.24 MSPS (3:2 Polyphase Color) End-to-End Verify
+             *   20a. NTSC SMPTE color bars (15.36 -> 10.24 MSPS via exact M7
+             *        [1,1]/2 & [5,22,5]/32 polyphase filter): color lock, PSNR,
+             *        4-strip SYNC4 (16/16 strips), and 10.60 ms ring-wrap track.
+             *   20b. PAL 4.4336 MHz color bars (15.36 -> 10.24 MSPS): proves
+             *        12-tap Lanczos-6 resampler + PAL ACC recover vivid, beat-free
+             *        R/G/B/Y/C/M bars and clean neutral white right near Nyquist!
+             * ================================================================ */
+            {
+                const double Ln15 = 15360000.0 / 15734.265734265734;
+                const double Ln10 = 10240000.0 / 15734.265734265734;
+                const double Lp15 = 15360000.0 / 15625.0;
+
+                /* 20a. NTSC SMPTE color bars + 4-strip SYNC4 @ 10.24 MSPS via EXACT m7_fm_32_asm
+                 * complex-interpolated 3:2 FM discriminator (z0 at t=0.0, (z1+z2)/2 at t=1.5)! */
+                uint32_t ntsc15_n = 0u;
+                int16_t *ntsc15_iq = synthesize_ntsc_fm_iq(ref_img, 15360000u, 6, 25.0f, 0.0f, 2.2e6f, 0, &ntsc15_n);
+                uint32_t g3_n = ntsc15_n / 3u;
+                uint32_t ntsc10_n = g3_n * 2u;
+                int8_t *ntsc10_fm = (int8_t *)malloc(ntsc10_n);
+                int t20_ntsc_ok = 0, t20_ntsc_clr = 0, t20_s4_ok = 0, t20_rw_ok = 0;
+                double t20_ntsc_psnr = 0.0, t20_rw_err = 999.0;
+                int t20_white_gex = 999;
+
+                if (ntsc15_iq && ntsc10_fm) {
+                    int16_t prev_i = 1, prev_q = 0;
+                    for (uint32_t g = 0u; g < g3_n; g++) {
+                        uint32_t k = g * 3u;
+                        int16_t i0 = ntsc15_iq[2u * k], q0 = ntsc15_iq[2u * k + 1u];
+                        int16_t im = (int16_t)(((int32_t)ntsc15_iq[2u * (k + 1u)] + ntsc15_iq[2u * (k + 2u)]) >> 1);
+                        int16_t qm = (int16_t)(((int32_t)ntsc15_iq[2u * (k + 1u) + 1u] + ntsc15_iq[2u * (k + 2u) + 1u]) >> 1);
+                        ntsc10_fm[2u * g]      = odji_fm_s8_phase(prev_i, prev_q, i0, q0);
+                        ntsc10_fm[2u * g + 1u] = odji_fm_s8_phase(i0, q0, im, qm);
+                        prev_i = im; prev_q = qm;
+                    }
+
+                    fm_cvbs_demod_t *d20 = (fm_cvbs_demod_t *)calloc(1, sizeof(*d20));
+                    if (d20) {
+                        fm_cvbs_init(d20, 10240000u, 1);
+                        fm_cvbs_set_video_mode(d20, CVBS_VMODE_QUALITY);
+                        uint32_t f_off = (uint32_t)(0.35 * 262.0 * Ln10);
+                        uint32_t f_len = 180224u;
+                        if (f_off + f_len <= ntsc10_n) {
+                            t20_ntsc_ok = fm_cvbs_decode_field_tbc_i8(d20, ntsc10_fm + f_off, f_len);
+                            t20_ntsc_clr = d20->color_locked ? 1 : 0;
+                            if (t20_ntsc_ok) {
+                                int best_dy = 0;
+                                t20_ntsc_psnr = compute_best_dy_psnr(ref_img, d20->fb, &best_dy);
+                                int sum_gex = 0, cnt_w = 0;
+                                for (int y = 30; y < 120; y++) {
+                                    for (int x = 16; x < 64; x++) {
+                                        uint32_t px = d20->fb[y * 640 + x];
+                                        int r = (int)((px >> 16) & 0xffu);
+                                        int g = (int)((px >>  8) & 0xffu);
+                                        int b = (int)(px & 0xffu);
+                                        sum_gex += g - ((r > b) ? r : b);
+                                        cnt_w++;
+                                    }
+                                }
+                                t20_white_gex = cnt_w ? (sum_gex / cnt_w) : 999;
+
+                                /* 4-strip SYNC4 across 4 consecutive fields (16 strips) */
+                                double v_abs = (double)f_off + d20->tbc_vsync_off;
+                                const double L = d20->tbc_L_exact;
+                                const int first_act = 20, strip_h = 60;
+                                for (int fi = 0; fi < 4; fi++) {
+                                    for (int st = 0; st < 4; st++) {
+                                        double ws_d = (st == 0) ? (v_abs - 10.0 * L)
+                                                                : (v_abs + (double)(first_act + st * strip_h - 3) * L);
+                                        double we_d = (st == 3) ? (v_abs + (double)(first_act + 240 + 2.5) * L)
+                                                                : (v_abs + (double)(first_act + (st + 1) * strip_h + 3.5) * L);
+                                        if (ws_d < 0.0 || we_d >= (double)ntsc10_n) continue;
+                                        uint32_t ws = (uint32_t)ws_d, wl = (uint32_t)(we_d - ws_d);
+                                        double vr = v_abs - (double)ws;
+                                        if (fm_cvbs_decode_strip_tbc_i8(d20, ntsc10_fm + ws, wl, st, 4, &vr) == 1) {
+                                            t20_s4_ok++;
+                                            v_abs = (double)ws + vr;
+                                        }
+                                    }
+                                    v_abs += 262.0 * L;
+                                }
+
+                                /* Exact 10.6000 ms (162,816 in = 108,544 out) SHARERAM ring wrap tracking */
+                                uint32_t rw_off = 108544u;
+                                uint32_t wl = (uint32_t)(72.0 * L);
+                                uint32_t cut = wl / 4u;
+                                uint32_t base_s = (uint32_t)(v_abs - 2.0 * 262.0 * L + 74.0 * L);
+                                if (base_s + cut + rw_off + wl < ntsc10_n) {
+                                    int8_t *rb = (int8_t *)malloc(wl);
+                                    memcpy(rb, ntsc10_fm + base_s, cut);
+                                    memcpy(rb + cut, ntsc10_fm + base_s + cut + rw_off, wl - cut);
+                                    double vr = (v_abs - 2.0 * 262.0 * L) - (double)base_s;
+                                    int rc_rw = fm_cvbs_decode_strip_tbc_i8(d20, rb, wl, 1, 4, &vr);
+                                    if (rc_rw == 2 || rc_rw == 3) {
+                                        double exp_vr = (v_abs - 2.0 * 262.0 * L) - (double)base_s - (double)rw_off;
+                                        double err = fabs(vr - exp_vr);
+                                        double fstep = 262.0 * L;
+                                        while (err > 0.5 * fstep) err = fabs(err - fstep);
+                                        t20_rw_err = err;
+                                        t20_rw_ok = (err < 5.0) ? 1 : 0;
+                                    }
+                                    free(rb);
+                                }
+                            }
+                        }
+                        free(d20);
+                    }
+                }
+                free(ntsc15_iq);
+                free(ntsc10_fm);
+
+                /* 20b. PAL 4.4336 MHz SMPTE color bars @ 10.24 MSPS (3:2 polyphase + Lanczos-6 + PAL ACC) */
+                const uint32_t pal15_n = (uint32_t)(2.6 * 312.5 * Lp15) + 4096u;
+                const uint32_t g12_p = pal15_n / 12u;
+                const uint32_t pal10_n = g12_p * 8u;
+                int8_t *pal15_fm = (int8_t *)malloc(pal15_n);
+                int8_t *pal10_fm = (int8_t *)malloc(pal10_n);
+                int t20_pal_ok = 0, t20_pal_std = 0, t20_pal_clr = 0, t20_pal_bars = 0;
+                int pal_r_ex = 0, pal_g_ex = 0, pal_b_ex = 0, pal_y_ex = 0, pal_w_diff = 999;
+
+                if (pal15_fm && pal10_fm) {
+                    static const float p_bar_rgb[8][3] = {
+                        {0.92f, 0.92f, 0.92f}, {0.92f, 0.92f, 0.06f},
+                        {0.06f, 0.92f, 0.92f}, {0.06f, 0.92f, 0.06f},
+                        {0.92f, 0.06f, 0.92f}, {0.92f, 0.06f, 0.06f},
+                        {0.06f, 0.06f, 0.92f}, {0.06f, 0.06f, 0.06f}
+                    };
+                    const double fsc_p = 4433618.75;
+                    const double two_pi_p = 6.28318530717958647692;
+                    for (uint32_t i = 0u; i < pal15_n; i++) {
+                        double t = (double)i / 15360000.0;
+                        double lpos = (double)i / Lp15;
+                        int li = (int)floor(lpos);
+                        int fld = (int)(lpos / 312.5);
+                        double fl = lpos - (double)fld * 312.5;
+                        double lmod = lpos - floor(lpos);
+                        double hmod = (lmod < 0.5) ? lmod : (lmod - 0.5);
+                        double us_h = lmod * 64.0, us_2 = hmod * 64.0;
+                        double ph = two_pi_p * fsc_p * t;
+                        float vsign = (li & 1) ? -1.0f : 1.0f;
+                        float cv = 0.0f;
+                        if (fl >= 2.5 && fl < 5.0) cv = (us_2 < 27.3) ? -0.43f : 0.0f;
+                        else if (fl < 2.5 || (fl >= 5.0 && fl < 7.5)) cv = (us_2 < 2.35) ? -0.43f : 0.0f;
+                        else if (us_h < 4.7) cv = -0.43f;
+                        else if (us_h >= 5.6 && us_h < 7.85 && fl >= 7.5) {
+                            /* PAL swinging burst: -U +/- V at +-135 deg, 0.15 Vpp */
+                            cv = 0.15f * (-0.70710678f * (float)sin(ph) + vsign * 0.70710678f * (float)cos(ph));
+                        } else if (fl >= 23.0 && fl < 311.0 && us_h >= 10.6 && us_h < 62.6) {
+                            int bi = (int)(((us_h - 10.6) / 52.0) * 8.0);
+                            if (bi < 0) bi = 0; else if (bi > 7) bi = 7;
+                            float r = p_bar_rgb[bi][0], g = p_bar_rgb[bi][1], b = p_bar_rgb[bi][2];
+                            float yv = 0.299f * r + 0.587f * g + 0.114f * b;
+                            float u  = 0.493f * (b - yv);
+                            float v  = 0.877f * (r - yv);
+                            cv = yv + u * (float)sin(ph) + vsign * v * (float)cos(ph);
+                        }
+                        int q = (int)((cv - 0.20f) * 72.0f);
+                        pal15_fm[i] = (int8_t)(q < -120 ? -120 : (q > 120 ? 120 : q));
+                    }
+                    int32_t pf = 0;
+                    for (uint32_t g = 0u; g < g12_p; g++) {
+                        const int8_t *f = pal15_fm + g * 12u;
+                        int8_t *o = pal10_fm + g * 8u;
+                        o[0] = (int8_t)((pf   + f[0] + 1) >> 1);
+                        o[1] = (int8_t)((5 * (f[0] + f[2])  + 22 * f[1]  + 16) >> 5);
+                        o[2] = (int8_t)((f[2] + f[3] + 1) >> 1);
+                        o[3] = (int8_t)((5 * (f[3] + f[5])  + 22 * f[4]  + 16) >> 5);
+                        o[4] = (int8_t)((f[5] + f[6] + 1) >> 1);
+                        o[5] = (int8_t)((5 * (f[6] + f[8])  + 22 * f[7]  + 16) >> 5);
+                        o[6] = (int8_t)((f[8] + f[9] + 1) >> 1);
+                        o[7] = (int8_t)((5 * (f[9] + f[11]) + 22 * f[10] + 16) >> 5);
+                        pf = f[11];
+                    }
+
+                    fm_cvbs_demod_t *d20p = (fm_cvbs_demod_t *)calloc(1, sizeof(*d20p));
+                    if (d20p) {
+                        fm_cvbs_init(d20p, 10240000u, 1);
+                        fm_cvbs_set_video_mode(d20p, CVBS_VMODE_QUALITY);
+                        uint32_t p_off = (uint32_t)(0.80 * 312.5 * (10240000.0 / 15625.0));
+                        uint32_t p_len = 212992u;
+                        if (p_off + p_len <= pal10_n) {
+                            t20_pal_ok  = fm_cvbs_decode_field_tbc_i8(d20p, pal10_fm + p_off, p_len);
+                            t20_pal_std = (d20p->detected_std == CVBS_STD_PAL) ? 1 : 0;
+                            t20_pal_clr = d20p->color_locked ? 1 : 0;
+                            if (t20_pal_ok) {
+                                int sum_r[8] = {0}, sum_g[8] = {0}, sum_b[8] = {0}, cnt[8] = {0};
+                                for (int y = 40; y < 240; y++) {
+                                    for (int bi = 0; bi < 8; bi++) {
+                                        int x0 = bi * 80 + 20, x1 = bi * 80 + 60;
+                                        for (int x = x0; x < x1; x++) {
+                                            uint32_t px = d20p->fb[y * 640 + x];
+                                            sum_r[bi] += (int)((px >> 16) & 0xffu);
+                                            sum_g[bi] += (int)((px >>  8) & 0xffu);
+                                            sum_b[bi] += (int)(px & 0xffu);
+                                            cnt[bi]++;
+                                        }
+                                    }
+                                }
+                                int mr[8], mg[8], mb[8];
+                                for (int bi = 0; bi < 8; bi++) {
+                                    int c = cnt[bi] ? cnt[bi] : 1;
+                                    mr[bi] = sum_r[bi] / c; mg[bi] = sum_g[bi] / c; mb[bi] = sum_b[bi] / c;
+                                }
+                                /* White(0), Yellow(1), Green(3), Red(5), Blue(6) */
+                                pal_w_diff = abs(mr[0] - mg[0]) + abs(mg[0] - mb[0]);
+                                pal_y_ex   = ((mr[1] < mg[1] ? mr[1] : mg[1]) - mb[1]);
+                                pal_g_ex   = mg[3] - (mr[3] > mb[3] ? mr[3] : mb[3]);
+                                pal_r_ex   = mr[5] - (mg[5] > mb[5] ? mg[5] : mb[5]);
+                                pal_b_ex   = mb[6] - (mr[6] > mg[6] ? mr[6] : mg[6]);
+                                t20_pal_bars = (pal_w_diff < 35 && pal_y_ex > 60 && pal_g_ex > 55 &&
+                                                pal_r_ex > 60 && pal_b_ex > 60) ? 1 : 0;
+                            }
+                        }
+                        free(d20p);
+                    }
+                }
+                free(pal15_fm);
+                free(pal10_fm);
+
+                (void)Ln15;
+                printf("TEST20 10.24M 3:2 COLOR (NTSC+PAL):  ntsc(ok=%d clr=%d psnr=%.2fdB wGex=%+d s4=%d/16 rw=%d/%.1f) pal(ok=%d std=%d clr=%d bars=%d W=%d Y=%+d G=%+d R=%+d B=%+d)\n",
+                       t20_ntsc_ok, t20_ntsc_clr, t20_ntsc_psnr, t20_white_gex, t20_s4_ok, t20_rw_ok, t20_rw_err,
+                       t20_pal_ok, t20_pal_std, t20_pal_clr, t20_pal_bars, pal_w_diff, pal_y_ex, pal_g_ex, pal_r_ex, pal_b_ex);
+                if (!t20_ntsc_ok || !t20_ntsc_clr || t20_ntsc_psnr < 21.0 || t20_white_gex > 6 ||
+                    t20_s4_ok < 16 || !t20_rw_ok ||
+                    !t20_pal_ok || !t20_pal_std || !t20_pal_clr || !t20_pal_bars) {
+                    fprintf(stderr, "FAIL TEST20 (10.24 MSPS 3:2 polyphase color regression)\n");
+                    failures++;
+                }
             }
 
             free(bb_rap);

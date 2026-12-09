@@ -94,7 +94,7 @@ typedef struct {
     uint64_t frame_ts_us;
     uint32_t dirty_y0;    /* dirty canvas start row [0..360) */
     uint32_t dirty_y1;    /* dirty canvas end row (0..360]; 0 -> full [0..360] */
-    uint32_t flags;       /* bit0=4:3, bit1=beam-racing strips, bit2=NTSC, bit3=field_end */
+    uint32_t flags;       /* bit0=4:3, bit1=beam-racing strips, bit2=NTSC, bit3=field_end, bit4=left HUD, bit5=right HUD */
     uint32_t reserved3;
     uint32_t pixels[2][SV_CANVAS_W * SV_CANVAS_H];
 } sv_shm_buf_t;
@@ -422,7 +422,8 @@ static inline void sv_wc_copy_u32(uint32_t *__restrict__ dst,
 }
 
 /* Direct L1-row NEON 3x upscaler over source rows [y0..y1) straight into DMA-BUF surfaces.
- * Thread-safe across disjoint [y0..y1) slices for 3-core parallel blitting (~1.8 ms/half-field!). */
+ * Thread-safe across disjoint [y0..y1) slices for 3-core parallel blitting (~1.8 ms/half-field!).
+ * is_4_3 bitmask: bit0 = 4:3 pillarbox skip, bit1 = left 4:3 HUD [116..244), bit2 = right 4:3 HUD [116..244). */
 void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
                             int y0, int y1, int is_4_3, int full_clear_bars)
 {
@@ -430,11 +431,15 @@ void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
     if (y0 < 0) y0 = 0;
     if (y1 > (int)SV_CANVAS_H) y1 = (int)SV_CANVAS_H;
     uint32_t row_buf[SV_FRAME_W] __attribute__((aligned(64)));
+    int skip_bars = (is_4_3 & 1) && !full_clear_bars;
+    int left_hud  = (is_4_3 & 2) != 0;
+    int right_hud = (is_4_3 & 4) != 0;
 
     for (int y = y0; y < y1; y++) {
         const uint32_t *srow = src_px + (size_t)y * (size_t)SV_CANVAS_W;
-        int sx0 = (is_4_3 && !full_clear_bars && y >= 16) ? 80 : 0;
-        int sx1 = (is_4_3 && !full_clear_bars && y >= 16) ? 560 : (int)SV_CANVAS_W;
+        int in_hud_y = (y >= 116 && y < 244);
+        int sx0 = (skip_bars && y >= 16 && !(left_hud  && in_hud_y)) ? 80 : 0;
+        int sx1 = (skip_bars && y >= 16 && !(right_hud && in_hud_y)) ? 560 : (int)SV_CANVAS_W;
         uint32_t *out = row_buf + sx0 * 3;
         int x = sx0;
 #ifdef __ARM_NEON
@@ -738,12 +743,15 @@ static void sv_direct_par_slice(int y0, int y1, void *arg)
 /* Ultra-low-latency 3-core parallel direct L1-row NEON 3x upscaler straight into DMA-BUF surfaces!
  * Blits ONLY the dirty source band [dirty_y0..dirty_y1) (half-field = 50% fewer bytes -> ~1.8 ms!). */
 static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint32_t *src_px,
-                                         int dirty_y0, int dirty_y1, int *io_pillar_cleared)
+                                         int dirty_y0, int dirty_y1, uint32_t shm_flags,
+                                         int *io_pillar_cleared)
 {
-    int is_4_3 = (src_px[180u * SV_CANVAS_W + 0u]   == 0xff000000u &&
+    int is_4_3 = (shm_flags & 1u) ? 1 :
+                 (src_px[180u * SV_CANVAS_W + 0u]   == 0xff000000u &&
                   src_px[180u * SV_CANVAS_W + 79u]  == 0xff000000u &&
                   src_px[180u * SV_CANVAS_W + 560u] == 0xff000000u &&
                   src_px[180u * SV_CANVAS_W + 639u] == 0xff000000u);
+    int bar_mask = is_4_3 ? (1 | ((shm_flags & 16u) ? 2 : 0) | ((shm_flags & 32u) ? 4 : 0)) : 0;
     int full_clear_bars = (is_4_3 && !(*io_pillar_cleared));
     if (!is_4_3) *io_pillar_cleared = 0;
 
@@ -752,7 +760,7 @@ static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint
         y0 = 0;
         y1 = (int)SV_CANVAS_H;
     }
-    sv_direct_par_t ctx = { surfs, nsurf, src_px, is_4_3, full_clear_bars };
+    sv_direct_par_t ctx = { surfs, nsurf, src_px, bar_mask, full_clear_bars };
     sv_par_dispatch(y0, y1, sv_direct_par_slice, &ctx);
     if (is_4_3 && y0 == 0 && y1 == (int)SV_CANVAS_H) *io_pillar_cleared = 1;
 }
@@ -833,6 +841,7 @@ typedef struct {
     int dirty_y1;
     int extra_y0;
     int extra_y1;
+    uint32_t shm_flags;
     int *pillar_cleared;
     int used_single;
     long blit_end_us;
@@ -856,16 +865,16 @@ static void sv_sync_direct_cb(void *arg)
         uint32_t *one[1] = { act };
         c->used_single = 1;
         if (ey1 > ey0) {
-            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->pillar_cleared);
+            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, c->pillar_cleared);
         }
-        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->pillar_cleared);
+        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, c->pillar_cleared);
     } else {
         c->used_single = 0;
         g_last_blit_surf = NULL;
         if (c->extra_y1 > c->extra_y0) {
-            sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->extra_y0, c->extra_y1, c->pillar_cleared);
+            sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->extra_y0, c->extra_y1, c->shm_flags, c->pillar_cleared);
         }
-        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->pillar_cleared);
+        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->shm_flags, c->pillar_cleared);
     }
     c->blit_end_us = sv_now_us();
 }
@@ -916,7 +925,7 @@ static void sv_pre_push(void)
         (g_shm->mode == 1u || g_shm->mode == 2u)) {
         int dummy = 0;
         uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H, &dummy);
+        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H, g_shm->flags, &dummy);
         if (act) g_last_blit_surf = act;
         return;
     }
@@ -1373,6 +1382,7 @@ static void *sv_worker_main(void *arg)
     int prev_my0 = 0, prev_my1 = 0;
     int prev_dy1 = 0;
     int pillar_cleared = 0;
+    uint32_t prev_layout_flags = 0xffffffffu;
     unsigned long last_stock_gen = 0;
 
     while (g_run) {
@@ -1480,6 +1490,7 @@ static void *sv_worker_main(void *arg)
                 dirty_y0 = 0;
                 dirty_y1 = (int)SV_CANVAS_H;
                 pillar_cleared = 0;
+                prev_layout_flags = 0xffffffffu;
                 g_last_blit_surf = NULL;
                 prev_my0 = prev_my1 = 0;
                 prev_dy1 = 0;
@@ -1526,6 +1537,13 @@ static void *sv_worker_main(void *arg)
                         dctx.dirty_y0 = 0;
                         dctx.dirty_y1 = (int)SV_CANVAS_H;
                     }
+                    uint32_t layout_flags = shm_flags & (1u | 16u | 32u);
+                    if (layout_flags != prev_layout_flags) {
+                        /* Aspect or 4:3 side HUD position changed -> clear old pillarboxes cleanly once */
+                        pillar_cleared = 0;
+                        prev_layout_flags = layout_flags;
+                    }
+                    dctx.shm_flags = shm_flags;
                     dctx.pillar_cleared = &pillar_cleared;
                     dctx.used_single = 0;
                     dctx.blit_end_us = t0;

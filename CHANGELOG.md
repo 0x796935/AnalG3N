@@ -1,5 +1,17 @@
 # Changelog
 
+## v9.1 (Latest: 10.24 MSPS 3:2 Dual-Ant MRC, 4-Mode Deinterlacer, Vertical-Lock Fixes & 4:3 Side Antenna HUD)
+
+- **10.24 MSPS 3:2 Complex-Interpolated Color Pipeline & Half-Updated DMA Beat Fix (`sdr/s2_ap_hook.c`, `sdr/fm_cvbs_demod.{c,h}`, `sdr/s2_sdr_daemon.c`, `TEST19` & `TEST20`):**
+  - Replaced the 15.36 MSPS color loop with a zero-spill, 32-byte-aligned `LDMIA` 3:2 complex-interpolated FM discriminator (`m7_fm_32_asm`) at 10.24 MSPS (`24.04 dB` NTSC/PAL PSNR, `45-49 FPS` live on Goggles 3 with `0` overruns, `0` resyncs, and `0` dropped fields; `s2_ap_hook_g3.bin = 16,103 B`, `s2_ap_hook.bin = 15,801 B`).
+  - Added `detect_dual_dup2()` and dedicated 16 B/sample phase-invariant `dup2=1` MRC loops (`m7_fm_32_asm` and `m7_fm_dual_coh_decim2_asm`) to handle half-updated `RXDFE` 2-antenna DMA beats cleanly, eliminating 12-15 FPS stuttering, 1/8-screen vertical jumps, and lower-third black bars.
+  - Fixed ring-wrap sync boundaries, V-sync anchor locking (`ancA = 0.00L`), and discontinuity recovery (`fm_cvbs_notify_discontinuity()`).
+- **Selectable 4-Mode Deinterlacer with Half-Line Interlace Parity (`sdr/fm_cvbs_demod.{c,h}`, `mods/mods/analog-menu/analog_menu.c`, `TEST18`):**
+  - Added true half-line interlace parity detection (`NTSC 525i`, `PAL 625i`, `240p`) and an in-goggles `DEINTERLACE` selector: `BOB` (fastest), `ELA` (3-direction edge-directed diagonals), `WEAVE` (full static detail), and `ADAPTIVE` (motion-adaptive YADIF-lite: sharp static detail + zero motion combing, zero extra latency).
+- **Hideable Top Info Bar & 4:3 Side Antenna Visual (`mods/mods/analog-menu/analog_menu.c`, `sdr/s2_sdr_daemon.c`, `mods/mods/sdr-view/sdr_view.c`):**
+  - Added `TOP INFO BAR` (`SHOW` / `HIDE`, `banner=0|1`, `set-banner`) to hide the 16 px top telemetry bar for unobstructed edge-to-edge analog video.
+  - Added `4:3 ANTENNA HUD` (`OFF` / `LEFT` / `RIGHT`, `ant_hud=0|1|2`, `set-ant-hud`): draws a live Goggles 3 antenna schematic (`A2`/`A3` paddles + `+` MRC bridge + `R0`/`R1` internal patches, 6-bar signal meters, channel/RSSI or flashing `REC mm:ss`) strictly inside the unused 4:3 pillarbox, automatically hidden in `16:9` and cleanly cleared on layout switches.
+
 ## v9.1 (4-Strip Quarter-Field Beam-Racing & G3-Gated OLED 100 Hz / VSync Genlock)
 
 - **4-Strip Quarter-Field Beam-Racing (`sdr/fm_cvbs_demod.{c,h}`, `sdr/s2_sdr_daemon.c`, `mods/mods/sdr-view/sdr_view.c`):**

@@ -39,6 +39,13 @@ typedef enum {
     CVBS_VMODE_RAW_CLR  = 2  /* Full-color without post-processing denoise/sharpen (~31 FPS) */
 } cvbs_vmode_t;
 
+typedef enum {
+    CVBS_DEINT_BOB      = 0, /* Fast single-field bilinear bob (lowest CPU, 0 combing, default) */
+    CVBS_DEINT_ELA      = 1, /* 3-dir edge-directed line average (sharp diagonals, 0 combing, single-field) */
+    CVBS_DEINT_WEAVE    = 2, /* 2-field full-frame weave (max 480p/576p static detail, classic motion combing) */
+    CVBS_DEINT_ADAPTIVE = 3  /* Motion-adaptive YADIF-lite: weave static + ELA moving (sharp + 0 combing, 0 extra latency) */
+} cvbs_deint_t;
+
 typedef void (*fm_cvbs_slice_fn)(int y_start, int y_end, int slice_id, void *ctx);
 typedef void (*fm_cvbs_parfor_fn)(int total_rows, fm_cvbs_slice_fn fn, void *ctx);
 
@@ -49,6 +56,7 @@ typedef struct {
     int               invert_fm;
     cvbs_std_t        force_std;
     cvbs_vmode_t      video_mode;
+    cvbs_deint_t      deinterlace_mode;
     fm_cvbs_parfor_fn parfor;
 
     /* Discriminator & click-blanker state */
@@ -142,11 +150,18 @@ typedef struct {
     int      tbc_last_nsegs;
     int      tbc_last_err;
     int      tbc_last_err_val;
+
+    /* Interlaced field parity tracking (0 = even/top 0.0H, 1 = odd/bottom 0.5H) */
+    int      field_parity;
+    int      field_parity_valid;
+    int      interlaced_score;
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
 void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);
+void fm_cvbs_set_deinterlace(fm_cvbs_demod_t *d, cvbs_deint_t mode);
+void fm_cvbs_notify_discontinuity(fm_cvbs_demod_t *d);
 void fm_cvbs_set_parfor(fm_cvbs_demod_t *d, fm_cvbs_parfor_fn parfor);
 int  fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
 int  fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);

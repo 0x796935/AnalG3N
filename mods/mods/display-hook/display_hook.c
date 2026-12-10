@@ -44,6 +44,7 @@
 #endif
 
 #include "../../api.h"
+#include "../../analg3n_version.h"
 #include "mjpeg_enc.h"
 
 #define DH_STATE        "/data/local/tmp/odji/display-hook.state"
@@ -85,6 +86,12 @@ typedef int (*dh_push_fn)(void *, int, void *);
 
 static dh_push_fn g_real;
 static volatile unsigned long g_pushes;
+static uint32_t g_flip_gen = 0u; /* pushes/EW-draws so far, guarded by g_push_mtx */
+/* Stock UI pushes, and how many of them were of the buffer our last flip put on screen:
+ * the stock UI drew into the visible buffer (a brief flash before sv_pre_push repaints).
+ * Stays 0 while the EW render gate below works. */
+static volatile unsigned long g_stock_pushes, g_stock_front_hits;
+static int g_flip_on_screen;
 static void (*g_pre_push)(void);
 static void (*g_sdr_pre_push)(void);
 static pthread_mutex_t g_push_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -92,6 +99,22 @@ static void *g_last_handle;
 static int g_last_plane;
 static void *g_last_buf;
 static volatile int g_have_args;
+/* EW render gate (see GfxBeginUpdate below), all under g_push_mtx */
+#define DH_EW_SURF_FB_OFF   0x30     /* GfxInitViewport stores each surface's framebuffer here */
+#define DH_EW_LATCH_US      40000ULL /* a replaced buffer can be scanned 2 refreshes + IRQ delay */
+#define DH_EW_MAX_WAIT_US   100000ULL
+#define DH_EW_HOLD_US       100000ULL
+#define DH_EW_VIDEO_LIVE_US 1000000ULL
+static void    *g_ew_draw_buf;  /* frame_buf the stock UI is drawing: push_flip never flips onto it */
+static uint64_t g_ew_end_us;    /* EW finished drawing it (0 = still drawing) */
+static uint64_t g_switch_us;    /* scanout last moved to the other buffer */
+static uint64_t g_flip_us;      /* last push_flip(): live video is flipping */
+/* Video flips onto the other buffer less than one refresh after the last switch: that buffer may
+ * still be on screen (the last push latches at the next vsync), so the blit can tear. */
+static volatile unsigned long g_fast_flips;
+static volatile int g_oled_mode; /* defined below; 0 = DH_OLED_60HZ_ECO */
+static volatile unsigned long g_ew_updates, g_ew_away, g_ew_waits, g_ew_late, g_ew_nomap;
+static uint64_t dh_now_us(void);
 
 /* ---- Pure helpers (host-tested) ---------------------------------------- */
 
@@ -218,6 +241,9 @@ static void dh_resolve_active_surface_locked(void *frame_buf)
             return;
         }
     }
+    /* Unknown until resolved: a stale pointer would make pre-push paint the other buffer
+     * and push this one unpainted. NULL makes sdr-view paint every surface instead. */
+    __atomic_store_n(&g_active_vaddr, NULL, __ATOMIC_RELEASE);
     if (!g_mem_get_size)
         g_mem_get_size = (dh_mem_get_size_fn)dlsym(RTLD_DEFAULT, "duss_hal_mem_get_size");
     if (!g_mem_get_fd)
@@ -333,6 +359,11 @@ int duss_hal_display_push_frame(void *display_handle, int plane_id,
     if (!g_real)
         g_real = (dh_push_fn)dlsym(RTLD_NEXT, "duss_hal_display_push_frame");
     if (display_handle && frame_buf) {
+        g_stock_pushes++;
+        if (g_flip_on_screen && frame_buf == g_last_buf) g_stock_front_hits++;
+        if (frame_buf == g_ew_draw_buf && g_ew_end_us) g_ew_draw_buf = NULL;
+        if (frame_buf != g_last_buf) g_switch_us = dh_now_us();
+        g_flip_on_screen = 0;
         __atomic_store_n(&g_last_handle, display_handle, __ATOMIC_RELEASE);
         g_last_plane = plane_id;
         g_last_buf = frame_buf;
@@ -344,6 +375,7 @@ int duss_hal_display_push_frame(void *display_handle, int plane_id,
     if (g_pre_push) g_pre_push();
     if (g_sdr_pre_push) g_sdr_pre_push();
     dh_mirror_capture_locked(DH_FLAG_LIVE_PUSH);
+    g_flip_gen++;
     int rc = dh_forward(g_real, display_handle, plane_id, frame_buf, &g_pushes);
     pthread_mutex_unlock(&g_push_mtx);
     if (g_real && rc == 0) odji_health_frame();
@@ -362,6 +394,7 @@ int odji_display_hook_repush(void)
     }
     dh_mirror_capture_locked(DH_FLAG_LIVE_PUSH);
     g_pushes++;
+    g_flip_gen++;
     int rc = g_real(g_last_handle, g_last_plane, g_last_buf);
     pthread_mutex_unlock(&g_push_mtx);
     if (rc == 0) odji_health_frame();
@@ -381,10 +414,73 @@ int odji_display_hook_push_sync(void (*blit_cb)(void *ctx), void *ctx)
     }
     dh_mirror_capture_locked(DH_FLAG_LIVE_PUSH);
     g_pushes++;
+    g_flip_gen++;
     int rc = g_real(g_last_handle, g_last_plane, g_last_buf);
     pthread_mutex_unlock(&g_push_mtx);
     if (rc == 0) odji_health_frame();
     return rc;
+}
+
+/* Pick the inactive back buffer (never the scanned-out g_last_buf and never the surface
+ * EW is currently rendering into). Caller holds g_push_mtx. */
+static uint32_t *dh_pick_back_locked(uint64_t now, void **out_buf, int *out_idx, int *out_is_back)
+{
+    void *push_buf = g_last_buf;
+    uint32_t *dst_va = __atomic_load_n(&g_active_vaddr, __ATOMIC_ACQUIRE);
+    int dst_idx = g_active_surf;
+    int is_back = 0;
+    /* The surface the stock UI draws into stays off screen until its own stock push;
+     * meanwhile paint in place (old single-buffer behaviour). */
+    if (g_ew_draw_buf && g_ew_end_us && now - g_ew_end_us > DH_EW_HOLD_US)
+        g_ew_draw_buf = NULL; /* its commit was never pushed */
+    if (g_buf_map_cnt >= 2) {
+        for (int k = 0; k < g_buf_map_cnt; k++) {
+            if (g_buf_map[k].frame_buf != g_last_buf && g_buf_map[k].frame_buf != g_ew_draw_buf &&
+                g_buf_map[k].vaddr != NULL) {
+                push_buf = g_buf_map[k].frame_buf;
+                dst_va   = g_buf_map[k].vaddr;
+                dst_idx  = g_buf_map[k].surf_idx;
+                is_back  = 1;
+                break;
+            }
+        }
+    }
+    if (out_buf) *out_buf = push_buf;
+    if (out_idx) *out_idx = dst_idx;
+    if (out_is_back) *out_is_back = is_back;
+    return dst_va;
+}
+
+/* Number of pushes / EW back-buffer claims so far. A presenter that staged rows into the
+ * back buffer at generation G finishes that buffer at flip time only if it is still G.
+ * Adapted from HaloG3N (https://codeberg.org/tchomes/HaloG3N). */
+__attribute__((visibility("default")))
+uint32_t odji_display_hook_flip_gen(void)
+{
+    return __atomic_load_n(&g_flip_gen, __ATOMIC_ACQUIRE);
+}
+
+/* Render into the current BACK buffer without pushing (staged FIELD presentation: strips
+ * 0..2 are scaled into the back buffer while strip 3 arrives, then push_flip finishes the
+ * tail and flips atomically). Returns -1 when no distinct safe back buffer is available. */
+__attribute__((visibility("default")))
+int odji_display_hook_stage_back(void (*cb)(uint32_t *dst_surf, uint32_t flip_gen, void *ctx),
+                                 void *ctx)
+{
+    pthread_mutex_lock(&g_push_mtx);
+    if (!g_have_args) {
+        pthread_mutex_unlock(&g_push_mtx);
+        return -1;
+    }
+    int is_back = 0;
+    uint32_t *dst_va = dh_pick_back_locked(dh_now_us(), NULL, NULL, &is_back);
+    if (!is_back || !dst_va) {
+        pthread_mutex_unlock(&g_push_mtx);
+        return -1;
+    }
+    if (cb) cb(dst_va, g_flip_gen, ctx);
+    pthread_mutex_unlock(&g_push_mtx);
+    return 0;
 }
 
 /* True hardware double-buffered page-flip: blits into the INACTIVE DMA-BUF surface
@@ -402,35 +498,126 @@ int odji_display_hook_push_flip(void (*blit_cb)(uint32_t *dst_surf, int is_backb
         pthread_mutex_unlock(&g_push_mtx);
         return -1;
     }
-    void *push_buf = g_last_buf;
-    uint32_t *dst_va = __atomic_load_n(&g_active_vaddr, __ATOMIC_ACQUIRE);
-    int dst_idx = g_active_surf;
-    int is_back = 0;
-#ifndef ODJI_DISPLAY_HOOK_TEST
-    if (g_buf_map_cnt >= 2) {
-        for (int k = 0; k < g_buf_map_cnt; k++) {
-            if (g_buf_map[k].frame_buf != g_last_buf && g_buf_map[k].vaddr != NULL) {
-                push_buf = g_buf_map[k].frame_buf;
-                dst_va   = g_buf_map[k].vaddr;
-                dst_idx  = g_buf_map[k].surf_idx;
-                is_back  = 1;
-                break;
-            }
-        }
-    }
-#endif
+    uint64_t now = dh_now_us();
+    g_flip_us = now;
+    void *push_buf = NULL;
+    int dst_idx = 0, is_back = 0;
+    uint32_t *dst_va = dh_pick_back_locked(now, &push_buf, &dst_idx, &is_back);
     if (blit_cb) blit_cb(dst_va, is_back, ctx);
     if (is_back) {
+        uint64_t refresh_us = (__atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED) == 0) ? 17000ULL : 10500ULL;
+        if (g_switch_us && now - g_switch_us < refresh_us) g_fast_flips++;
+        g_flip_on_screen = 1;
+        g_switch_us = now;
         g_last_buf = push_buf;
         g_active_surf = dst_idx;
         __atomic_store_n(&g_active_vaddr, dst_va, __ATOMIC_RELEASE);
     }
     dh_mirror_capture_locked(DH_FLAG_LIVE_PUSH);
     g_pushes++;
+    g_flip_gen++;
     int rc = g_real(g_last_handle, g_last_plane, push_buf);
     pthread_mutex_unlock(&g_push_mtx);
     if (rc == 0) odji_health_frame();
     return rc;
+}
+
+/* ---- Stock UI render gate ------------------------------------------------
+ * libewrte_gfx_soft double-buffers blindly: GfxBeginUpdate(h) returns h[1], the surface it did
+ * not commit last, and GfxEndUpdate swaps h[0]/h[1] and commits. Its only throttle is the
+ * DispAgent free queue (EwBspHasAvailableBufferForRender), which our pushes refill too (every
+ * pushed frame is popped by disp_frame_recycle). After an odd number of push_flip()s the surface
+ * EW draws next is the one on screen, and EW clears/draws it while it is scanned out.
+ * Both are PLT calls from EwBeginUpdate/EwEndUpdate, so they interpose like push_frame. */
+static void dh_ew_begin(const void *ew_fb)
+{
+    __atomic_add_fetch(&g_ew_updates, 1UL, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_push_mtx);
+    int t = -1, o = -1;
+    for (int k = 0; k < g_buf_map_cnt; k++) {
+        if ((const void *)g_buf_map[k].vaddr == ew_fb) t = k;
+        else if (g_buf_map[k].vaddr) o = k;
+    }
+    if (t < 0) { /* not one of the pushed surfaces: leave the stock UI alone */
+        g_ew_nomap++;
+        pthread_mutex_unlock(&g_push_mtx);
+        return;
+    }
+    void *target = g_buf_map[t].frame_buf;
+    g_ew_draw_buf = target;
+    g_ew_end_us = 0;
+    g_flip_gen++; /* invalidate any staged back-buffer rows before EW draws into target */
+    uint64_t t0 = dh_now_us();
+    int waited = 0;
+    for (;;) {
+        uint64_t now = dh_now_us();
+        /* Our pushes moved the screen (or keep doing so): EW's free-queue handshake can't
+         * be trusted. Pure stock operation is left alone. */
+        int ours = g_flip_on_screen || now - g_flip_us < DH_EW_VIDEO_LIVE_US;
+        if (!ours) break;
+        if (now - t0 >= DH_EW_MAX_WAIT_US) {
+            g_ew_late++;
+            break;
+        }
+        if (target == g_last_buf) {
+            /* On screen: move the picture to the other buffer first. */
+            if (o < 0 || !g_real || !g_have_args) break;
+            dh_buf_map_t *b = &g_buf_map[o];
+            g_active_surf = b->surf_idx;
+            __atomic_store_n(&g_active_vaddr, b->vaddr, __ATOMIC_RELEASE);
+            if (g_pre_push) g_pre_push();
+            if (g_sdr_pre_push) g_sdr_pre_push();
+            g_last_buf = b->frame_buf;
+            g_flip_on_screen = 1;
+            g_switch_us = dh_now_us();
+            dh_mirror_capture_locked(DH_FLAG_LIVE_PUSH);
+            g_pushes++;
+            g_flip_gen++;
+            (void)g_real(g_last_handle, g_last_plane, b->frame_buf);
+            g_ew_away++;
+            continue;
+        }
+        /* Off screen, but it may have left the screen < 2 refreshes ago. */
+        if (now - g_switch_us >= DH_EW_LATCH_US) break;
+        waited = 1;
+        pthread_mutex_unlock(&g_push_mtx);
+        usleep(2000);
+        pthread_mutex_lock(&g_push_mtx);
+    }
+    if (waited) g_ew_waits++;
+    pthread_mutex_unlock(&g_push_mtx);
+}
+
+static void dh_ew_end(int committed)
+{
+    pthread_mutex_lock(&g_push_mtx);
+    if (committed) g_ew_end_us = dh_now_us(); /* reserved until its stock push (or HOLD) */
+    else g_ew_draw_buf = NULL;
+    pthread_mutex_unlock(&g_push_mtx);
+}
+
+typedef void *(*dh_gfx_begin_fn)(void *h);
+typedef void  (*dh_gfx_end_fn)(void *h, int x, int y, int w, int hgt);
+static dh_gfx_begin_fn g_real_gfx_begin;
+static dh_gfx_end_fn   g_real_gfx_end;
+
+__attribute__((visibility("default")))
+void *GfxBeginUpdate(void *h)
+{
+    if (!g_real_gfx_begin)
+        g_real_gfx_begin = (dh_gfx_begin_fn)dlsym(RTLD_NEXT, "GfxBeginUpdate");
+    void *surf = g_real_gfx_begin ? g_real_gfx_begin(h) : NULL;
+    if (surf) dh_ew_begin(*(void **)((char *)surf + DH_EW_SURF_FB_OFF));
+    return surf;
+}
+
+__attribute__((visibility("default")))
+void GfxEndUpdate(void *h, int x, int y, int w, int hgt)
+{
+    if (!g_real_gfx_end)
+        g_real_gfx_end = (dh_gfx_end_fn)dlsym(RTLD_NEXT, "GfxEndUpdate");
+    if (g_real_gfx_end) g_real_gfx_end(h, x, y, w, hgt);
+    dh_ew_end(w > 0 && hgt > 0); /* the real one commits nothing for an empty rect */
 }
 
 /* ---- Keep OLED displays awake while a PC mirror client is connected ----
@@ -625,14 +812,20 @@ int DeviceDisplayBackLightControlMode_set_func(void *user_data, int mode)
  * the OLED REFRESH setting, and NO timing ioctls are ever issued on N3.
  *
  * Live-verified Goggles 3 VOP timing enum values (duss_hal_display_timing_set_sync):
- *   0x770 : 99.750 Hz  (10025 us, -0.25% slew slow)
+ *   0x770 : 99.750 Hz  (10025 us)
  *   0x78d : 100.0015 Hz (10000 us, nominal 100 Hz)
- *   0x775 : 100.267 Hz (9973 us,  +0.27% slew fast)
+ *   0x775 : 100.267 Hz (9973 us)
  *   0x796 : 60.000 Hz  (16667 us, 60 Hz Eco for PAL)
- *   0x77f : 59.750 Hz  (16736 us, -0.32% slew slow for NTSC Eco Genlock)
+ *   0x77f : 59.750 Hz  (16736 us)
  *   0x780 : 59.940 Hz  (16683 us, exact NTSC 1:1 Eco)
- *   0x77d : 60.137 Hz  (16629 us, +0.33% slew fast for NTSC Eco Genlock)
- * Original idle timing (e.g. 0x7db) is saved on Analog entry and restored on exit. */
+ *   0x77d : 60.137 Hz  (16629 us)
+ * Original idle timing (e.g. 0x7db) is saved on Analog entry and restored on exit.
+ *
+ * No genlock slewing: every timing_set_sync() is a full VOP/DSI/iris6 mode-set that
+ * blanks the panel for 20-110 ms (dmesg "lcdc out_en = 0"). Slewing between 0x770,
+ * 0x78d and 0x775 to chase the video phase switched 2-3 times a second, which showed
+ * as whole-screen black flashes. GENLOCK mode now runs fixed 100 Hz: PAL fields land
+ * on every second refresh and the phase drifts by only ~15 ppm. */
 
 enum {
     DH_OLED_60HZ_ECO      = 0,
@@ -640,17 +833,12 @@ enum {
     DH_OLED_100HZ_GENLOCK = 2
 };
 
-#define DH_TIMING_100_SLOW    0x770u
 #define DH_TIMING_100_NOM     0x78du
-#define DH_TIMING_100_FAST    0x775u
 #define DH_TIMING_60_ECO      0x796u
-#define DH_TIMING_5994_SLOW   0x77fu
 #define DH_TIMING_5994_NOM    0x780u
-#define DH_TIMING_5994_FAST   0x77du
 
 typedef int (*dh_timing_get_fn)(void *handle, uint32_t timing[3]);
 typedef int (*dh_timing_set_fn)(void *handle, const uint32_t timing[3]);
-typedef int (*dh_wait_vsync_fn)(void *handle);
 
 /* Pure capability check (host-tested): ONLY Goggles 3 (e3t_zv902) supports 100 Hz OLED. */
 static int dh_device_supports_100hz(const char *device_prop)
@@ -679,132 +867,23 @@ static int dh_parse_oled_mode(const char *text)
     return DH_OLED_100HZ_GENLOCK;
 }
 
-typedef struct {
-    int      slew_state;     /* -1 = slow, 0 = nom, +1 = fast */
-    int      err_filt_us;    /* EMA-smoothed signed phase error (us) */
-    int      filt_init;
-    uint64_t last_switch_us;
-} dh_genlock_t;
-
-static void dh_genlock_reset(dh_genlock_t *gl)
+/* VOP timing enum for (oled_mode, is_ntsc); fixed per mode, see the note above. */
+static uint32_t dh_select_timing(int oled_mode, int is_ntsc)
 {
-    if (!gl) return;
-    gl->slew_state = 0;
-    gl->err_filt_us = 0;
-    gl->filt_init = 0;
-    gl->last_switch_us = 0ULL;
-}
-
-/* Select exact VOP timing enum for (oled_mode, is_ntsc, slew_state [-1,0,+1]).
- * Returns 1 if Genlock phase-slewing is active for this (mode, standard) pair, else 0. */
-static int dh_select_timing(int oled_mode, int is_ntsc, int slew_state,
-                            uint32_t *out_timing, int *out_period_us)
-{
-    uint32_t tm = DH_TIMING_100_NOM;
-    int per_us = 10000;
-    int genlock_on = 0;
-
-    if (oled_mode == DH_OLED_60HZ_ECO) {
-        if (is_ntsc) {
-            /* Exact 1:1 59.94 Hz Genlock for NTSC in Eco mode! */
-            genlock_on = 1;
-            per_us = 16683;
-            tm = (slew_state < 0) ? DH_TIMING_5994_SLOW :
-                 (slew_state > 0) ? DH_TIMING_5994_FAST : DH_TIMING_5994_NOM;
-        } else {
-            /* Fixed 60.00 Hz Eco for PAL (no useless 60 vs 50 Hz hunting) */
-            genlock_on = 0;
-            per_us = 16667;
-            tm = DH_TIMING_60_ECO;
-        }
-    } else if (oled_mode == DH_OLED_100HZ_GENLOCK && !is_ntsc) {
-        /* Exact 2:1 100.00 Hz Genlock for 50.00 Hz PAL (10.00 ms period)! */
-        genlock_on = 1;
-        per_us = 10000;
-        tm = (slew_state < 0) ? DH_TIMING_100_SLOW :
-             (slew_state > 0) ? DH_TIMING_100_FAST : DH_TIMING_100_NOM;
-    } else {
-        /* Fixed 100.00 Hz (100HZ LOW-LAT mode, or NTSC at 100 Hz) */
-        genlock_on = 0;
-        per_us = 10000;
-        tm = DH_TIMING_100_NOM;
-    }
-
-    if (out_timing) *out_timing = tm;
-    if (out_period_us) *out_period_us = per_us;
-    return genlock_on;
-}
-
-/* Compute next Genlock slew_state (-1 slow, 0 nom, +1 fast) so hardware VSync
- * lands ~1.6 ms AFTER present_us (minimum deterministic VSync wait without tearing). */
-static int dh_genlock_step(dh_genlock_t *gl, uint64_t present_us, uint64_t vsync_us,
-                           int period_us, uint64_t now_us)
-{
-    if (!gl || period_us <= 0 || present_us == 0ULL || vsync_us == 0ULL)
-        return gl ? gl->slew_state : 0;
-
-    int64_t diff = (int64_t)present_us - (int64_t)vsync_us;
-    int64_t elapsed = diff % (int64_t)period_us;
-    if (elapsed < 0) elapsed += (int64_t)period_us;
-
-    /* margin = time until NEXT hardware VSync in (0, period_us]; target = 1600 us */
-    int margin = (int)((int64_t)period_us - elapsed);
-    const int target_margin = 1600;
-    int err = margin - target_margin;
-    int half_p = period_us / 2;
-    while (err >  half_p) err -= period_us;
-    while (err < -half_p) err += period_us;
-
-    if (!gl->filt_init) {
-        gl->err_filt_us = err;
-        gl->filt_init = 1;
-    } else {
-        /* Circular-safe EMA (0.75 prev + 0.25 new) */
-        int delta = err - gl->err_filt_us;
-        while (delta >  half_p) delta -= period_us;
-        while (delta < -half_p) delta += period_us;
-        int nf = gl->err_filt_us + (delta / 4);
-        while (nf >  half_p) nf -= period_us;
-        while (nf < -half_p) nf += period_us;
-        gl->err_filt_us = nf;
-    }
-
-    int desired = gl->slew_state;
-    const int enter_thr = 1100;
-    const int exit_thr  = 350;
-    if (gl->slew_state == 0) {
-        if (gl->err_filt_us > enter_thr)       desired = +1; /* VSync too late -> faster Hz */
-        else if (gl->err_filt_us < -enter_thr) desired = -1; /* VSync too early -> slower Hz */
-    } else if (gl->slew_state > 0) {
-        if (gl->err_filt_us <= exit_thr)       desired = 0;
-        if (gl->err_filt_us < -enter_thr)      desired = -1;
-    } else {
-        if (gl->err_filt_us >= -exit_thr)      desired = 0;
-        if (gl->err_filt_us > enter_thr)       desired = +1;
-    }
-
-    if (desired != gl->slew_state) {
-        if (gl->last_switch_us == 0ULL || now_us >= gl->last_switch_us + 300000ULL) {
-            gl->slew_state = desired;
-            gl->last_switch_us = now_us;
-        }
-    }
-    return gl->slew_state;
+    if (oled_mode == DH_OLED_60HZ_ECO)
+        return is_ntsc ? DH_TIMING_5994_NOM : DH_TIMING_60_ECO;
+    return DH_TIMING_100_NOM;
 }
 
 static dh_timing_get_fn g_timing_get;
 static dh_timing_set_fn g_timing_set_sync;
-static dh_wait_vsync_fn g_wait_vsync;
 static volatile int     g_oled_100hz_cap = -1; /* -1 unprobed, 0 unsupported (N3), 1 G3 */
 static volatile int     g_oled_mode      = DH_OLED_100HZ_GENLOCK;
 static volatile int     g_analog_active  = 0;
-static volatile int     g_analog_is_ntsc = 1; /* start NTSC-safe (fixed 100 Hz 0x78d until locked PAL arrives) */
+static volatile int     g_analog_is_ntsc = 1; /* NTSC until locked PAL arrives (Eco: 59.94 vs 60 Hz) */
 static volatile int     g_analog_std_locked = 0;
 static volatile int     g_analog_std_votes  = 0;
-static volatile uint64_t g_analog_present_us = 0ULL;
-static volatile uint32_t g_analog_present_seq = 0u;
 static volatile uint32_t g_applied_timing = 0u;
-static volatile uint64_t g_last_vsync_us  = 0ULL;
 
 static pthread_mutex_t  g_gl_mtx  = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t   g_gl_cond = PTHREAD_COND_INITIALIZER;
@@ -820,8 +899,6 @@ static void dh_resolve_timing_hal(void)
         g_timing_get = (dh_timing_get_fn)dlsym(RTLD_DEFAULT, "duss_hal_display_timing_get");
     if (!g_timing_set_sync)
         g_timing_set_sync = (dh_timing_set_fn)dlsym(RTLD_DEFAULT, "duss_hal_display_timing_set_sync");
-    if (!g_wait_vsync)
-        g_wait_vsync = (dh_wait_vsync_fn)dlsym(RTLD_DEFAULT, "duss_hal_display_wait_sync_signal");
 #endif
 }
 
@@ -837,7 +914,7 @@ static int dh_probe_oled_100hz_cap(void)
 #endif
     int hw_ok = dh_device_supports_100hz(dev);
     dh_resolve_timing_hal();
-    int cap = (hw_ok && g_timing_get && g_timing_set_sync && g_wait_vsync) ? 1 : 0;
+    int cap = (hw_ok && g_timing_get && g_timing_set_sync) ? 1 : 0;
     __atomic_store_n(&g_oled_100hz_cap, cap, __ATOMIC_RELEASE);
     return cap;
 }
@@ -877,6 +954,7 @@ __attribute__((visibility("default")))
 void odji_display_hook_notify_analog_present(uint64_t present_us, int is_ntsc,
                                              int active, int is_field_end)
 {
+    (void)present_us; /* kept for the sdr-view ABI; only the PAL/NTSC vote is used */
     if (!dh_probe_oled_100hz_cap()) return;
     int prev_active = __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE);
     int want_ntsc = is_ntsc ? 1 : 0;
@@ -900,10 +978,6 @@ void odji_display_hook_notify_analog_present(uint64_t present_us, int is_ntsc,
         } else {
             __atomic_store_n(&g_analog_std_votes, 0, __ATOMIC_RELAXED);
         }
-    }
-    if (active && is_field_end && present_us > 0ULL) {
-        __atomic_store_n(&g_analog_present_us, present_us, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&g_analog_present_seq, 1u, __ATOMIC_RELEASE);
     }
     if ((active ? 1 : 0) != prev_active) {
         __atomic_store_n(&g_analog_active, active ? 1 : 0, __ATOMIC_RELEASE);
@@ -1251,13 +1325,15 @@ static int dh_is_ui(void)
 
 static void dh_write_state(void)
 {
-    char buf[224];
+    char buf[384];
     int n = snprintf(buf, sizeof buf,
-                     "pushes=%lu real=%p surfs=%d mirror_port=%d oled_100hz=%d oled_mode=%d timing=0x%x\n",
-                     g_pushes, (void *)g_real, g_nsurf, DH_MIRROR_PORT,
+                     "pushes=%lu stock=%lu stock_on_front=%lu real=%p surfs=%d mirror_port=%d oled_100hz=%d oled_mode=%d timing=0x%x"
+                     " ew=%lu ew_away=%lu ew_wait=%lu ew_late=%lu ew_nomap=%lu fast_flips=%lu\n",
+                     g_pushes, g_stock_pushes, g_stock_front_hits, (void *)g_real, g_nsurf, DH_MIRROR_PORT,
                      dh_probe_oled_100hz_cap(),
                      __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED),
-                     __atomic_load_n(&g_applied_timing, __ATOMIC_RELAXED));
+                     __atomic_load_n(&g_applied_timing, __ATOMIC_RELAXED),
+                     g_ew_updates, g_ew_away, g_ew_waits, g_ew_late, g_ew_nomap, g_fast_flips);
     if (n <= 0) return;
     int fd = open(DH_STATE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
@@ -1299,25 +1375,18 @@ static pthread_t g_vsync_thread;
 static int g_vsync_started;
 static int g_listen_fd = -1;
 
-/* Dedicated Goggles 3 OLED Refresh & Hardware VSync Genlock worker.
- * Sleeps with 0% CPU when not in Analog FPV; on Analog entry saves stock timing
- * (0x7db), switches to the selected mode (60 Hz Eco / 100 Hz Low-Lat / 100 Hz Genlock),
- * tracks hardware VSync via duss_hal_display_wait_sync_signal, and restores exact
- * stock timing immediately on Analog exit or shutdown. */
+/* Goggles 3 OLED refresh worker. Sleeps when not in Analog FPV; on Analog entry saves
+ * stock timing (0x7db) and sets the mode's fixed timing once (one mode-set blank), only
+ * re-setting it when the mode or PAL/NTSC changes; restores stock timing on exit. */
 static void *dh_vsync_worker(void *arg)
 {
     (void)arg;
     uint32_t orig_timing[4] = {0, 0, 0, 0};
     int      have_orig      = 0;
     uint32_t cur_timing     = 0u;
-    int      last_mode      = -1;
-    int      last_ntsc      = -1;
-    uint32_t seen_pseq      = 0u;
-    uint64_t last_pseq_us   = 0ULL;
     uint64_t last_cfg_us    = 0ULL;
+    uint64_t enter_us       = 0ULL;
     uint64_t switches       = 0ULL;
-    dh_genlock_t gl;
-    dh_genlock_reset(&gl);
 
     dh_load_oled_mode_file();
     dh_log("oled-genlock: worker online (G3 100Hz capable, default mode=%d)",
@@ -1336,10 +1405,7 @@ static void *dh_vsync_worker(void *arg)
                 have_orig  = 0;
                 cur_timing = orig_timing[0];
                 __atomic_store_n(&g_applied_timing, cur_timing, __ATOMIC_RELEASE);
-                last_mode  = -1;
-                last_ntsc  = -1;
                 switches   = 0ULL;
-                dh_genlock_reset(&gl);
             }
             pthread_mutex_lock(&g_gl_mtx);
             while (g_run && !__atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {
@@ -1350,7 +1416,7 @@ static void *dh_vsync_worker(void *arg)
         }
 
         void *h = __atomic_load_n(&g_last_handle, __ATOMIC_ACQUIRE);
-        if (!h || !g_timing_get || !g_timing_set_sync || !g_wait_vsync) {
+        if (!h || !g_timing_get || !g_timing_set_sync) {
             usleep(20000);
             continue;
         }
@@ -1364,7 +1430,7 @@ static void *dh_vsync_worker(void *arg)
                 __atomic_store_n(&g_applied_timing, cur_timing, __ATOMIC_RELEASE);
                 dh_load_oled_mode_file();
                 last_cfg_us = now;
-                dh_genlock_reset(&gl);
+                enter_us = now;
                 dh_log("oled-genlock: analog enter -> saved stock timing=0x%x mode=%d",
                        orig_timing[0], __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED));
             } else {
@@ -1380,57 +1446,30 @@ static void *dh_vsync_worker(void *arg)
 
         int mode = __atomic_load_n(&g_oled_mode, __ATOMIC_ACQUIRE);
         int ntsc = __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED);
-        if (mode != last_mode || ntsc != last_ntsc) {
-            dh_genlock_reset(&gl);
-            last_mode = mode;
-            last_ntsc = ntsc;
+        uint32_t want_tm = dh_select_timing(mode, ntsc);
+        /* Eco's rate follows the standard: wait (<= 0.5 s) for the first locked field instead of
+         * mode-setting for the default standard and blanking again once PAL locks. */
+        int std_wait = mode == DH_OLED_60HZ_ECO && now - enter_us < 500000ULL &&
+                       !__atomic_load_n(&g_analog_std_locked, __ATOMIC_ACQUIRE);
+
+        /* Sleep until analog exit, a mode/standard change, or the 100 ms config poll. */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100L * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
         }
-
-        uint32_t want_tm = DH_TIMING_100_NOM;
-        int period_us = 10000;
-        int genlock_on = dh_select_timing(mode, ntsc, gl.slew_state, &want_tm, &period_us);
-
-        if (genlock_on) {
-            /* Block until exact hardware VSync tick on lcdc=0, then measure phase vs present_us */
-            if (g_wait_vsync(h) == 0) {
-                uint64_t v_us = dh_now_us();
-                __atomic_store_n(&g_last_vsync_us, v_us, __ATOMIC_RELEASE);
-                uint32_t pseq = __atomic_load_n(&g_analog_present_seq, __ATOMIC_ACQUIRE);
-                if (pseq != seen_pseq) {
-                    seen_pseq = pseq;
-                    last_pseq_us = v_us;
-                    uint64_t p_us = __atomic_load_n(&g_analog_present_us, __ATOMIC_ACQUIRE);
-                    int next_slew = dh_genlock_step(&gl, p_us, v_us, period_us, v_us);
-                    dh_select_timing(mode, ntsc, next_slew, &want_tm, &period_us);
-                } else if (gl.slew_state != 0 &&
-                           (last_pseq_us == 0ULL || v_us > last_pseq_us + 120000ULL)) {
-                    /* Signal lost / snow: return smoothly to steady nominal 100 Hz (0 timing thrashing) */
-                    dh_genlock_reset(&gl);
-                    dh_select_timing(mode, ntsc, 0, &want_tm, &period_us);
-                }
-            } else {
-                usleep(20000);
-            }
-        } else {
-            /* Fixed 60 Hz Eco or Fixed 100 Hz: zero VSync wakeups, sleep cleanly! */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 100L * 1000000L;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1000000000L;
-            }
-            pthread_mutex_lock(&g_gl_mtx);
-            if (g_run && __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE) &&
-                __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED) == mode &&
-                __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED) == ntsc &&
-                cur_timing == want_tm) {
-                pthread_cond_timedwait(&g_gl_cond, &g_gl_mtx, &ts);
-            }
-            pthread_mutex_unlock(&g_gl_mtx);
+        pthread_mutex_lock(&g_gl_mtx);
+        if (g_run && __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED) == mode &&
+            __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED) == ntsc &&
+            (cur_timing == want_tm || std_wait)) {
+            pthread_cond_timedwait(&g_gl_cond, &g_gl_mtx, &ts);
         }
+        pthread_mutex_unlock(&g_gl_mtx);
 
-        if (want_tm != cur_timing && __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {
+        if (want_tm != cur_timing && !std_wait && __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {
             uint32_t req_t[4] = { want_tm, orig_timing[1], orig_timing[2], 0u };
             int rc = g_timing_set_sync(h, req_t);
             if (rc == 0) {
@@ -1438,9 +1477,8 @@ static void *dh_vsync_worker(void *arg)
                 switches++;
                 __atomic_store_n(&g_applied_timing, cur_timing, __ATOMIC_RELEASE);
                 if (switches <= 6ULL || (switches % 30ULL) == 0ULL) {
-                    dh_log("oled-genlock: timing=0x%x (mode=%d ntsc=%d slew=%d err=%dus sw=%llu)",
-                           cur_timing, mode, ntsc, gl.slew_state, gl.err_filt_us,
-                           (unsigned long long)switches);
+                    dh_log("oled-genlock: timing=0x%x (mode=%d ntsc=%d sw=%llu)",
+                           cur_timing, mode, ntsc, (unsigned long long)switches);
                 }
             } else {
                 dh_log("oled-genlock: timing_set_sync(0x%x) failed rc=%d", want_tm, rc);
@@ -1751,7 +1789,7 @@ static int dh_start(void)
     if (!g_real)
         g_real = (dh_push_fn)dlsym(RTLD_NEXT, "duss_hal_display_push_frame");
     int ui = dh_is_ui();
-    dh_log("init: ui=%d real=%p", ui, (void *)g_real);
+    dh_log("init: AnalG3N v" ANALG3N_VERSION " ui=%d real=%p", ui, (void *)g_real);
     if (pthread_create(&g_thread, NULL, dh_worker, NULL) != 0) {
         dh_log("pthread_create failed");
         g_run = 0;
@@ -1807,7 +1845,7 @@ static int mod_register_menu(const char *label, odji_menu_cb cb, void *ud)
 
 static const odji_mod_t MOD = {
     .name = "display-hook",
-    .version = "0.5.0",
+    .version = ANALG3N_VERSION,
     .api_version = ODJI_MOD_API_VERSION,
     .init = mod_init,
     .exit = mod_exit,
@@ -1824,6 +1862,15 @@ ODJI_MOD_API_EXPORT const odji_mod_t *odji_mod_entry(void)
 __attribute__((constructor)) static void dh_ctor(void)
 {
     g_real = (dh_push_fn)dlsym(RTLD_NEXT, "duss_hal_display_push_frame");
+    /* sdr-view's blit thread is SCHED_FIFO; the vendor UI threads that also take this lock
+     * are not. Priority inheritance stops a preempted UI holder from delaying the video
+     * push. Falls back to the default mutex if PI is unsupported. */
+    pthread_mutexattr_t ma;
+    if (pthread_mutexattr_init(&ma) == 0) {
+        if (pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT) == 0)
+            pthread_mutex_init(&g_push_mtx, &ma);
+        pthread_mutexattr_destroy(&ma);
+    }
 }
 
 ODJI_MOD_API_EXPORT int natartos_mod_init(void *(*loader_dlsym)(void *,

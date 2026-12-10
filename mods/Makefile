@@ -31,8 +31,8 @@ MODS    := $(BUILD)/mod_menu_inject.so \
 BUILD_H := build_host
 
 .PHONY: all loader mods clean docker check-host test-host test-menu test-analog \
-	test-sdr-view test-input test-display-hook test-sounds test-background \
-	test-cal-hide test-health
+	test-sdr-view test-input test-display-hook test-switch-aircraft \
+	test-sounds test-background test-cal-hide test-health
 
 all: loader mods
 
@@ -48,16 +48,16 @@ $(LOADER): loader/loader.c api.h | $(BUILD)
 $(BUILD)/mod_menu_inject.so: mods/menu-inject/menu_inject.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -DODJI_LOADER -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c mods/analog-menu/log_cleaner.h mods/sdr-view/g3_analog_hud.h api.h | $(BUILD)
+$(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c mods/analog-menu/log_cleaner.h mods/sdr-view/g3_analog_hud.h analg3n_version.h api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c mods/sdr-view/g3_analog_hud.h api.h | $(BUILD)
+$(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c mods/sdr-view/g3_analog_hud.h mods/sdr-view/sdr_shm3.h mods/sdr-view/sdr_scale.h analg3n_version.h api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_input_guard.so: mods/input-guard/input_guard.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_display_hook.so: mods/display-hook/display_hook.c mods/display-hook/mjpeg_enc.h api.h | $(BUILD)
+$(BUILD)/mod_display_hook.so: mods/display-hook/display_hook.c mods/display-hook/mjpeg_enc.h analg3n_version.h api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_switch_aircraft.so: mods/switch-aircraft/switch_aircraft.c api.h | $(BUILD)
@@ -87,7 +87,7 @@ check-host:
 	@echo "host syntax OK"
 
 test-host: test-health test-menu test-analog test-sdr-view test-input \
-	   test-display-hook test-sounds test-background test-cal-hide
+	   test-display-hook test-switch-aircraft test-sounds test-background test-cal-hide
 
 # Standalone host test for the menu-inject mod (fake EW data source).
 test-menu:
@@ -115,6 +115,10 @@ test-input:
 # display-hook: pass-through, counter and exported interposition.
 test-display-hook:
 	sh mods/display-hook/test_host.sh
+
+# switch-aircraft: reopen/static XString regression tests.
+test-switch-aircraft:
+	sh mods/switch-aircraft/test_host.sh
 
 # sounds: mode parsing, navigation-name set and sink decisions.
 test-sounds:

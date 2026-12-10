@@ -19,6 +19,9 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifdef TARGET_G3_1400
+#include "s2_cp_offload.h"
+#endif
 
 typedef int      (*omc_init_fn)(void);
 typedef void     (*ap_log_fn)(int level, const char *fmt, ...);
@@ -66,9 +69,11 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define L1C_DUMP_BASE_PTR  0x71202780u
 #define L1C_RXDFE_DUMP_CTL 0x71203634u
 /* Hardware-verified uncontested G3 SHARERAM (0x731d8000..0x731effff is live L1C RAM,
- * 0x73200000..0x73277fff is live stock RXDFE buffer, 0x733c0000+ is live DMA Ch0). */
-#define IQ_DUMP_DST        0x73278000u
-#define IQ_DUMP_MAX        0x00140000u  /* 1,310,720 B (1,280 KiB; 32 KiB margin below Ch0 @ 0x733c0000) */
+ * 0x73200000..0x7327ffff is live stock RXDFE buffer, 0x73280000..0x733bdfff is 100%
+ * inside CP MPU R10 SRD=0x83 L1 D-Cached window, 0x733be000..0x733bffff is CP .bss,
+ * and 0x733c0000+ is live DMA Ch0). */
+#define IQ_DUMP_DST        0x73280000u
+#define IQ_DUMP_MAX        0x00135000u  /* 1,265,664 B (0x73280000..0x733b4fff: 44 KiB clear below Ch0 & in CP R10!) */
 #else
 /* Live L1C dump base pointer (AP view of L1C DTCM 0x20001ddc), RXDFE_DUMP_CTRL & I/Q DMA buffer */
 #define L1C_DUMP_BASE_PTR  0x71201ddcu
@@ -146,7 +151,15 @@ static void    *g_task_handle;
 static void    *g_tx_task_handle;
 static uint32_t g_mmio_buf[512];   /* 2 KiB scratch for safe 32-bit MMIO reads */
 static uint8_t  g_rx_buf[2048];
-static uint8_t  g_stream_buf[65536]; /* 64 KiB TX packing buffer in former LK SRAM 0x61180000 */
+/* DMA stall log, pinned first in .bss (0x61180000, s2_ap_hook.ld) for CMD_READ_MEM ("stalllog"):
+ * [0] events, [1] foreign RXDFE_DUMP_CTL writes undone, [2] last foreign CTL, [3] tick of last
+ * DMA progress, [4] event open; then 16 x {start tick, ms without DMA progress, RX_STATE, CUR_NF,
+ * DUMP_CTL, 0 x11}. 2026-12-10: during stalls the dump engine's ring/base/cfg and the RFIC SPI
+ * command words were unchanged; the source is the stock receiver's frame detector false-triggering
+ * on strong in-band signals (1/min quiet, ~17/s next to a VTX). Not fixed: parking the L1C2 1 ms
+ * task or masking the detector both break cold DMA arms. */
+static uint32_t g_diag[8 + 16 * 16] __attribute__((section(".bss.odji_diag")));
+static uint8_t  g_stream_buf[65536]; /* 64 KiB TX packing buffer in former LK SRAM */
 #define FM_FIELD_MAX_BYTES 327680u   /* 320 KiB = 21.33 ms @ 15.36 MSPS = full 288-line PAL / 240-line NTSC field */
 static uint8_t  g_fm_field[FM_FIELD_MAX_BYTES];
 
@@ -161,17 +174,55 @@ static uint32_t          g_tx_len[TX_RING_SLOTS];
 static volatile uint32_t g_tx_wr = 0u;
 static volatile uint32_t g_tx_rd = 0u;
 static volatile int      g_tx_err = 0;
-static volatile int      g_tx_flush = 0;
 static volatile void    *g_tx_dev = NULL;
 static volatile uint32_t g_last_stream_overruns = 0u;
 static volatile uint32_t g_last_stream_tx_diag  = 0u; /* bits 0..5=drain_ms, bits 6..9=tx_full_waits */
 static uint32_t g_warm_ctl;
 static uint32_t g_warm_rd_off;
+static uint32_t g_warm_wr;          /* DMA offset at the last poll of the last warm epoch */
+static uint32_t g_warm_tk;          /* tick when that epoch's warm state was saved */
 static uint32_t g_warm_fm_state[5]; /* 1-ant: [0]=ps,[1]=praw,[2]=pb; 2-ant: [0]=pA,[1]=pB,[2]=prawA,[3]=prawB,[4]=pb */
 static int32_t  g_warm_dc_q10[4];   /* [0]=dcAi,[1]=dcAq,[2]=dcBi,[3]=dcBq */
 static uint32_t g_warm_ma_ab[2];    /* [0]=maA,[1]=maB */
 static uint32_t g_warm_mean_abs;
 static uint8_t  g_warm_dup2;        /* 1 if 2-ant RXDFE DMA writes 16 B/sample half-updated beats */
+#ifdef TARGET_G3_1400
+static uint8_t  g_cp_need_reseed;   /* 1 = force CP cold DC/envelope seed on next chunk */
+
+static __attribute__((noinline)) int cp_exec_job(
+    uint32_t op, uint32_t flags, uint32_t src, uint32_t dst,
+    uint32_t ns, uint32_t active_hint, uint32_t *out_ma)
+{
+    cp_ctrl_t *cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+    if (cp->cp_ready != CP_READY_MAGIC) return 0;
+    uint32_t seq = cp->done_seq + 1u;
+    if (seq == 0u) seq = 1u;
+    cp->op          = op;
+    cp->flags       = flags;
+    cp->src_addr    = src;
+    cp->dst_addr    = dst;
+    cp->n_samps     = ns;
+    cp->active_hint = active_hint;
+    cp->magic       = CP_CTRL_MAGIC;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    cp->req_seq     = seq;
+    uint32_t t0 = XTASK_GET_TICK();
+    while (cp->done_seq != seq) {
+        uint32_t dt = XTASK_GET_TICK() - t0;
+        if (dt > 60u) return 0;
+        if (dt >= 2u) VTASK_DELAY(1);
+    }
+    __asm__ volatile("dmb sy\n\t" ::: "memory");
+    if (out_ma) *out_ma = cp->out_mean_abs;
+    return 1;
+}
+
+static inline void cp_idle_hint(void)
+{
+    cp_ctrl_t *cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+    if (cp->cp_ready == CP_READY_MAGIC) cp->active_hint = 0u;
+}
+#endif
 
 static uint32_t get_live_dump_base(void);
 
@@ -235,6 +286,9 @@ static void stop_warm_dma_if_active(void)
         rxdfe_stop_dma(get_live_dump_base());
         g_warm_ctl = 0u;
     }
+#ifdef TARGET_G3_1400
+    cp_idle_hint();
+#endif
 }
 
 static int usb_send_all(void *dev, const uint8_t *src, uint32_t len);
@@ -248,7 +302,10 @@ static void odji_usb_tx_task(void *arg)
         uint32_t rd = g_tx_rd;
         uint32_t wr = g_tx_wr;
         uint32_t avail = wr - rd;
-        if (avail == 0u || (avail < 2u && !g_tx_flush)) {
+        /* Send as soon as one slot (data or the 16 B epoch header) is ready: waiting for a 2nd
+         * slot cost a whole extra 1 ms tick for most slots (~0.9 ms mean added latency in a
+         * tick model); coalescing below still merges whatever is already queued. */
+        if (avail == 0u) {
             VTASK_DELAY(1);
             continue;
         }
@@ -861,38 +918,32 @@ static inline int32_t ssat8(int32_t v)
         "mov     r14, r9\n\t" \
         "b.w     9f\n\t"
 
-#define M7_DUP2_6SAMP_LOOP(lbl, C0_B1, C1_B1, C0_B2, C1_B2, C0_B3, C1_B3) \
-        lbl ":\n\t" \
+#define M7_DUP2_6SAMP_LOOP(entry_lbl, loop_lbl, C0_B1, C1_B1, C0_B2, C1_B2, C0_B3, C1_B3) \
+        entry_lbl ":\n\t" \
+        "str     r14, [sp, #4]\n\t" \
+        loop_lbl ":\n\t" \
         "ldmia   r0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t" \
         C0_B1 C1_B1 \
-        M7_ATAN2_ONE("r2", "r6") \
-        "lsr.w   r3, r14, #24\n\t" \
-        "subs    r2, r6, r3\n\t" \
-        "bfi     r14, r2, #16, #8\n\t" \
-        "bfi     r14, r6, #24, #8\n\t" \
+        "str     r2, [sp, #8]\n\t" \
         "ldmia   r0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t" \
         C0_B2 C1_B2 \
-        "shadd16 r2, r10, r2\n\t" \
-        M7_ATAN2_PAIR \
-        "ubfx    r10, r14, #16, #8\n\t" \
-        "lsr.w   r3, r14, #24\n\t" \
-        "subs    r2, r6, r3\n\t" \
-        "subs    r3, r7, r6\n\t" \
-        "bfi     r10, r2, #8, #8\n\t" \
-        "bfi     r10, r3, #16, #8\n\t" \
-        "bfi     r14, r7, #24, #8\n\t" \
+        "shadd16 r4, r10, r2\n\t" \
+        "ldr     r2, [sp, #8]\n\t" \
+        "ldr     r9, [sp, #4]\n\t" \
+        "bl      8b\n\t" \
+        "str     r9, [sp, #4]\n\t" \
+        "mov     r10, r8\n\t" \
         "ldmia   r0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t" \
         C0_B3 C1_B3 \
-        "shadd16 r2, r2, r4\n\t" \
-        M7_ATAN2_ONE("r2", "r6") \
-        "lsr.w   r3, r14, #24\n\t" \
-        "subs    r2, r6, r3\n\t" \
-        "bfi     r10, r2, #24, #8\n\t" \
-        "str     r10, [r1], #4\n\t" \
-        "bfi     r14, r6, #24, #8\n\t" \
+        "shadd16 r4, r2, r4\n\t" \
+        "mov     r2, r10\n\t" \
+        "ldr     r9, [sp, #4]\n\t" \
+        "bl      8b\n\t" \
+        "str     r9, [sp, #4]\n\t" \
         "ldr     r2, [sp, #0]\n\t" \
         "cmp     r1, r2\n\t" \
-        "bne     " lbl "b\n\t" \
+        "bne     " loop_lbl "b\n\t" \
+        "ldr     r14, [sp, #4]\n\t" \
         "b.w     9f\n\t"
 
 static __attribute__((naked, noinline)) uint32_t m7_fm_32_asm(
@@ -950,11 +1001,11 @@ static __attribute__((naked, noinline)) uint32_t m7_fm_32_asm(
         "bfi     r5, r4, #6, #6\n\t"
         "ldrb.w  r6, [r11, r3]\n\t"
         "ldrb.w  r7, [r11, r5]\n\t"
-        "lsr.w   r3, r9, #24\n\t"
-        "subs    r2, r6, r3\n\t"
+        /* 2 instrs fewer per call (8 per 12 samples, same bytes stored): the DUAL combine loops
+         * were ~3% short of real time. r2's upper half is dead after the STRH at every call site. */
+        "sub.w   r2, r6, r9, lsr #24\n\t"
         "subs    r3, r7, r6\n\t"
-        "uxtb    r2, r2\n\t"
-        "orr.w   r2, r2, r3, lsl #8\n\t"
+        "bfi     r2, r3, #8, #8\n\t"
         "strh    r2, [r1], #2\n\t"
         "bfi     r9, r7, #24, #8\n\t"
         "bx      lr\n\t"
@@ -977,30 +1028,30 @@ static __attribute__((naked, noinline)) uint32_t m7_fm_32_asm(
             "shsax   r2, r2, r3\n\t", "shsax   r4, r4, r5\n\t",
             "shsax   r6, r6, r7\n\t", "shsax   r8, r8, r10\n\t", "shsax   r10, r8, r10\n\t")
 
-        /* ---- Fast Path B: dup2=1 (DUAL 2+3 16 B/s fallback), 6 dedicated inline zero-TBB 32B-aligned loops ---- */
-        M7_DUP2_6SAMP_LOOP("20",
+        /* ---- Fast Path B: dup2=1 (DUAL 2+3 16 B/s fallback), compact bl 8b 32B-aligned loops ---- */
+        M7_DUP2_6SAMP_LOOP("20", "40",
             "", "mov r10, r6\n\t",
-            "", "mov r4, r6\n\t",
+            "", "mov r8, r6\n\t",
             "", "mov r4, r6\n\t")
-        M7_DUP2_6SAMP_LOOP("21",
+        M7_DUP2_6SAMP_LOOP("21", "41",
             "mov r2, r5\n\t", "mov r10, r9\n\t",
-            "mov r2, r5\n\t", "mov r4, r9\n\t",
+            "mov r2, r5\n\t", "mov r8, r9\n\t",
             "mov r2, r5\n\t", "mov r4, r9\n\t")
-        M7_DUP2_6SAMP_LOOP("22",
+        M7_DUP2_6SAMP_LOOP("22", "42",
             "shadd16 r2, r2, r5\n\t", "shadd16 r10, r6, r9\n\t",
-            "shadd16 r2, r2, r5\n\t", "shadd16 r4, r6, r9\n\t",
+            "shadd16 r2, r2, r5\n\t", "shadd16 r8, r6, r9\n\t",
             "shadd16 r2, r2, r5\n\t", "shadd16 r4, r6, r9\n\t")
-        M7_DUP2_6SAMP_LOOP("23",
+        M7_DUP2_6SAMP_LOOP("23", "43",
             "shsub16 r2, r2, r5\n\t", "shsub16 r10, r6, r9\n\t",
-            "shsub16 r2, r2, r5\n\t", "shsub16 r4, r6, r9\n\t",
+            "shsub16 r2, r2, r5\n\t", "shsub16 r8, r6, r9\n\t",
             "shsub16 r2, r2, r5\n\t", "shsub16 r4, r6, r9\n\t")
-        M7_DUP2_6SAMP_LOOP("24",
+        M7_DUP2_6SAMP_LOOP("24", "44",
             "shasx   r2, r2, r5\n\t", "shasx   r10, r6, r9\n\t",
-            "shasx   r2, r2, r5\n\t", "shasx   r4, r6, r9\n\t",
+            "shasx   r2, r2, r5\n\t", "shasx   r8, r6, r9\n\t",
             "shasx   r2, r2, r5\n\t", "shasx   r4, r6, r9\n\t")
-        M7_DUP2_6SAMP_LOOP("25",
+        M7_DUP2_6SAMP_LOOP("25", "45",
             "shsax   r2, r2, r5\n\t", "shsax   r10, r6, r9\n\t",
-            "shsax   r2, r2, r5\n\t", "shsax   r4, r6, r9\n\t",
+            "shsax   r2, r2, r5\n\t", "shsax   r8, r6, r9\n\t",
             "shsax   r2, r2, r5\n\t", "shsax   r4, r6, r9\n\t")
 
         "9:\n\t"
@@ -1700,7 +1751,8 @@ stop:
  *   bit 1 (2): decim2_bw      - 4-tap [1,1,1,1]/4 anti-aliased 2:1 decimator (7.68 MSPS FAST B/W)
  *   bit 2 (4): async_tx       - overlap M7 FM-demod with odji_usb_tx_task 16 KiB USB3 DMA (~45-50 FPS!)
  *   bit 3 (8): keep_dma_warm  - keep RXDFE DMA continuously running across fields (0 ms re-arm gap!)
- * hdr.status packs (mean_abs << 16) | (max_avail_4k << 6) | (overruns & 0x3f).
+ * hdr.status packs (mean_abs << 16) | (tx_diag << 6) | (prev overruns & 0x3f); tx_diag =
+ * dup2 << 9 | prev tx_full_waits << 6 | start lag behind DMA in 0.25 ms units (6 bits).
  */
 static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
@@ -1709,7 +1761,12 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const int wait_win      = (flags & 1u) ? 1 : 0;
     const int decim2_bw     = (flags & 2u) ? 1 : 0;
     const int keep_dma_warm = (flags & 8u) ? 1 : 0;
-    const int decim32_clr   = !decim2_bw; /* Always 10.24 MSPS zero-tile color when not 7.68M B/W */
+#ifdef TARGET_G3_1400
+    const int use_cp        = ((flags & 64u) && ((cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR)->cp_ready == CP_READY_MAGIC) ? 1 : 0;
+#else
+    const int use_cp        = 0;
+#endif
+    const int decim32_clr   = (!decim2_bw && !use_cp); /* 10.24M AP fallback when CP not active */
     if (total_out_bytes == 0u) {
         total_out_bytes = decim2_bw ? (FM_FIELD_MAX_BYTES >> 1) : FM_FIELD_MAX_BYTES;
     } else if (total_out_bytes > 0x00800000u) {
@@ -1729,12 +1786,14 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #endif
 
     const uint32_t ring_base = IQ_DUMP_DST;
-    /* 0x0013e000 = 1,302,528 B: exact multiple of 96, 128, 192, AND 256 B (both dup2=0 & dup2=1)! */
-    const uint32_t ring_len  = 0x0013e000u;
+    /* 0x00135000 = 1,265,664 B: exact multiple of 32, 64, 96, 128, 192, AND 256 B;
+     * stays strictly within 0x73280000..0x733b4fff (44 KiB below Ch0 & 100% in CP R10)! */
+    const uint32_t ring_len  = 0x00135000u;
     uint32_t ant_mask = ant_sel_to_mask(ant_sel);
     const int      dual_mrc       = (popcount4(ant_mask) == 2u) ? 1 : 0;
     const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
-    const uint32_t warm_key       = expected_ctl | ((uint32_t)decim2_bw << 31) | ((uint32_t)decim32_clr << 30);
+    const uint32_t warm_key       = expected_ctl | ((uint32_t)decim2_bw << 31) |
+                                    ((uint32_t)decim32_clr << 30) | ((uint32_t)use_cp << 29);
 
     uint32_t rd_off      = 0u;
     uint32_t prev_wr     = 0u;
@@ -1750,6 +1809,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     int      dc_seeded   = 0;
     int      warm_ok     = 0;
     int      dup2        = 0;
+    uint32_t start_lag_b = 0u; /* DMA bytes still unread when this epoch starts */
+    uint32_t overruns    = 0u;
 
     if (keep_dma_warm && g_warm_ctl == warm_key &&
         REG32(L1C_RXDFE_DUMP_CTL + 0x00u) == expected_ctl) {
@@ -1758,35 +1819,47 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             uint32_t wr_off = (wr - ring_base) & ~31u;
             uint32_t lag = (wr_off >= g_warm_rd_off) ? (wr_off - g_warm_rd_off)
                                                      : (ring_len - g_warm_rd_off + wr_off);
+            /* lag is modulo ring_len, so a gap of more than one ring (10.6 ms) since the last
+             * epoch shows up as a small lag. Bound it by the clock: backlog at the end of the
+             * last epoch + DMA since then (+2 ticks covers tick granularity and the last chunk).
+             * If that could reach a full ring, resume at live and count an overrun. A large but
+             * unlapped lag resumes and the loop's own (counted) snap handles it; this replaces
+             * the uncounted 6 ms snap and a third branch that was dead (lag < ring_len). */
+            uint32_t end_lag = (g_warm_wr >= g_warm_rd_off) ? (g_warm_wr - g_warm_rd_off)
+                                                            : (ring_len - g_warm_rd_off + g_warm_wr);
+            uint32_t el = XTASK_GET_TICK() - g_warm_tk + 2u;
             prev_wr = wr_off;
             dup2    = (int)g_warm_dup2;
-            uint32_t snap = 0u;
-            if (lag <= (ring_len - 131072u)) {
-                rd_off    = g_warm_rd_off;
-                dma_total = lag;
-                dc_seeded = 1;
-            } else if (lag >= 737280u && (lag - 737280u) <= (ring_len - 131072u)) {
-                snap      = 737280u;
-                rd_off    = g_warm_rd_off + snap;
-                if (rd_off >= ring_len) rd_off -= ring_len;
-                dma_total = lag - snap;
-                dc_seeded = 1;
-            } else {
-                uint32_t align_b = decim2_bw ? (dup2 ? 128u : 64u) : (dup2 ? 192u : 96u);
-                rd_off    = (wr_off / align_b) * align_b;
-                dma_total = 0u;
+            start_lag_b = lag;
+            rd_off    = g_warm_rd_off;
+            dma_total = lag;
+            if (el > 31u || end_lag + el * (122880u << dup2) >= ring_len) {
+                overruns    = 1u;
+                start_lag_b = ring_len;
+                rd_off      = wr_off;
+                dma_total   = 0u;
             }
-            if (dc_seeded) {
-                for (uint32_t i = 0u; i < 5u; i++) fm_state[i]  = g_warm_fm_state[i];
-                for (uint32_t i = 0u; i < 4u; i++) fm_dc_q10[i] = g_warm_dc_q10[i];
-                fm_ma_ab[0] = g_warm_ma_ab[0];
-                fm_ma_ab[1] = g_warm_ma_ab[1];
-            }
+            dc_seeded = 1;
+            for (uint32_t i = 0u; i < 5u; i++) fm_state[i]  = g_warm_fm_state[i];
+            for (uint32_t i = 0u; i < 4u; i++) fm_dc_q10[i] = g_warm_dc_q10[i];
+            fm_ma_ab[0] = g_warm_ma_ab[0];
+            fm_ma_ab[1] = g_warm_ma_ab[1];
             warm_ok = 1;
         }
     }
 
     if (!warm_ok) {
+        /* Cold (re)arm: let the last epoch's TX tail finish first (epochs end without
+         * draining), so neither USB DMA nor the higher-prio TX task overlaps the arm and the
+         * 2 ms mux-latch wait before the dup2 probe. Spins like the old epoch-end drain did, so
+         * the arm keeps its old (not tick-aligned) timing. Warm resumes skip this. */
+        {
+            uint32_t t_d0 = XTASK_GET_TICK(), dw = 0u;
+            while (g_tx_rd != g_tx_wr && dw < 2000u) {
+                if ((XTASK_GET_TICK() - t_d0) < 3u) __asm__ volatile("nop" ::: "memory");
+                else { VTASK_DELAY(1); dw++; }
+            }
+        }
         g_warm_ctl = 0u;
         uint32_t start_wr = 0u;
         if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, 0x00103100u,
@@ -1805,10 +1878,15 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         prev_wr   = (start_wr - ring_base) & ~31u;
         rd_off    = dual_mrc ? ((prev_wr >= 4096u) ? ((prev_wr - 4096u) & ~255u) : 0u) : 0u;
         dma_total = (prev_wr >= rd_off) ? (prev_wr - rd_off) : 0u;
+#ifdef TARGET_G3_1400
+        if (use_cp) {
+            (void)cp_exec_job(CP_OP_RESET_STATE, 0u, 0u, 0u, 0u, 1u, NULL);
+            g_cp_need_reseed = 1u;
+        }
+#endif
     }
 
     uint32_t produced   = 0u;
-    uint32_t overruns   = 0u;
     uint32_t max_avail  = (prev_wr >= rd_off) ? (prev_wr - rd_off) : (ring_len - rd_off + prev_wr);
     uint32_t stalls     = 0u;
     int      dma_frozen = 0;
@@ -1853,23 +1931,33 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 live_mean_abs = init_mean_abs;
             }
         }
+        /* 0.25 ms of DMA at 15.36 MSPS = 3840 samples x (8 or 16 B) */
+        uint32_t lag_q = start_lag_b / (dup2 ? 61440u : 30720u);
+        if (lag_q > 63u) lag_q = 63u;
         uint32_t st_w = ((init_mean_abs & 0xffffu) << 16) |
-                        ((g_last_stream_tx_diag & 0x3ffu) << 6) |
+                        (((g_last_stream_tx_diag & 0x3c0u) | lag_q) << 6) |
                         (g_last_stream_overruns & 0x3fu);
-        if (send_rsp(dev, CMD_IQ_FIELD_FM, st_w, NULL, total_out_bytes) < 0) {
-            stop_warm_dma_if_active();
-            rxdfe_stop_dma(base);
-            return;
-        }
-        while (g_tx_rd != g_tx_wr) VTASK_DELAY(1);
+        /* Queue the header as its own 16 B TX slot (the same 16 B USB write send_rsp did)
+         * instead of blocking here until the host reads it: host turnaround was DMA backlog.
+         * A failed write sets g_tx_err, which ends this epoch cold like a failed send_rsp.
+         * The last epoch's tail may still be queued: the header goes behind it (FIFO). After
+         * an error, wait until the TX task has dropped those slots before clearing g_tx_err. */
+        while ((g_tx_wr - g_tx_rd) >= (g_tx_err ? 1u : TX_RING_SLOTS)) VTASK_DELAY(1);
         tx_slot_seq = g_tx_wr;
+        uint32_t *hp = (uint32_t *)(g_fm_field + ((tx_slot_seq & TX_RING_MASK) * TX_SLOT_BYTES));
+        hp[0] = ODJI_MAGIC;
+        hp[1] = CMD_IQ_FIELD_FM;
+        hp[2] = st_w;
+        hp[3] = total_out_bytes;
+        g_tx_len[tx_slot_seq & TX_RING_MASK] = sizeof(struct odji_rsp);
         g_tx_err = 0;
-        g_tx_flush = 0;
         g_tx_dev = dev;
         __asm__ volatile("dmb sy\n\t" ::: "memory");
+        g_tx_wr = ++tx_slot_seq;
     }
 
-    const uint32_t need_samps = decim2_bw ? (total_out_bytes << 1) : ((total_out_bytes >> 1) * 3u);
+    const uint32_t need_samps = decim2_bw ? (total_out_bytes << 1)
+                                          : (use_cp ? total_out_bytes : ((total_out_bytes >> 1) * 3u));
     uint32_t t_field0        = XTASK_GET_TICK();
     uint32_t last_yield_tick = t_field0;
     uint32_t stall_t0        = 0u;
@@ -1877,10 +1965,16 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     int      stalling        = 0;
     const uint32_t samp_shift     = dup2 ? 4u : 3u;
     const uint32_t need_dma_bytes = need_samps << samp_shift;
+    g_diag[3] = t_field0;
+    g_diag[4] = 0u;
     while (produced < total_out_bytes) {
         if (!dma_frozen) {
-            if (REG32(L1C_RXDFE_DUMP_CTL + 0x00u) != expected_ctl)
+            uint32_t ctl_now = REG32(L1C_RXDFE_DUMP_CTL + 0x00u);
+            if (ctl_now != expected_ctl) {
+                g_diag[1]++;
+                g_diag[2] = ctl_now;
                 REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = expected_ctl;
+            }
             uint32_t wr = REG32(base + 0x5cu);
             if (wr >= ring_base && wr < ring_base + ring_len) {
                 uint32_t wr_off = (wr - ring_base) & ~31u;
@@ -1888,6 +1982,24 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                                                      : (ring_len - prev_wr + wr_off);
                 prev_wr = wr_off;
                 dma_total += delta;
+                {
+                    /* Log DMA stalls >= 2 ms (in single-antenna mode the M7 outruns the DMA, so
+                     * a poll without progress for 2 ticks means the DMA itself stopped). */
+                    uint32_t tk = XTASK_GET_TICK();
+                    uint32_t *e = &g_diag[8u + (g_diag[0] & 15u) * 16u];
+                    if (delta != 0u) {
+                        if (g_diag[4]) { e[1] = tk - g_diag[3]; g_diag[0]++; g_diag[4] = 0u; }
+                        g_diag[3] = tk;
+                    } else if (!g_diag[4] && (uint32_t)(tk - g_diag[3]) >= 2u) {
+                        e[0] = g_diag[3];
+#ifdef TARGET_G3_1400
+                        e[2] = REG32(L1C_RF_RX_STATE);
+#endif
+                        e[3] = REG32(L1C_RF_CUR_NF);
+                        e[4] = REG32(L1C_RXDFE_DUMP_CTL + 0x00u);
+                        g_diag[4] = 1u;
+                    }
+                }
                 if (!keep_dma_warm && dma_total >= need_dma_bytes) {
                     rxdfe_stop_dma(base);
                     dma_frozen = 1;
@@ -1898,7 +2010,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         uint32_t avail = (prev_wr >= rd_off) ? (prev_wr - rd_off)
                                              : (ring_len - rd_off + prev_wr);
         if (avail > max_avail) max_avail = avail;
-        if (!dma_frozen && avail > (ring_len - 65536u)) {
+        /* Margin 2.1 ms of DMA (either stride): one chunk plus a <= 1 tick yield between two
+         * polls must not lap the ring, or the modulo avail above silently loses 10.6 ms. */
+        if (!dma_frozen && avail > (ring_len - (32768u << samp_shift))) {
             /* Exact 6.0000 ms (dup2=0) / 3.0000 ms (dup2=1) 737,280 B overrun snap! */
             overruns++;
             rd_off += 737280u;
@@ -1906,10 +2020,11 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             avail -= 737280u;
         }
         uint32_t rem_out     = total_out_bytes - produced;
-        uint32_t rem_samps   = decim2_bw ? (rem_out << 1) : ((rem_out >> 1) * 3u);
+        uint32_t rem_samps   = decim2_bw ? (rem_out << 1)
+                                         : (use_cp ? rem_out : ((rem_out >> 1) * 3u));
         uint32_t avail_samps = avail >> samp_shift;
         if (dma_frozen) {
-            if (avail_samps < (decim2_bw ? 8u : 12u)) break;
+            if (avail_samps < (decim2_bw ? 8u : (use_cp ? 4u : 12u))) break;
         } else if (avail_samps < 512u && avail_samps < rem_samps) {
             if (++stalls >= 512u) {
                 uint32_t now_tk = XTASK_GET_TICK();
@@ -1917,6 +2032,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     stalling = 1;
                     stall_t0 = now_tk;
                 } else if ((uint32_t)(now_tk - stall_t0) > 150u) {
+                    dma_frozen = 1; /* DMA stalled: zero-fill, then re-arm cold (not warm) */
                     break;
                 }
                 VTASK_DELAY(1);
@@ -1928,16 +2044,19 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         stalling = 0;
         uint32_t take = avail_samps;
         if (take > rem_samps) take = rem_samps;
-        if (take > 8184u) take = 8184u;
+        uint32_t max_take = use_cp ? 8192u : 8184u;
+        if (take > max_take) take = max_take;
         {
             uint32_t slot_rem_out = tx_target - tx_fill;
-            uint32_t slot_rem_in  = decim2_bw ? (slot_rem_out << 1) : ((slot_rem_out >> 1) * 3u);
+            uint32_t slot_rem_in  = decim2_bw ? (slot_rem_out << 1)
+                                              : (use_cp ? slot_rem_out : ((slot_rem_out >> 1) * 3u));
             if (take > slot_rem_in) take = slot_rem_in;
         }
         uint32_t contig_samps = (ring_len - rd_off) >> samp_shift;
         if (take > contig_samps) take = contig_samps;
-        if (decim2_bw) take &= ~7u;
-        else           take = (take / 12u) * 12u;
+        if (decim2_bw)   take &= ~7u;
+        else if (use_cp) take &= ~3u;
+        else             take = (take / 12u) * 12u;
         if (take == 0u) { rd_off = 0u; continue; }
 
         const uint32_t *chunk_src = (const uint32_t *)(uintptr_t)(ring_base + rd_off);
@@ -1954,16 +2073,35 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         uint32_t slot = tx_slot_seq & TX_RING_MASK;
         uint32_t *out_ptr32 = (uint32_t *)(g_fm_field + (slot * TX_SLOT_BYTES) + tx_fill);
 
-        uint32_t n_out   = decim2_bw ? (take >> 1) : ((take / 3u) << 1);
-        uint32_t n_units = decim2_bw ? (take >> 2) : (take / 3u);
-        if (dual_mrc) {
-            burst_pack_fm_dual(chunk_src, out_ptr32, n_units,
-                               fm_state, fm_dc_q10, fm_ma_ab,
-                               &live_mean_abs, decim2_bw, dup2);
-        } else {
-            burst_pack_fm_i8_dc(chunk_src, out_ptr32, n_units,
-                                fm_state, &fm_dc_q10[0], &fm_dc_q10[1],
-                                &live_mean_abs, decim2_bw);
+        uint32_t n_out   = decim2_bw ? (take >> 1) : (use_cp ? take : ((take / 3u) << 1));
+#ifdef TARGET_G3_1400
+        if (use_cp) {
+            uint32_t cpf = CP_FLG_CLICK_BLANK |
+                           (dual_mrc ? CP_FLG_DUAL_MRC : 0u) |
+                           (dup2 ? CP_FLG_DUP2 : 0u) |
+                           (g_cp_need_reseed ? CP_FLG_SEED_DC : 0u);
+            uint32_t cp_ma = live_mean_abs;
+            if (!cp_exec_job(decim2_bw ? CP_OP_DEMOD_7M_BW : CP_OP_DEMOD_15M,
+                             cpf, (uint32_t)(uintptr_t)chunk_src,
+                             (uint32_t)(uintptr_t)out_ptr32, take, 1u, &cp_ma)) {
+                dma_frozen = 1;
+                break;
+            }
+            g_cp_need_reseed = 0u;
+            live_mean_abs = cp_ma;
+        } else
+#endif
+        {
+            uint32_t n_units = decim2_bw ? (take >> 2) : (take / 3u);
+            if (dual_mrc) {
+                burst_pack_fm_dual(chunk_src, out_ptr32, n_units,
+                                   fm_state, fm_dc_q10, fm_ma_ab,
+                                   &live_mean_abs, decim2_bw, dup2);
+            } else {
+                burst_pack_fm_i8_dc(chunk_src, out_ptr32, n_units,
+                                    fm_state, &fm_dc_q10[0], &fm_dc_q10[1],
+                                    &live_mean_abs, decim2_bw);
+            }
         }
         rd_off += take << samp_shift;
         if (rd_off >= ring_len) rd_off -= ring_len;
@@ -1978,14 +2116,15 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             uint32_t rem_o = total_out_bytes - produced;
             tx_target = (rem_o >= tx_chunk_max) ? tx_chunk_max : rem_o;
         }
-        if (!dma_frozen) {
-            uint32_t now_tk = XTASK_GET_TICK();
-            uint32_t dt_tk  = now_tk - last_yield_tick;
-            if ((dt_tk >= 25u && avail < (ring_len >> 3)) ||
-                (dt_tk >= 50u && avail < (ring_len >> 2))) {
-                VTASK_DELAY(1);
-                last_yield_tick = XTASK_GET_TICK();
-            }
+        /* Yield every 25 ticks WHATEVER the backlog. The AP soft watchdog (wdt 2500 ms,
+         * "system client"/"hdvt client") runs in stock tasks below prio 0x1a; gating this
+         * on a small backlog never fired in DUAL (never caught up), so they starved and
+         * the die reset itself (reboot_reason 23 glb_rst_by_glb_sw). Costs <= 1 tick/25.
+         * Don't stretch it: every 50 ticks (~1% for the stock tasks) reset the die again
+         * within ~7 min of DUAL (tested 2026-12-10). */
+        if (XTASK_GET_TICK() - last_yield_tick >= 25u) {
+            VTASK_DELAY(1);
+            last_yield_tick = XTASK_GET_TICK();
         }
     }
 
@@ -2017,11 +2156,12 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             produced += rem;
         }
     }
-    g_tx_flush = 1;
     __asm__ volatile("dmb sy\n\t" ::: "memory");
     if (keep_dma_warm && !g_tx_err && !dma_frozen && produced == total_out_bytes) {
         g_warm_ctl       = warm_key;
         g_warm_rd_off    = rd_off;
+        g_warm_wr        = prev_wr;
+        g_warm_tk        = XTASK_GET_TICK();
         g_warm_dup2      = (uint8_t)dup2;
         for (uint32_t i = 0u; i < 5u; i++) g_warm_fm_state[i] = fm_state[i];
         for (uint32_t i = 0u; i < 4u; i++) g_warm_dc_q10[i]   = fm_dc_q10[i];
@@ -2032,24 +2172,16 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     } else {
         rxdfe_stop_dma(base);
         g_warm_ctl = 0u;
+#ifdef TARGET_G3_1400
+        if (use_cp) cp_idle_hint();
+#endif
     }
-    uint32_t t_drain0 = XTASK_GET_TICK();
-    uint32_t loop_ms = t_drain0 - t_field0;
-    uint32_t dw = 0u;
-    while (g_tx_rd != g_tx_wr && dw < 2000u) {
-        if ((XTASK_GET_TICK() - t_drain0) < 3u) {
-            __asm__ volatile("nop" ::: "memory");
-        } else {
-            VTASK_DELAY(1);
-            dw++;
-        }
-    }
-    uint32_t drain_ms = XTASK_GET_TICK() - t_drain0;
-    g_last_stream_overruns = ((loop_ms & 0xffu) << 24) | ((drain_ms & 0xffu) << 16) |
+    /* No drain here: waiting for the host to read the tail was DMA backlog at every epoch
+     * start (~1 ms; DUAL has ~1% spare speed). The next header queues behind the tail and
+     * send_rsp drains before any direct write. g_tx_dev stays set until the tail is sent. */
+    g_last_stream_overruns = (((XTASK_GET_TICK() - t_field0) & 0xffu) << 24) |
                              (((max_avail >> 12) & 0x3ffu) << 6) | (overruns & 0x3fu);
-    g_last_stream_tx_diag  = ((uint32_t)(dup2 ? 1u : 0u) << 9) |
-                             ((tx_full_waits & 7u) << 6) | (drain_ms > 63u ? 63u : drain_ms);
-    g_tx_dev = NULL;
+    g_last_stream_tx_diag  = ((uint32_t)(dup2 ? 1u : 0u) << 9) | ((tx_full_waits & 7u) << 6);
 }
 
 /* Zero-copy continuous raw 16-bit I/Q DMA streamer (CMD_IQ_STREAM_RAW) */
@@ -2320,6 +2452,9 @@ static int send_rsp(void *dev, uint32_t cmd, uint32_t status,
                     const void *payload, uint32_t len)
 {
     struct odji_rsp hdr;
+    /* FM epochs end without draining their TX slots (the next header queues behind them):
+     * finish them before writing directly, so the byte order on the wire stays the same. */
+    for (uint32_t dw = 0u; g_tx_rd != g_tx_wr && dw < 2000u; dw++) VTASK_DELAY(1);
     hdr.magic  = ODJI_MAGIC;
     hdr.cmd    = cmd;
     hdr.status = status;
@@ -2664,6 +2799,8 @@ static void odji_sdr_task(void *arg)
             uint32_t res[4];
             res[0] = 0u; res[1] = 0u; res[2] = 0u; res[3] = 0u;
             uint32_t st = g3_set_rx_gain(req->a0, req->a1, res);
+            g_warm_mean_abs = 0u; /* warm DC/envelope are for the old gain: reseed next epoch */
+            g_cp_need_reseed = 1u;
             send_rsp(opened, CMD_SET_RX_GAIN, st, res, sizeof(res));
 #else
             uint32_t res[4];

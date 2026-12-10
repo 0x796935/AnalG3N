@@ -289,6 +289,7 @@ int main(int argc, char **argv)
     s.brightness = -20;
     s.aspect = 2;
     s.oled_hz_mode = 0; /* 60HZ ECO */
+    s.scale_native = 1; /* NATIVE 2X */
     s.antenna = 2;
     s.gain = 7;
     s.dji_menu_beeps = 0;
@@ -309,7 +310,7 @@ int main(int argc, char **argv)
           s2.menu_side == 1 && s2.startup == 1, "settings enums");
     CHECK(!strcmp(s2.theme, "night-green") && s2.theme_idx == 5, "theme persist");
     CHECK(s2.brightness == -20 && s2.aspect == 2 && s2.oled_hz_mode == 0 &&
-          s2.antenna == 2 && s2.gain == 7, "settings values");
+          s2.scale_native == 1 && s2.antenna == 2 && s2.gain == 7, "settings values");
     CHECK(s2.dji_menu_beeps == 0 && s2.dji_warnings == 0 &&
           s2.odji_menu_beeps == 1 && s2.sound_vol == 60 && s2.sound_pack == 3 &&
           s2.night_stock_ui == 1 && s2.hide_cam_cal == 2, "qol settings persist");
@@ -340,6 +341,19 @@ int main(int argc, char **argv)
     CHECK(st.armed == 1 && st.signal_db == -60, "partial status merges");
     am_status_parse("", &st);
     CHECK(st.armed == 1 && st.signal_db == -60, "empty status ignored");
+    {
+        char vb[64];
+        am_row_value(R_ABOUT, &s, &st, NULL, vb, sizeof vb);
+        CHECK(!strcmp(vb, "AnalG3N v" ANALG3N_VERSION), "VERSION row shows release (no daemon version)");
+        am_status_parse("version=" ANALG3N_VERSION "\n", &st);
+        am_row_value(R_ABOUT, &s, &st, NULL, vb, sizeof vb);
+        CHECK(!strcmp(st.version, ANALG3N_VERSION) && !strcmp(vb, "AnalG3N v" ANALG3N_VERSION),
+              "VERSION row: matching SDR daemon shows plain release");
+        am_status_parse("version=9.0.99\n", &st);
+        am_row_value(R_ABOUT, &s, &st, NULL, vb, sizeof vb);
+        CHECK(!strcmp(vb, "v" ANALG3N_VERSION " (SDR 9.0.99)"), "VERSION row flags SDR daemon mismatch");
+        st.version[0] = 0;
+    }
     snprintf(st.scan_mask, sizeof st.scan_mask, "000000ff0f000000000000");
     CHECK(am_scan_found(&st, 3, 0) == 1 && am_scan_found(&st, 4, 3) == 1 &&
           am_scan_found(&st, 0, 0) == 0, "scan mask decode");
@@ -541,20 +555,23 @@ int main(int argc, char **argv)
         int cnt_n3 = 0, cnt_g3 = 0;
         g_has_oled_100hz = 0; /* DJI Goggles N3 (60 Hz LCD) */
         const int *rows_n3 = am_cat_rows(AM_CAT_ANALOG, &cnt_n3);
-        int has_row_n3 = 0;
-        for (int i = 0; i < cnt_n3; i++)
+        int has_row_n3 = 0, scale_pos_n3 = -1;
+        for (int i = 0; i < cnt_n3; i++) {
             if (rows_n3[i] == R_OLED_HZ) has_row_n3 = 1;
-        CHECK(has_row_n3 == 0 && cnt_n3 == 13, "N3 hides OLED REFRESH row");
+            if (rows_n3[i] == R_SCALE) scale_pos_n3 = i;
+        }
+        CHECK(has_row_n3 == 0 && cnt_n3 == 14 && scale_pos_n3 == 7, "N3 hides OLED REFRESH row and exposes SCALE");
 
         g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
         const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
-        int oled_pos = -1, deint_pos = -1;
+        int oled_pos = -1, deint_pos = -1, scale_pos = -1;
         for (int i = 0; i < cnt_g3; i++) {
             if (rows_g3[i] == R_OLED_HZ) oled_pos = i;
             if (rows_g3[i] == R_DEINTERLACE) deint_pos = i;
+            if (rows_g3[i] == R_SCALE) scale_pos = i;
         }
         CHECK(deint_pos == 5, "DEINTERLACE row exposed at index 5");
-        CHECK(oled_pos == 7 && cnt_g3 == 14, "G3 exposes OLED REFRESH row at index 7");
+        CHECK(oled_pos == 7 && scale_pos == 8 && cnt_g3 == 15, "G3 exposes OLED REFRESH (7) and SCALE (8)");
 
         /* Test dedicated ANALOG HUD customization menu (side, layout, font, size, color, top bar + L/R quick cycle) */
         {
@@ -637,6 +654,20 @@ int main(int argc, char **argv)
         rc = am_input(&ui, &s, &st, 28, 1550, g_theme_count);
         CHECK(rc == AM_RES_APPLY && s.oled_hz_mode == 0 && ui.qol_dirty == 1 &&
               strstr(ui.toast, "60HZ ECO") != NULL, "OLED REFRESH switches to 60HZ ECO");
+
+        am_settings_defaults(&s);
+        CHECK(s.scale_native == 0, "SCALE defaults to FULL 1080 (0)");
+        init_ui(&ui);
+        ui.cat = AM_CAT_ANALOG;
+        ui.depth = AM_DEPTH_SUB;
+        ui.sub_row[AM_CAT_ANALOG] = scale_pos;
+        CHECK(am_input(&ui, &s, &st, 28, 1580, g_theme_count) == AM_RES_NONE &&
+              ui.depth == AM_DEPTH_PICK && ui.pick_idx == 0, "OK opens SCALE picker");
+        am_input(&ui, &s, &st, 103, 1580, g_theme_count); /* NATIVE 2X */
+        CHECK(ui.pick_idx == 1, "SCALE picker reaches NATIVE 2X");
+        rc = am_input(&ui, &s, &st, 28, 1580, g_theme_count);
+        CHECK(rc == AM_RES_APPLY && s.scale_native == 1 && ui.backend_dirty == 1 &&
+              strstr(ui.toast, "NATIVE 2X") != NULL, "SCALE commits NATIVE 2X");
         g_has_oled_100hz = 0;
     }
 

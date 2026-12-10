@@ -22,6 +22,7 @@ SECTIONS
 
     .bss (NOLOAD) : {
         __bss_start = .;
+        KEEP(*(.bss.odji_diag))   /* g_diag at 0x61180000: the daemon's "stalllog" reads it there */
         *(.bss .bss.*)
         *(COMMON)
         __bss_end = .;

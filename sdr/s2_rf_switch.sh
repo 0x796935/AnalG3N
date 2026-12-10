@@ -388,6 +388,46 @@ cmd_setup() {
                 lk_send_cmd "mw 0x7302a890 0xd10fa00e" 60000 >/dev/null
                 log_msg "L1C2 continuous 5.8 GHz RX lock applied (rx_state=2 100%)"
             fi
+            # Suppress L1C2 -> Eagle DSP O4 preamble-search IPC (0x730572e4: bl 0x73062822 -> nop; nop).
+            # Prevents Eagle DSP false-triggering on strong analog VTX / 5 GHz WiFi signals and
+            # seizing the RX front-end for 6 ms (PBCH / 2x CCH0 + 1x SCH0), while keeping L1C
+            # 1 ms tick, RXDFE, and all cold DMA arms 100% intact.
+            pre_dspipc="$(lk_send_cmd "dw 0x730572e4 1" 150000)"
+            if printf '%s' "$pre_dspipc" | grep -qi "fa9df00b"; then
+                lk_send_cmd "mw 0x730572e4 0xbf00bf00" 60000 >/dev/null
+                log_msg "L1C2 Eagle DSP preamble-search IPC suppressed (zero 6ms RX seizes)"
+            fi
+            # Load volatile Sparrow2 CP (624 MHz Cortex-M7 r1p2) 15.36 MSPS DSP offload hook into
+            # zero-wait-state CP ITCM (0x7006e500..0x7006ffff, 6,912 B free past cp.bin end @ 0x6e490)!
+            CP_BIN="$VENDOR_ODJI/s2_cp_hook_g3.bin"
+            [ -f "$CP_BIN" ] || CP_BIN="$ODJI_DIR/s2_cp_hook_g3.bin"
+            [ -f "$CP_BIN" ] || CP_BIN="/data/local/tmp/s2_cp_hook_g3.bin"
+            if [ -f "$CP_BIN" ]; then
+                cp_sz="$(stat -c %s "$CP_BIN" 2>/dev/null || echo 0)"
+                pre_cp="$(lk_send_cmd "dw 0x70004118 4" 200000)"
+                if [ "$cp_sz" -ge 128 ] && [ "$cp_sz" -le 6912 ] && printf '%s' "$pre_cp" | grep -qi "e7fdbf30"; then
+                    popup_set "SETUP" "83" "SETTING UP ANALOG RF..." "LOADING 624 MHZ CP DSP HOOK (15.36M)"
+                    cp_copy_sz=$(( (cp_sz + 31) & ~31 ))
+                    cp_copy_hex="$(printf '0x%x' "$cp_copy_sz")"
+                    cp_dl="$(DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbdownload "$CP_BIN" 2>&1)"
+                    case "$cp_dl" in
+                        *OKAY*)
+                            lk_sync_prompt >/dev/null 2>&1 || true
+                            lk_send_cmd "mc 0x61128000 0x7006e500 $cp_copy_hex" 250000 >/dev/null
+                            lk_send_cmd "mw 0x611ff000 0x00000000" 60000 >/dev/null
+                            lk_send_cmd "mw 0x611ff050 0x00000000" 60000 >/dev/null
+                            lk_send_cmd "mw 0x611ff054 0x00000000" 60000 >/dev/null
+                            lk_send_cmd "mw 0x70004118 0xb9f2f06a" 150000 >/dev/null
+                            log_msg "CP 624MHz DSP hook staged ($CP_BIN ${cp_sz}B -> 0x7006e500, idle->b.w 0x6e500)"
+                            ;;
+                        *)
+                            log_msg "warning: CP hook fbdownload failed ($cp_dl), continuing with AP fallback"
+                            ;;
+                    esac
+                else
+                    log_msg "warning: CP hook check skipped (sz=$cp_sz, idle=$pre_cp)"
+                fi
+            fi
         else
             lk_send_cmd "mw 0x71047e30 0x00000000" 60000 >/dev/null
             lk_send_cmd "mw 0x71047e3c 0x0adf08ec" 60000 >/dev/null

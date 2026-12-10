@@ -12,6 +12,23 @@
 
 #include "fm_cvbs_demod.h"
 
+/* Optional stage profiler (host / NDK bench builds only: -DCVBS_PROF). Zero cost otherwise. */
+#ifdef CVBS_PROF
+#include <time.h>
+double g_cprof_us[8]; /* 0 analyze, 1 burst, 2 render, 3 postprocess, 4 segment total */
+static inline double cprof_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+#define CPROF_BEGIN(v) double v = cprof_now()
+#define CPROF_END(v, i) (g_cprof_us[i] += cprof_now() - (v))
+#else
+#define CPROF_BEGIN(v) ((void)0)
+#define CPROF_END(v, i) ((void)0)
+#endif
+
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define CVBS_HAS_NEON 1
@@ -131,14 +148,29 @@ static int      s_deint_valid[3]   = { 0, 0, 0 };
 static int      s_deint_head       = 0;
 static uint32_t s_deint_saved_fnum = 0u;
 
+/* Concealment history (adapted from HaloG3N): last field shown, full height, as presented. */
+static const fm_cvbs_demod_t *s_cc_owner = (const fm_cvbs_demod_t *)0;
+static uint32_t s_cc_prev[CVBS_OUT_W * CVBS_OUT_H_MAX] __attribute__((aligned(16)));
+static int      s_cc_h     = 0;
+static int      s_cc_valid = 0;
+static uint8_t  s_cc_age[CVBS_OUT_H_MAX]; /* fields in a row each row was concealed/rejected */
+
 static void deint_reset_history(const fm_cvbs_demod_t *d)
 {
     if (d == s_deint_owner) {
         s_deint_valid[0]   = 0;
         s_deint_valid[1]   = 0;
         s_deint_valid[2]   = 0;
-        s_deint_saved_fnum = 0u;
+        s_deint_saved_fnum = d->frames_completed;
     }
+    if (d == s_cc_owner) s_cc_valid = 0;
+}
+
+static int s_last_pause_kind = CVBS_PAUSE_NONE;
+
+int fm_cvbs_last_pause_kind(void)
+{
+    return s_last_pause_kind;
 }
 
 void fm_cvbs_notify_discontinuity(fm_cvbs_demod_t *d)
@@ -153,6 +185,30 @@ static void deint_snapshot_before_write(const fm_cvbs_demod_t *d)
     if (!d || d->deinterlace_mode < CVBS_DEINT_WEAVE) return;
     if (d->frames_completed == 0u || d->out_h <= 0 || d->out_h > CVBS_OUT_H_MAX) return;
     if (d == s_deint_owner && d->frames_completed == s_deint_saved_fnum) return;
+    if (d != s_deint_owner) {
+        s_deint_owner    = d;
+        s_deint_valid[0] = 0;
+        s_deint_valid[1] = 0;
+        s_deint_valid[2] = 0;
+    }
+    s_deint_head = (s_deint_head + 1) % 3;
+    const uint64_t *__restrict__ src64 = (const uint64_t *)d->fb;
+    uint64_t       *__restrict__ dst64 = (uint64_t *)s_deint_fb[s_deint_head];
+    int n64 = (d->out_h * CVBS_OUT_W) >> 1;
+    for (int i = 0; i < n64; i++) dst64[i] = src64[i];
+    s_deint_h[s_deint_head]      = d->out_h;
+    s_deint_parity[s_deint_head] = d->field_parity & 1;
+    s_deint_valid[s_deint_head]  = 1;
+    s_deint_saved_fnum           = d->frames_completed;
+}
+
+/* Field-end snapshot (strip path): the field exactly as shown becomes the deinterlace
+ * history, even when strip 0 (which normally snapshots) was lost. saved_fnum makes the
+ * next strip 0 skip its own snapshot of the same field. */
+static void deint_snapshot_field_end(const fm_cvbs_demod_t *d)
+{
+    if (!d || d->deinterlace_mode < CVBS_DEINT_WEAVE) return;
+    if (d->out_h <= 0 || d->out_h > CVBS_OUT_H_MAX) return;
     if (d != s_deint_owner) {
         s_deint_owner    = d;
         s_deint_valid[0] = 0;
@@ -1964,24 +2020,45 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
                 }
             }
             k = 0;
-#if CVBS_HAS_NEON
-            const float32x4_t vc0  = vdupq_n_f32(c->lpf_c0);
-            const float32x4_t vc1  = vdupq_n_f32(c->lpf_c1);
-            const float32x4_t vc2f = vdupq_n_f32(c->lpf_c2);
-            for (; k + 4 <= w_len; k += 4) {
-                const float *p = raw_tmp + k + 2;
-                float32x4_t acc = vmulq_f32(vc0, vld1q_f32(p));
-                acc = vfmaq_f32(acc, vc1,  vaddq_f32(vld1q_f32(p - 1), vld1q_f32(p + 1)));
-                acc = vfmaq_f32(acc, vc2f, vaddq_f32(vld1q_f32(p - 2), vld1q_f32(p + 2)));
-                vst1q_f32(lb + k, acc);
-            }
-#endif
             const float fc0 = c->lpf_c0, fc1 = c->lpf_c1, fc2 = c->lpf_c2;
-            for (; k < w_len; k++) {
-                int j = k + 2;
-                lb[k] =  fc0 * raw_tmp[j]
-                      +  fc1 * (raw_tmp[j - 1] + raw_tmp[j + 1])
-                      +  fc2 * (raw_tmp[j - 2] + raw_tmp[j + 2]);
+            if (fc2 == 0.0f && fc1 == 0.0f && fc0 == 1.0f) {
+                /* Clean 10.24 MSPS video: LPF is identity (M7 3:2 polyphase already band-limits). */
+                for (; k < w_len; k++) lb[k] = raw_tmp[k + 2];
+            } else if (fc2 == 0.0f) {
+                /* 10.24 MSPS snow blend: outer taps are exactly zero -> 3-tap kernel. */
+#if CVBS_HAS_NEON
+                const float32x4_t vc0 = vdupq_n_f32(fc0);
+                const float32x4_t vc1 = vdupq_n_f32(fc1);
+                for (; k + 4 <= w_len; k += 4) {
+                    const float *p = raw_tmp + k + 2;
+                    float32x4_t acc = vmulq_f32(vc0, vld1q_f32(p));
+                    acc = vfmaq_f32(acc, vc1, vaddq_f32(vld1q_f32(p - 1), vld1q_f32(p + 1)));
+                    vst1q_f32(lb + k, acc);
+                }
+#endif
+                for (; k < w_len; k++) {
+                    int j = k + 2;
+                    lb[k] = fc0 * raw_tmp[j] + fc1 * (raw_tmp[j - 1] + raw_tmp[j + 1]);
+                }
+            } else {
+#if CVBS_HAS_NEON
+                const float32x4_t vc0  = vdupq_n_f32(fc0);
+                const float32x4_t vc1  = vdupq_n_f32(fc1);
+                const float32x4_t vc2f = vdupq_n_f32(fc2);
+                for (; k + 4 <= w_len; k += 4) {
+                    const float *p = raw_tmp + k + 2;
+                    float32x4_t acc = vmulq_f32(vc0, vld1q_f32(p));
+                    acc = vfmaq_f32(acc, vc1,  vaddq_f32(vld1q_f32(p - 1), vld1q_f32(p + 1)));
+                    acc = vfmaq_f32(acc, vc2f, vaddq_f32(vld1q_f32(p - 2), vld1q_f32(p + 2)));
+                    vst1q_f32(lb + k, acc);
+                }
+#endif
+                for (; k < w_len; k++) {
+                    int j = k + 2;
+                    lb[k] =  fc0 * raw_tmp[j]
+                          +  fc1 * (raw_tmp[j - 1] + raw_tmp[j + 1])
+                          +  fc2 * (raw_tmp[j - 2] + raw_tmp[j + 2]);
+                }
             }
         } else if (is_fast_bw) {
             /* Sparrow2 M7 already applies 4-tap [1,1,1,1]/4 anti-aliasing notch before 2:1 decimation;
@@ -2209,9 +2286,10 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
                 float *__restrict__ const cr_buf = ws->comb_raw[cslot];
                 float *__restrict__ const cy_buf = ws->comb_y1d[cslot];
                 if (can_comb2d) {
-                    /* Balanced vertical luma gate (0.04..0.15): rejects bright bloom gradients
-                     * while keeping full 2D comb lock across weak-signal fade troughs! */
-                    const float inv_11 = 0.85f / 0.11f;
+                    /* Balanced vertical luma gate (0.035..0.15 -> 0.88..0.0): tight 0.88 static 2D
+                     * comb suppresses residual 3.58/4.43 MHz dot-crawl on flat neutral areas while
+                     * preserving full strip-seam match (>32 dB) and dropping to 0.0 on sharp edges! */
+                    const float inv_115 = 0.88f / 0.115f;
 #if CVBS_HAS_NEON
                     const float32x4_t v_hp1    = vdupq_n_f32(hp_1);
                     const float32x4_t v_hpf    = vdupq_n_f32(hp_f);
@@ -2219,9 +2297,9 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
                     const float32x4_t v_ba     = vdupq_n_f32(ba);
                     const float32x4_t v_inv_vs = vdupq_n_f32(inv_vs);
                     const float32x4_t v_015    = vdupq_n_f32(0.15f);
-                    const float32x4_t v_inv11  = vdupq_n_f32(inv_11);
+                    const float32x4_t v_inv115 = vdupq_n_f32(inv_115);
                     const float32x4_t v_zero   = vdupq_n_f32(0.0f);
-                    const float32x4_t v_085    = vdupq_n_f32(0.85f);
+                    const float32x4_t v_088    = vdupq_n_f32(0.88f);
                     const float32x4_t v_re     = vdupq_n_f32(lo_re0);
                     const float32x4_t v_im     = vdupq_n_f32(lo_im0);
                     const float32x4_t v_rev    = vdupq_n_f32(lo_re0_v);
@@ -2240,7 +2318,7 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
                         vst1q_f32(cy_buf + x, y_1d);
 
                         float32x4_t dv  = vmulq_f32(vabdq_f32(y_1d, prev_y), v_inv_vs);
-                        float32x4_t w2d = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(v_015, dv), v_inv11), v_zero), v_085);
+                        float32x4_t w2d = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(v_015, dv), v_inv115), v_zero), v_088);
                         float32x4_t y_2d = vmulq_f32(v_half, vaddq_f32(raw_nb, prev_r));
                         float32x4_t c_2d = vsubq_f32(raw_nb, prev_r);
                         y_1d   = vfmaq_f32(y_1d,   w2d, vsubq_f32(y_2d, y_1d));
@@ -2268,7 +2346,7 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
 
                         float dv = (y_1d - prev_y) * inv_vs;
                         if (dv < 0.0f) dv = -dv;
-                        float w2d = (dv <= 0.04f) ? 0.85f : ((dv < 0.15f) ? ((0.15f - dv) * inv_11) : 0.0f);
+                        float w2d = (dv <= 0.035f) ? 0.88f : ((dv < 0.15f) ? ((0.15f - dv) * inv_115) : 0.0f);
                         float y_2d = 0.5f * (raw_nb + prev_r);
                         float c_2d = raw_nb - prev_r;
                         y_1d   += w2d * (y_2d - y_1d);
@@ -2868,11 +2946,13 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     actx.b_im_raw    = b_im;
     actx.b_has       = b_ok;
 
+    CPROF_BEGIN(cp_an);
     if (d->parfor && n_lines >= 36) {
         d->parfor(n_lines, tbc_analyze_slice, &actx);
     } else {
         tbc_analyze_slice(0, n_lines, 0, &actx);
     }
+    CPROF_END(cp_an, 0);
 
     float frame_blank = 0.0f;
     double s_1 = 0.0, s_m = 0.0, s_mm = 0.0, s_e = 0.0, s_me = 0.0;
@@ -3012,7 +3092,40 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
             n_bvalid++;
         }
 
-        if (n_bvalid >= 12) {
+        /* Outlier rejection (adapted from HaloG3N): drop burst lines > 60 deg off their parity
+         * group's mean so an RF blip cannot poison the whole strip's burst average into grey. */
+        if (n_bvalid >= 10) {
+            const float me = fast_sqrtf(ee_r * ee_r + ee_i * ee_i);
+            const float mo = fast_sqrtf(eo_r * eo_r + eo_i * eo_i);
+            if (me > 1e-4f && mo > 1e-4f) {
+                const float ger = ee_r / me, gei = ee_i / me, gor = eo_r / mo, goi = eo_i / mo;
+                float nee_r = 0.0f, nee_i = 0.0f, neo_r = 0.0f, neo_i = 0.0f, namp = 0.0f;
+                int nk = 0;
+                for (int m = 0; m < n_lines; m++) {
+                    if (!b_ok[m]) continue;
+                    double th = wrap_2pi_d(-(double)m * (double)dphi_line);
+                    float cd = (float)fs_cos_d(th);
+                    float sd = (float)fs_sin_d(th);
+                    float dr = b_re[m] * cd - b_im[m] * sd;
+                    float di = b_re[m] * sd + b_im[m] * cd;
+                    float a  = fast_sqrtf(dr * dr + di * di);
+                    float pr = (m & 1) ? gor : ger;
+                    float pi_ = (m & 1) ? goi : gei;
+                    if (dr * pr + di * pi_ < 0.5f * a) continue;
+                    if ((m & 1) == 0) { nee_r += dr; nee_i += di; }
+                    else              { neo_r += dr; neo_i += di; }
+                    namp += a;
+                    nk++;
+                }
+                if (nk >= 6 && nk * 4 >= n_bvalid) {
+                    ee_r = nee_r; ee_i = nee_i; eo_r = neo_r; eo_i = neo_i;
+                    amp_sum = namp; n_bvalid = nk;
+                }
+            }
+        }
+
+        const int was_on = d->tbc_color_on ? 1 : 0;
+        if (n_bvalid >= (was_on ? 6 : 12)) {
             float uf_r, uf_i;
             if (is_pal) {
                 float cross = ee_r * eo_i - ee_i * eo_r;
@@ -3038,27 +3151,45 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
             float mean_amp = amp_sum / (float)n_bvalid;
             float seg_coh = u_amp_seg / (mean_amp + 1e-5f);
 
+            /* Smooth Auto-Color-Killer (ADV7280/RapidFIRE style) with peak-hold + slow release
+             * + hysteresis across strips/fields and smoothed PAL ACC gain (zero rainbow snow
+             * AND zero strip-by-strip saturation pumping!). */
+            float burst_sat = 0.0f, coh_sat = 0.0f;
             if (u_amp_seg > 0.018f && seg_coh > 0.36f && uf_mag > 1e-5f) {
-                /* Smooth Auto-Color-Killer (ADV7280/RapidFIRE style): rolls saturation smoothly
-                 * to crisp B/W as burst coherence drops or FM click-rate rises (zero rainbow snow!) */
                 float amp_sat = (u_amp_seg - 0.014f) / 0.022f;
                 if (amp_sat > 1.0f) amp_sat = 1.0f; else if (amp_sat < 0.0f) amp_sat = 0.0f;
-                float coh_sat = (seg_coh - 0.36f) / 0.22f;
+                coh_sat = (seg_coh - 0.36f) / 0.22f;
                 if (coh_sat > 1.0f) coh_sat = 1.0f; else if (coh_sat < 0.0f) coh_sat = 0.0f;
-                float cr_sat  = (0.068f - d->click_rate) / 0.038f;
-                if (cr_sat > 1.0f) cr_sat = 1.0f; else if (cr_sat < 0.0f) cr_sat = 0.0f;
-                chroma_sat = amp_sat * coh_sat * cr_sat;
-                if (chroma_sat >= 0.08f) {
-                    seg_color_ok = 1;
-                    uf_unit_r = uf_r / uf_mag;
-                    uf_unit_i = uf_i / uf_mag;
-                    acc_mul = (u_amp_seg > 0.025f) ? (0.15f / u_amp_seg) : 1.0f;
-                    float max_acc = 1.15f + 0.90f * coh_sat;
-                    if (acc_mul < 0.85f) acc_mul = 0.85f;
-                    if (acc_mul > max_acc) acc_mul = max_acc;
-                    *io_color_ok = 1;
-                    if (u_amp_seg > *io_u_amp) *io_u_amp = u_amp_seg;
-                }
+                burst_sat = amp_sat * coh_sat;
+            }
+            float cr_sat = was_on ? ((0.095f - d->click_rate) / 0.050f)
+                                  : ((0.068f - d->click_rate) / 0.038f);
+            if (cr_sat > 1.0f) cr_sat = 1.0f; else if (cr_sat < 0.0f) cr_sat = 0.0f;
+            float ema = d->tbc_sat_ema;
+            ema = (burst_sat >= ema) ? burst_sat : ema + 0.25f * (burst_sat - ema);
+            d->tbc_sat_ema = ema;
+            if (!d->tbc_color_on) {
+                if (ema >= 0.14f && burst_sat >= 0.08f) d->tbc_color_on = 1;
+            } else if (ema < 0.06f) {
+                d->tbc_color_on = 0;
+            }
+            int ref_ok = (u_amp_seg > (was_on ? 0.010f : 0.014f) && seg_coh > (was_on ? 0.22f : 0.30f) &&
+                          uf_mag > 1e-5f) ? 1 : 0;
+            float sat_now = ema * cr_sat;
+            if (d->tbc_color_on && ref_ok && sat_now >= (was_on ? 0.05f : 0.08f)) {
+                seg_color_ok = 1;
+                chroma_sat = (sat_now > 1.0f) ? 1.0f : sat_now;
+                uf_unit_r = uf_r / uf_mag;
+                uf_unit_i = uf_i / uf_mag;
+                float acc_t = (u_amp_seg > 0.025f) ? (0.15f / u_amp_seg) : 1.0f;
+                float max_acc = 1.15f + 0.90f * coh_sat;
+                if (acc_t < 0.85f) acc_t = 0.85f;
+                if (acc_t > max_acc) acc_t = max_acc;
+                d->tbc_acc_ema = (d->tbc_acc_ema <= 0.0f) ? acc_t
+                                                          : d->tbc_acc_ema + 0.25f * (acc_t - d->tbc_acc_ema);
+                acc_mul = d->tbc_acc_ema;
+                *io_color_ok = 1;
+                if (u_amp_seg > *io_u_amp) *io_u_amp = u_amp_seg;
             }
         }
     }
@@ -3100,6 +3231,9 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
             if (b_err > 0.75f * frame_sync_h) continue;
         }
 
+        /* Lines before this segment's own V-sync belong to the previous field (and sit 0.5 line off
+         * under the 312/262 modulo): skip them whenever the same row recurs after the V-sync. */
+        if (seg->has_vs && m < seg->vs_orig && m + field_lines < n_lines) continue;
         int fl = (m - seg->vs_orig) % field_lines;
         if (fl < 0) fl += field_lines;
         int y = fl - first_active;
@@ -3138,6 +3272,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     if (seg_color_ok && fs < 12000000.0f && fs >= 9000000.0f) tbc_init_sinc12();
 
     d->pal_prev_valid = 0;
+    d->tbc_seg_color_ok = seg_color_ok;
     tbc_render_ctx_t rctx;
     rctx.d = d; rctx.bb = bb; rctx.count = count;
     rctx.sign = sign; rctx.is_pal = is_pal;
@@ -3180,6 +3315,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     rctx.slice_clr[0] = rctx.slice_clr[1] = rctx.slice_clr[2] = rctx.slice_clr[3] = 0u;
 
     int span_y = y_hi - y_lo;
+    CPROF_BEGIN(cp_rd);
     if (span_y > 0) {
         if (d->parfor && span_y >= 24) {
             d->parfor(span_y, tbc_render_slice, &rctx);
@@ -3187,6 +3323,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
             tbc_render_slice(0, span_y, 0, &rctx);
         }
     }
+    CPROF_END(cp_rd, 2);
     *io_color_lines += rctx.slice_clr[0] + rctx.slice_clr[1] + rctx.slice_clr[2] + rctx.slice_clr[3];
 }
 
@@ -3420,6 +3557,11 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
                 if (u_cup) {
                     u_out = neon_median3_u8(vld1q_u8(u_cup + x), vld1q_u8(u_cdn + x), vld1q_u8(u_cup + x - 1));
                     v_out = neon_median3_u8(vld1q_u8(v_cup + x), vld1q_u8(v_cdn + x), vld1q_u8(v_cup + x - 1));
+                } else if (use_tnr) {
+                    /* No clean row within +-4 (multi-row RF blip): hold previous field's chroma
+                     * at half saturation instead of painting a pure-grey horizontal stripe. */
+                    u_out = vrhaddq_u8(vld1q_u8(pu_prev + x), v_128u);
+                    v_out = vrhaddq_u8(vld1q_u8(pv_prev + x), v_128u);
                 } else {
                     u_out = v_128u;
                     v_out = v_128u;
@@ -3538,6 +3680,9 @@ static void tbc_pp_yuv_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
                 if (u_cup) {
                     uo = median3i(u_cup[x], u_cdn[x], u_cup[x - 1]);
                     vo = median3i(v_cup[x], v_cdn[x], v_cup[x - 1]);
+                } else if (use_tnr) {
+                    uo = ((int)pu_prev[x] + 128 + 1) >> 1;
+                    vo = ((int)pv_prev[x] + 128 + 1) >> 1;
                 } else { uo = 128; vo = 128; }
             } else {
                 int uc = uc0[x], ul = uc0[x - 1], ur = uc0[x + 1], uu = uu0[x], ud = ud0[x];
@@ -3645,6 +3790,10 @@ static void tbc_quality_postprocess(fm_cvbs_demod_t *d, int active_h)
 int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
 {
     if (!d || !bb || count < 32768u) return 0;
+    /* Whole-field failure codes 21..27 (the strip decoder uses 1..8), so the TBC perf line
+     * no longer repeats a stale strip error. */
+    d->tbc_last_err = 0;
+    d->tbc_last_err_val = 0;
 
     const float  fs      = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u);
     const double fs_d    = (double)fs;
@@ -3686,9 +3835,11 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (!got98 && acc >= t98) { p98 = (float)(b - 128); got98 = 1; break; }
     }
     float span = p98 - p2;
-    if (span < 18.0f) return 0;
+    if (span < 18.0f) { d->tbc_last_err = 21; d->tbc_last_err_val = (int)span; return 0; }
 
     const float sync_thr = p2 + 0.18f * span;
+    float span_gate = span;
+    if (d->tbc_frame_sync_h > 6.0f && 3.5f * d->tbc_frame_sync_h > span_gate) span_gate = 3.5f * d->tbc_frame_sync_h;
 
     /* 2. Fast stride-4 block boxcar sync separator (4x fewer iterations on Cortex-A55!) */
     const int box_n = (fs < 12000000.0f) ? 8 : 16;
@@ -3753,7 +3904,7 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         }
     }
     const int min_edges_req = (d->frames_completed >= 4u) ? 18 : 25;
-    if (n_edges < min_edges_req) return 0;
+    if (n_edges < min_edges_req) { d->tbc_last_err = 22; d->tbc_last_err_val = (int)n_edges; return 0; }
 
     /* 3. Discontinuity-proof segmented circular-phase PAL vs NTSC consensus
      * Once standard is solidly locked (frames_completed >= 4), test the locked standard FIRST
@@ -3807,7 +3958,7 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         }
     }
     const float min_best_R = (d->frames_completed >= 4u) ? 0.28f : 0.36f;
-    if (best_R < min_best_R) return 0;
+    if (best_R < min_best_R) { d->tbc_last_err = 23; d->tbc_last_err_val = (int)(best_R * 1000.0f); return 0; }
 
     const double L_nom     = is_pal ? L_pal_nom : L_ntsc_nom;
     const int field_lines  = is_pal ? 312 : 262;
@@ -3962,9 +4113,10 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                                                     best_m0, best_vlen, vs_thr4, dstep, is_pal);
             /* Parity-centered broad-pulse centroid puts even (0.0H) and odd (0.5H) fields at
              * exact 0.50-line rounding margin and exact +0.5 field-line interlaced offset! */
-            float vs_nom_cent = (meas_par == 0) ? (is_pal ? 3.80f : 5.00f)
-                              : (meas_par == 1) ? (is_pal ? 3.20f : 4.50f)
-                                                : (is_pal ? 3.50f : 4.50f);
+            /* PAL: row 0 = line 23/336 (BT.601). The old 3.80/3.20/3.50 put rows 0-1 on blanking lines 21-22 and cropped 309-310. */
+            float vs_nom_cent = (meas_par == 0) ? (is_pal ? 1.80f : 5.00f)
+                              : (meas_par == 1) ? (is_pal ? 1.20f : 4.50f)
+                                                : (is_pal ? 1.50f : 4.50f);
             float orig_f = best_vcent - vs_nom_cent;
             sg->vs_sum    = best_vsum;
             sg->vs_cent   = best_vcent;
@@ -4001,7 +4153,7 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         }
     }
 
-    if (n_vsegs == 0) return 0;
+    if (n_vsegs == 0) { d->tbc_last_err = 24; d->tbc_last_err_val = 0; return 0; }
 
     /* Anchor primary V-sync segment; if none had broad V-sync, fall back to longest segment's dark VBI */
     int primary_s = -1;
@@ -4023,7 +4175,7 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (d->frames_completed > 0u) {
             d->tbc_last_nsegs = n_vsegs;
             d->tbc_has_vsync  = 0;
-            return 0;
+            d->tbc_last_err = 25; d->tbc_last_err_val = n_vsegs; return 0;
         }
         int max_l = -1;
         for (int s = 0; s < n_vsegs; s++) {
@@ -4104,7 +4256,7 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (cov_cnt < (active_h >> 1)) {
             d->tbc_last_nsegs = n_vsegs;
             d->tbc_has_vsync  = 0;
-            return 0;
+            d->tbc_last_err = 26; d->tbc_last_err_val = (int)cov_cnt; return 0;
         }
     }
 
@@ -4129,7 +4281,7 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     float    prim_sh = span * 0.2857f, prim_blank = sync_thr + 0.5f * prim_sh;
 
     const int tbc_fly = (d->click_rate > 0.020f || best_R < 0.70f) ? 1 : 0;
-    tbc_render_segment_band(d, bb, count, sign, is_pal, span, sync_thr,
+    tbc_render_segment_band(d, bb, count, sign, is_pal, span_gate, sync_thr,
                             &segs[primary_s], segs[primary_s].duty,
                             0, active_h, 0, row_written,
                             &total_locked, &total_color_lines, &any_color_ok, &max_u_amp,
@@ -4137,14 +4289,14 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
 
     for (int s = 0; s < n_vsegs; s++) {
         if (s == primary_s || !segs[s].has_orig) continue;
-        tbc_render_segment_band(d, bb, count, sign, is_pal, span, sync_thr,
+        tbc_render_segment_band(d, bb, count, sign, is_pal, span_gate, sync_thr,
                                 &segs[s], segs[s].duty,
                                 0, active_h, 0, row_written,
                                 &total_locked, &total_color_lines, &any_color_ok, &max_u_amp,
                                 (float *)0, (float *)0, (double *)0, (double *)0, 12, (int *)0, 0);
     }
 
-    if (total_locked < 20u) return 0;
+    if (total_locked < 20u) { d->tbc_last_err = 27; d->tbc_last_err_val = (int)total_locked; return 0; }
 
     /* Fill 1..3-row narrow missing gaps using causal 2D median from [top, left, bottom/top-left];
      * leave >= 4-row gaps retaining crisp previous-field pixels from d->fb[]. */
@@ -4238,7 +4390,7 @@ int fm_cvbs_decode_field_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     d->tbc_vsync_off      = segs[last_ok].t0 + (double)segs[last_ok].vs_orig * segs[last_ok].L_exact;
     d->tbc_last_seg_lo    = tail_clean ? segs[last_ok].bound_lo : -1.0;
     d->tbc_sync_thr       = sync_thr;
-    d->tbc_span           = span;
+    d->tbc_span           = span_gate;
     d->tbc_frame_sync_h   = prim_sh;
     d->tbc_frame_blank    = prim_blank;
     d->tbc_best_R         = best_R;
@@ -4519,12 +4671,14 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
         if (best_vsum >= 1.35f && best_vpeak >= 0.58f && best_vlen >= 2 && best_vlen <= 6) {
             int meas_par = tbc_measure_vsync_parity(bb, count, sign, t_post0, L_exact, n_d,
                                                     best_m0, best_vlen, thr4, dstep, is_pal);
-            float vs_nom_cent = (meas_par == 0) ? (is_pal ? 3.80f : 5.00f)
-                              : (meas_par == 1) ? (is_pal ? 3.20f : 4.50f)
-                                                : (is_pal ? 3.50f : 4.50f);
+            /* PAL: row 0 = line 23/336 (BT.601). The old 3.80/3.20/3.50 put rows 0-1 on blanking lines 21-22 and cropped 309-310. */
+            float vs_nom_cent = (meas_par == 0) ? (is_pal ? 1.80f : 5.00f)
+                              : (meas_par == 1) ? (is_pal ? 1.20f : 4.50f)
+                                                : (is_pal ? 1.50f : 4.50f);
             float orig_f = best_vcent - vs_nom_cent;
             int vs_m = (orig_f >= 0.0f) ? (int)(orig_f + 0.5f) : (int)(orig_f - 0.5f);
             if (out_v_rel) *out_v_rel = t_post0 + (double)vs_m * L_exact;
+            s_last_pause_kind = CVBS_PAUSE_VSYNC;
             return 4; /* direct V-sync locked! */
         }
     }
@@ -4534,7 +4688,10 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
     {
         double rem0 = tbc_rem_sym(t_post0 - v_rel_in, L_exact);
         if (rem0 < 0.0) rem0 = -rem0;
-        if (rem0 < 24.0) {
+        /* 1.2 us (12 samples @ 10.24 MS/s): steps above this are outside the per-line lock
+         * window, so they must reach the H-step adoption below. The old fixed 24 samples left
+         * 17-24 sample camera frame-restart steps in a dead zone (12 fps instead of 50). */
+        if (rem0 < 1.2 * (double)us_to_s) {
             if (out_diag_err) *out_diag_err = 0;
             return 0;
         }
@@ -4550,6 +4707,7 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
         if (err < 0.0) err = -err;
         if (err < 0.025) {
             if (out_v_rel) *out_v_rel = t_post0 - (double)dl_i * L_exact;
+            s_last_pause_kind = CVBS_PAUSE_6MS;
             return 1;
         }
         double dr_f = (t_post0 - v_rel_in + pause_ring) / L_exact;
@@ -4558,6 +4716,7 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
         if (err_r < 0.0) err_r = -err_r;
         if (err_r < 0.020) {
             if (out_v_rel) *out_v_rel = t_post0 - (double)dr_i * L_exact;
+            s_last_pause_kind = CVBS_PAUSE_RING;
             return 1;
         }
         double d3_f = (t_post0 - v_rel_in + pause_3ms) / L_exact;
@@ -4566,9 +4725,16 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
         if (err_3 < 0.0) err_3 = -err_3;
         if (err_3 < 0.020) {
             if (out_v_rel) *out_v_rel = t_post0 - (double)d3_i * L_exact;
+            s_last_pause_kind = CVBS_PAUSE_3MS;
             return 1;
         }
         if (out_diag_err) *out_diag_err = (int)(err * L_exact + 0.5);
+        /* No pause model matched, but a verified post-step H grid exists (>= 24 samples off):
+         * keep the predicted vertical position and adopt the new H phase. Returning 0 here
+         * (err=7) forced a whole-field re-acquire that lost 2-3 fields and published a torn
+         * frame; the worker now re-anchors strip 0 on this and decodes the same field. */
+        if (out_v_rel) *out_v_rel = v_rel_in + tbc_rem_sym(t_post0 - v_rel_in, L_exact);
+        return 5;
     }
     return 0;
 }
@@ -4624,6 +4790,9 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     }
     if (click_chk > 0u) {
         float cr = (float)click_hits / (float)click_chk;
+        /* Rate-limited rise: one RF blip must not zero the color of a full 60-row strip;
+         * sustained snow still kills color within ~5 strips. */
+        if (cr > d->click_rate + 0.06f) cr = d->click_rate + 0.06f;
         d->click_rate = 0.78f * d->click_rate + 0.22f * cr;
     }
     uint32_t t2 = (h_total * 2u) / 100u, t98 = (h_total * 98u) / 100u, acc = 0u;
@@ -4642,10 +4811,11 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     float eff_sl_span = (sl_span > est_span_sh * 0.75f) ? sl_span : (est_span_sh * 0.75f);
     float span = 0.85f * d->tbc_span + 0.15f * eff_sl_span;
     /* Sync tip = blank - sync_h, span = 3.5*sync_h => sync_tip + 0.18*span == blank - 0.37*sync_h */
+    const int meas_ok = (d->tbc_frame_sync_h > 6.0f && d->click_rate < 0.015f);
     float sh_thr = (d->tbc_frame_sync_h > 6.0f)
                        ? (d->tbc_frame_blank - 0.37f * d->tbc_frame_sync_h)
                        : (p2 + 0.18f * span);
-    float sync_thr = 0.85f * d->tbc_sync_thr + 0.15f * sh_thr;
+    float sync_thr = meas_ok ? (p2 + 0.18f * span) : (0.85f * d->tbc_sync_thr + 0.15f * sh_thr);
 
     double v_rel = *io_vsync_rel;
     tbc_seg_t seg;
@@ -4672,12 +4842,16 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             return 0;
         }
 
-        const float vs_thr_s = (d->tbc_frame_sync_h > 6.0f)
-                                   ? (d->tbc_frame_blank - 0.48f * d->tbc_frame_sync_h)
-                                   : (sync_thr - 0.04f * span);
-        const int32_t thr4 = (int32_t)(vs_thr_s * 4.0f);
         const int dstep = (fs < 12000000.0f) ? 8 : 16;
         float vduty[28];
+        float best_vsum = 0.0f, best_vcent = 0.0f, best_vpeak = 0.0f;
+        int best_vlen = 0, best_m0 = -1;
+        int32_t thr4 = 0;
+        for (int vpass = 0; vpass < 2; vpass++) {
+        const float vs_thr_s = (d->tbc_frame_sync_h > 6.0f)
+                                   ? (((vpass == 0) ? d->tbc_frame_blank : (p2 + d->tbc_frame_sync_h)) - 0.48f * d->tbc_frame_sync_h)
+                                   : (sync_thr - 0.04f * span);
+        thr4 = (int32_t)(vs_thr_s * 4.0f);
         for (int m = 0; m < n_vscan; m++) {
             int p0 = (int)(scan_t0 + (double)m * L_exact + 0.5);
             int low_cnt = 0, tot_cnt = 0;
@@ -4689,8 +4863,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             }
             vduty[m] = (tot_cnt > 0) ? ((float)low_cnt / (float)tot_cnt) : 0.0f;
         }
-        float best_vsum = 0.0f, best_vcent = 0.0f, best_vpeak = 0.0f;
-        int best_vlen = 0, best_m0 = -1;
+        best_vsum = 0.0f; best_vcent = 0.0f; best_vpeak = 0.0f; best_vlen = 0; best_m0 = -1;
         for (int m = 0; m < n_vscan; m++) {
             if (vduty[m] > 0.30f) {
                 float vsum = 0.0f, wsum = 0.0f, vpk = 0.0f;
@@ -4717,6 +4890,9 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                 m = j;
             }
         }
+        if (!(best_vsum < 1.25f || best_vpeak < 0.55f || best_vlen < 2 || best_vlen > 6)) break;
+        if (d->tbc_frame_sync_h <= 6.0f) break;
+        }
         int vs_m = pre_l;
         int vs_flywheel = 0;
         int meas_par = -1;
@@ -4734,9 +4910,12 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                 d->tbc_last_err_val = diag_err;
                 return 0;
             }
-            /* RapidFIRE weak-signal V-sync flywheel: if already crystal-locked and NO pause jump
-             * occurred, coast V-sync at predicted pre_l (validated by active H-sync lock below!). */
-            if (d->frames_completed >= 4u) {
+            /* RapidFIRE weak-signal V-sync flywheel: ONLY coast blindly without broad V-sync
+             * when the signal is genuinely noisy/fringe (click_rate >= 0.015f or weak R < 0.72f).
+             * On clean strong video, missing broad V-sync in [-9..+14] means vertical phase shifted:
+             * return err=3 immediately so daemon snaps back via full-field TBC (zero shifted VBI bars!). */
+            if (d->frames_completed >= 4u &&
+                (d->click_rate >= 0.015f || d->tbc_best_R < 0.72f)) {
                 vs_m = pre_l;
                 vs_flywheel = 1;
             } else {
@@ -4747,9 +4926,10 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         } else {
             meas_par = tbc_measure_vsync_parity(bb, count, sign, scan_t0, L_exact, n_vscan,
                                                 best_m0, best_vlen, thr4, dstep, is_pal);
-            float vs_nom_cent = (meas_par == 0) ? (is_pal ? 3.80f : 5.00f)
-                              : (meas_par == 1) ? (is_pal ? 3.20f : 4.50f)
-                                                : (is_pal ? 3.50f : 4.50f);
+            /* PAL: row 0 = line 23/336 (BT.601). The old 3.80/3.20/3.50 put rows 0-1 on blanking lines 21-22 and cropped 309-310. */
+            float vs_nom_cent = (meas_par == 0) ? (is_pal ? 1.80f : 5.00f)
+                              : (meas_par == 1) ? (is_pal ? 1.20f : 4.50f)
+                                                : (is_pal ? 1.50f : 4.50f);
             float orig_f = best_vcent - vs_nom_cent;
             vs_m = (orig_f >= 0.0f) ? (int)(orig_f + 0.5f) : (int)(orig_f - 0.5f);
             /* Tight +-4 line vertical tolerance: guarantees rock-solid vertical lock on every field! */
@@ -4799,7 +4979,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         ren_y1      = last_y + 1;
         y_min_valid = 0;
         pp_y0       = 0;
-        pp_y1       = (strip_y1 + 1 <= ren_y1) ? (strip_y1 + 1) : ren_y1;
+        pp_y1       = (strip_y1 <= ren_y1) ? strip_y1 : ren_y1; /* row strip_y1 belongs to strip 1 (one TNR pass) */
         pp_lo       = 0;
         pp_hi       = ren_y1;
         need_active = (strip_y1 <= n_l) ? strip_y1 : n_l;
@@ -4821,6 +5001,52 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             return 0;
         }
 
+        /* Active-video VBI intrusion guard: a broad V-sync pulse (>= 4 consecutive 0.5H windows
+         * deep below -20 IRE) MUST NEVER appear inside active strips 1..3! If detected, first try
+         * zero-jitter pause tracking (Anchor A); otherwise abort with err=8 (0 pixels touched) so
+         * a 21-line black VBI bar can NEVER be painted across the middle of the picture! */
+        {
+            const int half_L = (int)(0.5 * L_exact + 0.5);
+            const int vbi_lo = (int)(seg_t0 + 0.5);
+            const int vbi_lines = is_last ? (n_l > 1 ? n_l - 1 : 0) : n_l;
+            int vbi_hi = (int)(seg_t0 + (double)vbi_lines * L_exact + 0.5);
+            if (vbi_hi > (int)count) vbi_hi = (int)count;
+            if (half_L >= 64 && vbi_lo >= 0 && vbi_hi - vbi_lo >= half_L * 4) {
+                const int dstep_v = (fs < 12000000.0f) ? 8 : 16;
+                const float vs_thr_a = (d->tbc_frame_sync_h > 6.0f)
+                                           ? (((d->tbc_frame_blank < p2 + d->tbc_frame_sync_h) ? d->tbc_frame_blank : (p2 + d->tbc_frame_sync_h)) - 0.50f * d->tbc_frame_sync_h)
+                                           : (sync_thr - 0.04f * span);
+                const int32_t vthr4 = (int32_t)(vs_thr_a * 4.0f);
+                int vrun = 0, vbi_hit = 0;
+                for (int p0 = vbi_lo; p0 + half_L <= vbi_hi; p0 += half_L) {
+                    int lo = 0, tot = 0;
+                    for (int k = 0; k + 4 < half_L; k += dstep_v) {
+                        int p = p0 + k;
+                        int32_t v4 = ((int)bb[p] + (int)bb[p + 1] + (int)bb[p + 2] + (int)bb[p + 3]) * sign;
+                        if (v4 < vthr4) lo++;
+                        tot++;
+                    }
+                    if (tot > 0 && lo * 2 > tot) {
+                        if (++vrun >= 4) { vbi_hit = 1; break; }
+                    } else {
+                        vrun = 0;
+                    }
+                }
+                if (vbi_hit) {
+                    double v_post = 0.0;
+                    int diag_err = 0;
+                    if (tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
+                                              v_rel, 16, &v_post, &diag_err)) {
+                        *io_vsync_rel = v_post;
+                        return 2;
+                    }
+                    d->tbc_last_err = 8;
+                    d->tbc_last_err_val = strip_idx;
+                    return 0;
+                }
+            }
+        }
+
         seg_start_y = start_y;
         seg.t0      = seg_t0;
         seg.n_lines = n_l;
@@ -4830,7 +5056,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         ren_y1      = last_y + 1;
         y_min_valid = start_y;
         pp_y0       = strip_y0;
-        pp_y1       = is_last ? ren_y1 : ((strip_y1 + 1 <= ren_y1) ? (strip_y1 + 1) : ren_y1);
+        pp_y1       = is_last ? ren_y1 : ((strip_y1 <= ren_y1) ? strip_y1 : ren_y1);
         pp_lo       = start_y;
         pp_hi       = ren_y1;
         need_active = (strip_y1 - strip_y0 <= n_l) ? (strip_y1 - strip_y0) : n_l;
@@ -4953,7 +5179,9 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                     for (int gy = gap_s; gy < y; gy++) tbc_unpack_row_argb_to_yuv(&d->fb[gy * CVBS_OUT_W], gy);
                 }
             }
+            CPROF_BEGIN(cp_pp);
             tbc_quality_postprocess_band(d, active_h, pp_y0, pp_y1, pp_lo, pp_hi);
+            CPROF_END(cp_pp, 3);
         } else {
             int y = pp_y0;
             while (y < pp_y1) {
@@ -4975,6 +5203,63 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                                 dst_row[x] = median3_argb(pt, pl, p3);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Record which active rows of THIS field were rendered (row_ok), plus blanking-line guard:
+     * a run of >= 3 solid-black rows where the previous field was bright is concealed instead
+     * (adapted from HaloG3N). */
+    {
+        if (strip_idx == 0) {
+            for (int y = 0; y < CVBS_OUT_H_MAX; y++) d->row_ok[y] = 0u;
+            d->strip0_seen = 1;
+        }
+        int m0 = (strip_idx == 0) ? 0 : strip_y0;
+        int m1 = is_last ? active_h : strip_y1;
+        if (tail_break >= 0) {
+            int ce = seg_start_y + tail_break;
+            if (ce < m1) m1 = ce;
+        }
+        int y = m0;
+        while (y < m1) {
+            if (row_written[y]) { d->row_ok[y] = 1u; y++; continue; }
+            int gs = y;
+            while (y < m1 && !row_written[y]) y++;
+            uint8_t okv = ((y - gs) <= 3 && (gs > m0 || y < m1)) ? 1u : 0u;
+            for (int g = gs; g < y; g++) d->row_ok[g] = okv;
+        }
+        if (s_cc_owner == d && s_cc_valid && s_cc_h == active_h && m1 > m0) {
+            uint8_t blk[CVBS_OUT_H_MAX];
+            int n_blk = 0, n_ok = 0;
+            for (int r = m0; r < m1; r++) {
+                blk[r] = 0u;
+                if (!d->row_ok[r]) continue;
+                n_ok++;
+                const uint32_t *cr = &d->fb[r * CVBS_OUT_W];
+                const uint32_t *pr = &s_cc_prev[r * CVBS_OUT_W];
+                uint32_t cs = 0u, cmax = 0u, ps = 0u;
+                for (int x = 8; x < CVBS_OUT_W - 8; x += 4) {
+                    uint32_t g = (cr[x] >> 8) & 0xffu;
+                    cs += g;
+                    if (g > cmax) cmax = g;
+                    ps += (pr[x] >> 8) & 0xffu;
+                }
+                /* 156 samples: current mean < 10 and max < 40, last shown mean > 48 */
+                if (cs < 1560u && cmax < 40u && ps > 7488u && s_cc_age[r] < 3u) { blk[r] = 1u; n_blk++; }
+            }
+            /* Most of the strip black = real scene change (lens covered, flash test): keep it */
+            if (n_blk > 0 && n_blk * 2 <= n_ok) {
+                int r = m0;
+                while (r < m1) {
+                    if (!blk[r]) { r++; continue; }
+                    int rs = r;
+                    while (r < m1 && blk[r]) r++;
+                    if (r - rs >= 3) {
+                        for (int k = rs; k < r; k++) d->row_ok[k] = 0u;
+                        d->cc_black += (uint32_t)(r - rs);
                     }
                 }
             }
@@ -5024,6 +5309,201 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     }
     *io_vsync_rel = new_v_rel;
     return 1;
+}
+
+/* ---- Strip-path motion-compensated gap concealment (adapted from HaloG3N) ---- */
+
+int fm_cvbs_rows_ok(const fm_cvbs_demod_t *d)
+{
+    if (!d || d->out_h <= 0 || d->out_h > CVBS_OUT_H_MAX) return 0;
+    int n = 0;
+    for (int y = 0; y < d->out_h; y++) n += d->row_ok[y] ? 1 : 0;
+    return n;
+}
+
+int fm_cvbs_rows_ok_prefix(const fm_cvbs_demod_t *d)
+{
+    if (!d || d->out_h <= 0 || d->out_h > CVBS_OUT_H_MAX) return 0;
+    for (int y = 0; y < d->out_h; y++) {
+        if (!d->row_ok[y]) return y;
+    }
+    return d->out_h;
+}
+
+void fm_cvbs_field_finish(fm_cvbs_demod_t *d)
+{
+    if (!d) return;
+    if (!d->strip0_seen && d->field_parity_valid && d->interlaced_score >= 2) d->field_parity ^= 1;
+}
+
+void fm_cvbs_conceal_note_shown(fm_cvbs_demod_t *d)
+{
+    if (!d || d->out_h <= 0 || d->out_h > CVBS_OUT_H_MAX) return;
+    const uint64_t *__restrict__ src64 = (const uint64_t *)d->fb;
+    uint64_t       *__restrict__ dst64 = (uint64_t *)s_cc_prev;
+    int n64 = (d->out_h * CVBS_OUT_W) >> 1;
+    for (int i = 0; i < n64; i++) dst64[i] = src64[i];
+    if (s_cc_owner != d || s_cc_h != d->out_h) {
+        for (int y = 0; y < CVBS_OUT_H_MAX; y++) s_cc_age[y] = 0u;
+    }
+    s_cc_owner = d;
+    s_cc_h     = d->out_h;
+    s_cc_valid = 1;
+}
+
+void fm_cvbs_field_end(fm_cvbs_demod_t *d, int presented)
+{
+    if (!d) return;
+    if (presented) {
+        fm_cvbs_conceal_note_shown(d);
+        deint_snapshot_field_end(d);
+    }
+    d->strip0_seen = 0;
+    for (int y = 0; y < CVBS_OUT_H_MAX; y++) d->row_ok[y] = 0u;
+}
+
+static inline uint32_t cc_row_g(const uint32_t *r)
+{
+    uint32_t s = 0u;
+    for (int x = 8; x < CVBS_OUT_W - 8; x += 4) s += (r[x] >> 8) & 0xffu;
+    return s;
+}
+
+static inline uint32_t cc_avg_px(uint32_t a, uint32_t b)
+{
+    return (a | b) - (((a ^ b) & 0xfefefefeu) >> 1);
+}
+
+int fm_cvbs_conceal_field(fm_cvbs_demod_t *d)
+{
+    if (!d) return 0;
+    const int h = d->out_h;
+    const int W = CVBS_OUT_W;
+    if (h <= 0 || h > CVBS_OUT_H_MAX) return 0;
+    int n_bad = 0;
+    for (int y = 0; y < h; y++) n_bad += d->row_ok[y] ? 0 : 1;
+    if (n_bad == 0) {
+        for (int y = 0; y < h; y++) s_cc_age[y] = 0u;
+        return 0;
+    }
+    if (!(s_cc_owner == d && s_cc_valid && s_cc_h == h)) {
+        d->cc_fields++;
+        d->cc_rows += (uint32_t)n_bad;
+        return n_bad;
+    }
+    const uint32_t *prev = s_cc_prev;
+    const int n_ok = h - n_bad;
+
+    int dy2 = 0, dx = 0;
+    if (n_ok >= 24) {
+        static uint32_t rc[CVBS_OUT_H_MAX], rp[CVBS_OUT_H_MAX];
+        for (int y = 0; y < h; y++) {
+            rc[y] = d->row_ok[y] ? cc_row_g(&d->fb[y * W]) : 0u;
+            rp[y] = cc_row_g(&prev[y * W]);
+        }
+        uint32_t sads[65];
+        int nsad = 0;
+        uint32_t best = 0xffffffffu;
+        for (int c = -32; c <= 32; c++) {
+            uint64_t sad = 0u;
+            int n = 0;
+            for (int y = 0; y < h; y++) {
+                if (!d->row_ok[y]) continue;
+                int k2 = 2 * y - c;
+                if (k2 < 0 || k2 > 2 * (h - 1)) continue;
+                int k = k2 >> 1;
+                uint32_t pv = (k2 & 1) ? ((rp[k] + rp[k + 1] + 1u) >> 1) : rp[k];
+                uint32_t cv = rc[y];
+                sad += (cv > pv) ? (cv - pv) : (pv - cv);
+                n++;
+            }
+            uint32_t v = (n >= 16) ? (uint32_t)(sad / (uint64_t)n) : 0xffffffffu;
+            sads[nsad++] = v;
+            if (v < best) { best = v; dy2 = c; }
+        }
+        uint32_t srt[65];
+        for (int i = 0; i < nsad; i++) srt[i] = sads[i];
+        for (int i = 1; i < nsad; i++) {
+            uint32_t v = srt[i];
+            int j = i - 1;
+            while (j >= 0 && srt[j] > v) { srt[j + 1] = srt[j]; j--; }
+            srt[j + 1] = v;
+        }
+        uint32_t med = srt[nsad / 2];
+        if (best == 0xffffffffu || med == 0xffffffffu || (uint64_t)best * 100u > (uint64_t)med * 85u) dy2 = 0;
+
+        static uint32_t cc[CVBS_OUT_W], cp[CVBS_OUT_W];
+        for (int x = 0; x < W; x++) { cc[x] = 0u; cp[x] = 0u; }
+        int used = 0;
+        for (int y = 0; y < h; y += 2) {
+            if (!d->row_ok[y]) continue;
+            int k2 = 2 * y - dy2;
+            if (k2 < 0 || k2 > 2 * (h - 1)) continue;
+            const uint32_t *cr = &d->fb[y * W];
+            const uint32_t *pr = &prev[(k2 >> 1) * W];
+            for (int x = 0; x < W; x++) {
+                cc[x] += (cr[x] >> 8) & 0xffu;
+                cp[x] += (pr[x] >> 8) & 0xffu;
+            }
+            used++;
+        }
+        if (used >= 8) {
+            uint64_t bestx = ~0ULL, s0 = 0ULL;
+            uint64_t sx[65];
+            for (int c = -32; c <= 32; c++) {
+                uint64_t sad = 0u;
+                for (int x = 40; x < W - 40; x++) {
+                    uint32_t a = cc[x], b = cp[x - c];
+                    sad += (a > b) ? (a - b) : (b - a);
+                }
+                sx[c + 32] = sad;
+                if (sad < bestx) { bestx = sad; dx = c; }
+                if (c == 0) s0 = sad;
+            }
+            uint64_t srx[65];
+            for (int i = 0; i < 65; i++) srx[i] = sx[i];
+            for (int i = 1; i < 65; i++) {
+                uint64_t v = srx[i];
+                int j = i - 1;
+                while (j >= 0 && srx[j] > v) { srx[j + 1] = srx[j]; j--; }
+                srx[j + 1] = v;
+            }
+            if (bestx * 100u > srx[32] * 85u || bestx * 100u > s0 * 97u) dx = 0;
+        } else {
+            dx = 0;
+        }
+    }
+
+    uint8_t was_ok[CVBS_OUT_H_MAX];
+    for (int y = 0; y < h; y++) was_ok[y] = d->row_ok[y];
+    for (int y = 0; y < h; y++) {
+        if (was_ok[y]) { s_cc_age[y] = 0u; continue; }
+        if (s_cc_age[y] < 255u) s_cc_age[y]++;
+        int k2 = 2 * y - dy2;
+        if (k2 < 0) k2 = 0;
+        if (k2 > 2 * (h - 1)) k2 = 2 * (h - 1);
+        const int k = k2 >> 1;
+        const uint32_t *a = &prev[k * W];
+        const uint32_t *b = &prev[((k + 1 < h) ? k + 1 : k) * W];
+        uint32_t *dst = &d->fb[y * W];
+        const int odd = k2 & 1;
+        for (int x = 0; x < W; x++) {
+            int sx = x - dx;
+            if (sx < 0) sx = 0;
+            if (sx > W - 1) sx = W - 1;
+            dst[x] = odd ? cc_avg_px(a[sx], b[sx]) : a[sx];
+        }
+        const uint32_t *nb = (y > 0 && was_ok[y - 1]) ? &d->fb[(y - 1) * W]
+                           : ((y + 1 < h && was_ok[y + 1]) ? &d->fb[(y + 1) * W] : (const uint32_t *)0);
+        if (nb) {
+            for (int x = 0; x < W; x++) dst[x] = cc_avg_px(dst[x], cc_avg_px(dst[x], nb[x]));
+        }
+    }
+    d->cc_dx  = dx;
+    d->cc_dy2 = dy2;
+    d->cc_fields++;
+    d->cc_rows += (uint32_t)n_bad;
+    return n_bad;
 }
 
 int fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
@@ -5103,17 +5583,22 @@ static void blit_pack_row_aspect(const uint32_t *__restrict__ src, uint32_t *__r
         const int x0     = (CVBS_OUT_W - draw_w) / 2;
         for (int x = 0; x < x0; x++) dst[x] = 0xff000000u;
         uint32_t *__restrict__ mid = dst + x0;
+        /* 640 -> 480: sample at the 480-px centres 4k+1/6, 4k+3/2, 4k+17/6 (linear taps 5:1, 1:1, 1:5)
+         * instead of dropping every 4th column (uneven 0/-1/3/-2/3 px steps, aliasing). */
 #if CVBS_HAS_NEON
+        const uint8x8_t v_43 = vdup_n_u8(43), v_128 = vdup_n_u8(128), v_213 = vdup_n_u8(213);
         for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 16, dx += 12) {
             uint32x4x4_t a = vld4q_u32(src + sx);
-            uint32x4x3_t o = {{ a.val[0], a.val[1], a.val[2] }};
+            uint32x4x3_t o = {{ neon_blend_u32x4(a.val[0], a.val[1], v_213, v_43),
+                                neon_blend_u32x4(a.val[1], a.val[2], v_128, v_128),
+                                neon_blend_u32x4(a.val[2], a.val[3], v_43, v_213) }};
             vst3q_u32(mid + dx, o);
         }
 #else
         for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 4, dx += 3) {
-            mid[dx + 0] = src[sx + 0];
-            mid[dx + 1] = src[sx + 1];
-            mid[dx + 2] = src[sx + 2];
+            mid[dx + 0] = blend_argb_q8(src[sx + 0], src[sx + 1], 43u);
+            mid[dx + 1] = blend_argb_q8(src[sx + 1], src[sx + 2], 128u);
+            mid[dx + 2] = blend_argb_q8(src[sx + 2], src[sx + 3], 213u);
         }
 #endif
         for (int x = x0 + draw_w; x < CVBS_OUT_W; x++) dst[x] = 0xff000000u;
@@ -5152,21 +5637,26 @@ static void blit_blend_rows_aspect(const uint32_t *__restrict__ s0, const uint32
 #if CVBS_HAS_NEON
         uint8x8_t v_f  = vdup_n_u8((uint8_t)frac);
         uint8x8_t v_ia = vdup_n_u8((uint8_t)(256u - frac));
+        const uint8x8_t v_43 = vdup_n_u8(43), v_128 = vdup_n_u8(128), v_213 = vdup_n_u8(213);
         for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 16, dx += 12) {
             uint32x4x4_t a = vld4q_u32(s0 + sx);
             uint32x4x4_t b = vld4q_u32(s1 + sx);
-            uint32x4x3_t o = {{
-                neon_blend_u32x4(a.val[0], b.val[0], v_ia, v_f),
-                neon_blend_u32x4(a.val[1], b.val[1], v_ia, v_f),
-                neon_blend_u32x4(a.val[2], b.val[2], v_ia, v_f)
-            }};
+            uint32x4_t c0 = neon_blend_u32x4(a.val[0], b.val[0], v_ia, v_f);
+            uint32x4_t c1 = neon_blend_u32x4(a.val[1], b.val[1], v_ia, v_f);
+            uint32x4_t c2 = neon_blend_u32x4(a.val[2], b.val[2], v_ia, v_f);
+            uint32x4_t c3 = neon_blend_u32x4(a.val[3], b.val[3], v_ia, v_f);
+            uint32x4x3_t o = {{ neon_blend_u32x4(c0, c1, v_213, v_43),
+                                neon_blend_u32x4(c1, c2, v_128, v_128),
+                                neon_blend_u32x4(c2, c3, v_43, v_213) }};
             vst3q_u32(mid + dx, o);
         }
 #else
         for (int sx = 0, dx = 0; sx < CVBS_OUT_W; sx += 4, dx += 3) {
-            mid[dx + 0] = blend_argb_q8(s0[sx + 0], s1[sx + 0], frac);
-            mid[dx + 1] = blend_argb_q8(s0[sx + 1], s1[sx + 1], frac);
-            mid[dx + 2] = blend_argb_q8(s0[sx + 2], s1[sx + 2], frac);
+            uint32_t c0 = blend_argb_q8(s0[sx + 0], s1[sx + 0], frac), c1 = blend_argb_q8(s0[sx + 1], s1[sx + 1], frac);
+            uint32_t c2 = blend_argb_q8(s0[sx + 2], s1[sx + 2], frac), c3 = blend_argb_q8(s0[sx + 3], s1[sx + 3], frac);
+            mid[dx + 0] = blend_argb_q8(c0, c1, 43u);
+            mid[dx + 1] = blend_argb_q8(c1, c2, 128u);
+            mid[dx + 2] = blend_argb_q8(c2, c3, 213u);
         }
 #endif
         for (int x = x0 + draw_w; x < CVBS_OUT_W; x++) dst[x] = 0xff000000u;
@@ -5608,6 +6098,158 @@ static void blit_640x360_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
     }
 }
 
+/* Pick the opposite/same-parity history fields (WEAVE / ADAPTIVE) for the current field. */
+static void blit_ctx_history(const fm_cvbs_demod_t *d, blit_ctx_t *b)
+{
+    b->prev_fb  = (const uint32_t *)0;
+    b->prev2_fb = (const uint32_t *)0;
+    b->prev3_fb = (const uint32_t *)0;
+    if (b->deint_mode >= (int)CVBS_DEINT_WEAVE && s_deint_owner == d) {
+        int h0 = s_deint_head;
+        int h1 = (h0 + 2) % 3; /* 2 fields ago (same parity as cur) */
+        int h2 = (h0 + 1) % 3; /* 3 fields ago (same parity as prev) */
+        if (s_deint_valid[h0] && s_deint_h[h0] == b->src_h &&
+            s_deint_parity[h0] != b->cur_parity) {
+            b->prev_fb = s_deint_fb[h0];
+            if (s_deint_valid[h1] && s_deint_h[h1] == b->src_h &&
+                s_deint_parity[h1] == b->cur_parity) {
+                b->prev2_fb = s_deint_fb[h1];
+                if (s_deint_valid[h2] && s_deint_h[h2] == b->src_h &&
+                    s_deint_parity[h2] != b->cur_parity) {
+                    b->prev3_fb = s_deint_fb[h2];
+                }
+            }
+        }
+    }
+}
+
+static void blit_ctx_init(const fm_cvbs_demod_t *d, blit_ctx_t *b)
+{
+    b->d             = d;
+    b->dst_argb      = (uint32_t *)0;
+    b->dst_stride_px = CVBS_OUT_W;
+    b->aspect_16_9   = 1;
+    b->src_h         = d->out_h > 0 ? d->out_h : 240;
+    b->use_bilinear  = (d->video_mode != CVBS_VMODE_RAW_CLR) ? 1 : 0;
+    b->y_base        = 0;
+    b->deint_mode    = (int)d->deinterlace_mode;
+    b->cur_parity    = d->field_parity & 1;
+    b->interlaced    = (d->interlaced_score >= 2) ? 1 : 0;
+    blit_ctx_history(d, b);
+}
+
+static inline int blit_ctx_full_frame(const blit_ctx_t *c)
+{
+    return (c->deint_mode == CVBS_DEINT_ELA) ||
+           (c->deint_mode == CVBS_DEINT_ADAPTIVE) ||
+           (c->interlaced && c->deint_mode == CVBS_DEINT_WEAVE && c->prev_fb != (const uint32_t *)0);
+}
+
+static inline void native_copy_row(uint32_t *__restrict__ dst, const uint32_t *__restrict__ src)
+{
+    uint64_t *d64 = (uint64_t *)dst;
+    const uint64_t *s64 = (const uint64_t *)src;
+    for (int i = 0; i < CVBS_OUT_W / 2; i++) d64[i] = s64[i];
+}
+
+void fm_cvbs_native_geometry(const fm_cvbs_demod_t *d, int *out_rows, int *out_frame_h,
+                             unsigned *out_fmt)
+{
+    blit_ctx_t b;
+    blit_ctx_init(d, &b);
+    unsigned fmt = (d->video_mode == CVBS_VMODE_RAW_CLR) ? FM_NATIVE_NEAREST : 0u;
+    int rows;
+    if (blit_ctx_full_frame(&b)) {
+        rows = b.src_h * 2;
+    } else {
+        rows = b.src_h;
+        fmt |= FM_NATIVE_FIELD;
+        if (b.interlaced && b.cur_parity) fmt |= FM_NATIVE_PARITY;
+    }
+    if (out_rows) *out_rows = rows;
+    if (out_frame_h) *out_frame_h = b.src_h * 2;
+    if (out_fmt) *out_fmt = fmt;
+}
+
+int fm_cvbs_native_rows_ready(const fm_cvbs_demod_t *d, int field_rows_done)
+{
+    blit_ctx_t b;
+    blit_ctx_init(d, &b);
+    if (field_rows_done >= b.src_h) return blit_ctx_full_frame(&b) ? b.src_h * 2 : b.src_h;
+    if (field_rows_done <= 0) return 0;
+    if (!blit_ctx_full_frame(&b)) return field_rows_done;
+    int r = 2 * field_rows_done - 1;
+    return (r > 0) ? r : 0;
+}
+
+static void native_rows_slice(int rel_y0, int rel_y1, int slice_id, void *vctx)
+{
+    (void)slice_id;
+    const blit_ctx_t *c = (const blit_ctx_t *)vctx;
+    const fm_cvbs_demod_t *d = c->d;
+    const int src_h = c->src_h;
+    const int y0 = c->y_base + rel_y0;
+    const int y1 = c->y_base + rel_y1;
+
+    if (!blit_ctx_full_frame(c)) {
+        for (int y = y0; y < y1; y++)
+            native_copy_row(&c->dst_argb[y * c->dst_stride_px], &d->fb[y * CVBS_OUT_W]);
+        return;
+    }
+    const int dmode    = c->deint_mode;
+    const int is_il    = c->interlaced;
+    const int cur_p    = (!is_il) ? 0 : (c->cur_parity & 1);
+    const int do_weave = (is_il && dmode == CVBS_DEINT_WEAVE && c->prev_fb != (const uint32_t *)0) ? 1 : 0;
+    const int do_adapt = (is_il && dmode == CVBS_DEINT_ADAPTIVE && c->prev_fb != (const uint32_t *)0) ? 1 : 0;
+    for (int fy = y0; fy < y1; fy++) {
+        uint32_t *__restrict__ dst = &c->dst_argb[fy * c->dst_stride_px];
+        if ((fy & 1) == cur_p) {
+            native_copy_row(dst, &d->fb[(fy >> 1) * CVBS_OUT_W]);
+        } else if (do_weave) {
+            native_copy_row(dst, &c->prev_fb[(fy >> 1) * CVBS_OUT_W]);
+        } else {
+            int up_i, dn_i;
+            if (cur_p == 0) {
+                up_i = fy >> 1;
+                dn_i = (up_i + 1 < src_h) ? (up_i + 1) : up_i;
+            } else {
+                dn_i = fy >> 1;
+                up_i = (dn_i > 0) ? (dn_i - 1) : 0;
+            }
+            if (do_adapt) {
+                deint_adaptive_row(&d->fb[up_i * CVBS_OUT_W], &d->fb[dn_i * CVBS_OUT_W],
+                                   &c->prev_fb[(fy >> 1) * CVBS_OUT_W],
+                                   c->prev2_fb ? &c->prev2_fb[up_i * CVBS_OUT_W] : (const uint32_t *)0,
+                                   c->prev2_fb ? &c->prev2_fb[dn_i * CVBS_OUT_W] : (const uint32_t *)0,
+                                   c->prev3_fb ? &c->prev3_fb[(fy >> 1) * CVBS_OUT_W] : (const uint32_t *)0,
+                                   dst);
+            } else {
+                deint_ela_row(&d->fb[up_i * CVBS_OUT_W], &d->fb[dn_i * CVBS_OUT_W], dst);
+            }
+        }
+    }
+}
+
+void fm_cvbs_render_native_rows(const fm_cvbs_demod_t *d, uint32_t *dst, int dst_stride_px,
+                                int r0, int r1)
+{
+    blit_ctx_t b;
+    blit_ctx_init(d, &b);
+    int rows = blit_ctx_full_frame(&b) ? b.src_h * 2 : b.src_h;
+    if (r0 < 0) r0 = 0;
+    if (r1 > rows) r1 = rows;
+    if (r1 <= r0) return;
+    b.dst_argb      = dst;
+    b.dst_stride_px = dst_stride_px;
+    b.y_base        = r0;
+    int span = r1 - r0;
+    if (d->parfor && span >= 48) {
+        d->parfor(span, native_rows_slice, &b);
+    } else {
+        native_rows_slice(0, span, 0, &b);
+    }
+}
+
 void fm_cvbs_blit_band_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_argb,
                                       int dst_stride_px, int aspect_16_9,
                                       int dst_y0, int dst_y1)
@@ -5626,27 +6268,7 @@ void fm_cvbs_blit_band_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_ar
     bctx.deint_mode    = (int)d->deinterlace_mode;
     bctx.cur_parity    = d->field_parity & 1;
     bctx.interlaced    = (d->interlaced_score >= 2) ? 1 : 0;
-    bctx.prev_fb       = (const uint32_t *)0;
-    bctx.prev2_fb      = (const uint32_t *)0;
-    bctx.prev3_fb      = (const uint32_t *)0;
-
-    if (bctx.deint_mode >= (int)CVBS_DEINT_WEAVE && s_deint_owner == d) {
-        int h0 = s_deint_head;
-        int h1 = (h0 + 2) % 3; /* 2 fields ago (same parity as cur) */
-        int h2 = (h0 + 1) % 3; /* 3 fields ago (same parity as prev) */
-        if (s_deint_valid[h0] && s_deint_h[h0] == bctx.src_h &&
-            s_deint_parity[h0] != bctx.cur_parity) {
-            bctx.prev_fb = s_deint_fb[h0];
-            if (s_deint_valid[h1] && s_deint_h[h1] == bctx.src_h &&
-                s_deint_parity[h1] == bctx.cur_parity) {
-                bctx.prev2_fb = s_deint_fb[h1];
-                if (s_deint_valid[h2] && s_deint_h[h2] == bctx.src_h &&
-                    s_deint_parity[h2] != bctx.cur_parity) {
-                    bctx.prev3_fb = s_deint_fb[h2];
-                }
-            }
-        }
-    }
+    blit_ctx_history(d, &bctx);
 
     int span = dst_y1 - dst_y0;
     if (d->parfor && span >= 24) {

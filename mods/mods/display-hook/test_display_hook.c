@@ -79,8 +79,19 @@ int main(void)
 
     /* repush re-presents the captured arguments through the real function */
     calls = 0;
+    uint32_t fg0 = odji_display_hook_flip_gen();
     assert(odji_display_hook_repush() == 42);
     assert(calls == 1 && last_plane == 6 && last_h == (void *)0xEE);
+
+    /* flip generation: every push (stock or ours) bumps it, so staged back-buffer rows
+     * are only trusted at flip time if nothing touched the buffer in between */
+    assert(odji_display_hook_flip_gen() == fg0 + 1u);
+    assert(duss_hal_display_push_frame((void *)0xEE, 6, (void *)0xFF) == 42);
+    assert(odji_display_hook_flip_gen() == fg0 + 2u);
+    /* stage_back: no distinct back buffer known (single surface) -> refuses, never pushes */
+    calls = 0;
+    assert(odji_display_hook_stage_back(NULL, NULL) == -1);
+    assert(calls == 0 && odji_display_hook_flip_gen() == fg0 + 2u);
 
     /* /proc/self/maps dmabuf parser */
     {
@@ -267,7 +278,6 @@ int main(void)
         /* Probe cap: N3 MUST return 0 even when HAL symbols exist; G3 requires HAL symbols */
         g_timing_get = (dh_timing_get_fn)(uintptr_t)1;
         g_timing_set_sync = (dh_timing_set_fn)(uintptr_t)1;
-        g_wait_vsync = (dh_wait_vsync_fn)(uintptr_t)1;
         g_oled_100hz_cap = -1;
         snprintf(g_test_device_prop, sizeof g_test_device_prop, "e3t_zv300");
         assert(odji_display_hook_has_100hz() == 0);
@@ -284,18 +294,13 @@ int main(void)
         assert(dh_parse_oled_mode("genlock\n") == DH_OLED_100HZ_GENLOCK);
         assert(dh_parse_oled_mode("") == DH_OLED_100HZ_GENLOCK);
 
-        /* Timing matrix: PAL & NTSC x Eco / Fixed 100 / Genlock */
-        uint32_t tm = 0;
-        int per = 0;
-        assert(dh_select_timing(DH_OLED_60HZ_ECO, 0, 0, &tm, &per) == 0 && tm == DH_TIMING_60_ECO && per == 16667);
-        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1, 0, &tm, &per) == 1 && tm == DH_TIMING_5994_NOM && per == 16683);
-        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1, +1, &tm, &per) == 1 && tm == DH_TIMING_5994_FAST);
-        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1, -1, &tm, &per) == 1 && tm == DH_TIMING_5994_SLOW);
-        assert(dh_select_timing(DH_OLED_100HZ_FIXED, 0, +1, &tm, &per) == 0 && tm == DH_TIMING_100_NOM);
-        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0, 0, &tm, &per) == 1 && tm == DH_TIMING_100_NOM && per == 10000);
-        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0, +1, &tm, &per) == 1 && tm == DH_TIMING_100_FAST);
-        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0, -1, &tm, &per) == 1 && tm == DH_TIMING_100_SLOW);
-        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 1, +1, &tm, &per) == 0 && tm == DH_TIMING_100_NOM);
+        /* Timing matrix: fixed per mode, never a slewed preset (each switch blanks the panel) */
+        assert(dh_select_timing(DH_OLED_60HZ_ECO, 0) == DH_TIMING_60_ECO);
+        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1) == DH_TIMING_5994_NOM);
+        assert(dh_select_timing(DH_OLED_100HZ_FIXED, 0) == DH_TIMING_100_NOM);
+        assert(dh_select_timing(DH_OLED_100HZ_FIXED, 1) == DH_TIMING_100_NOM);
+        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0) == DH_TIMING_100_NOM);
+        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 1) == DH_TIMING_100_NOM);
 
         /* Verify dh_maps_find_ex extracts exact dmabuf inodes for single-surface matching */
         const char *maps_ino =
@@ -308,26 +313,6 @@ int main(void)
         assert(ni == 2);
         assert(addrs_i[0] == 0x7cf22ba000UL && inos_i[0] == 250282UL);
         assert(addrs_i[1] == 0x7cf2aa3000UL && inos_i[1] == 250281UL);
-
-        /* Genlock phase-error convergence & hysteresis:
-         * VSync arriving 4.0 ms AFTER present (too late, err = +2400 us) -> must slew FAST (+1). */
-        dh_genlock_t gl;
-        dh_genlock_reset(&gl);
-        int st1 = dh_genlock_step(&gl, 1006000ULL, 1000000ULL, 10000, 1006000ULL);
-        assert(st1 == +1);
-        /* Within 300 ms dwell, stays +1 even if margin hits target */
-        int st2 = dh_genlock_step(&gl, 1028400ULL, 1020000ULL, 10000, 1028400ULL);
-        assert(st2 == +1);
-        /* Once margin converges to ~1.6 ms and >= 300 ms elapsed -> returns to NOM (0) */
-        for (int k = 0; k < 16; k++) {
-            uint64_t t = 1400000ULL + (uint64_t)k * 20000ULL;
-            st2 = dh_genlock_step(&gl, t + 8400ULL, t, 10000, t + 8400ULL);
-        }
-        assert(st2 == 0);
-        /* VSync arriving just BEFORE present (present = vsync + 300 us -> margin = 9700 -> err = -1900 us) -> SLOW (-1) */
-        dh_genlock_reset(&gl);
-        int st3 = dh_genlock_step(&gl, 2000300ULL, 2000000ULL, 10000, 2000300ULL);
-        assert(st3 == -1);
 
         /* NTSC/PAL hysteresis: unlocked snow frames MUST NOT flip standard, and transient
          * opposite-standard glitches (< 8 consecutive locked fields) MUST NOT flip OLED timing! */
@@ -344,6 +329,37 @@ int main(void)
         assert(g_analog_is_ntsc == 1);
         odji_display_hook_notify_analog_present(600000ULL, 0, 1, 1); /* 8th PAL field -> flips cleanly */
         assert(g_analog_is_ntsc == 0);
+    }
+
+    /* EW render gate: the stock UI never starts drawing into the buffer our flip put on
+     * screen, and push_flip never flips onto the buffer it is drawing. */
+    {
+        static uint32_t va[2][4];
+        void *fa = (void *)0xA0, *fb = (void *)0xB0;
+        g_buf_map[0] = (dh_buf_map_t){ fa, va[0], 0 };
+        g_buf_map[1] = (dh_buf_map_t){ fb, va[1], 1 };
+        g_buf_map_cnt = 2;
+        g_real = fake_push;
+        odji_display_hook_set_pre_push(NULL);
+        odji_display_hook_set_sdr_pre_push(NULL);
+
+        assert(duss_hal_display_push_frame((void *)0xEE, 6, fa) == 42); /* stock: A */
+        assert(odji_display_hook_push_flip(NULL, NULL) == 42 && last_buf == fb); /* video: B */
+        unsigned long front0 = g_stock_front_hits;
+        calls = 0;
+        dh_ew_begin(va[1]); /* EW draws B, which is on screen */
+        assert(calls == 1 && last_buf == fa && g_last_buf == fa);
+        assert(g_ew_away == 1 && g_ew_waits == 1 && g_ew_late == 0);
+        assert(odji_display_hook_push_flip(NULL, NULL) == 42 && last_buf == fa); /* in place */
+        dh_ew_end(1);
+        assert(odji_display_hook_push_flip(NULL, NULL) == 42 && last_buf == fa); /* until B's push */
+        assert(duss_hal_display_push_frame((void *)0xEE, 6, fb) == 42); /* stock: B */
+        assert(g_stock_front_hits == front0 && g_ew_draw_buf == NULL);
+        assert(odji_display_hook_push_flip(NULL, NULL) == 42 && last_buf == fa); /* flips again */
+
+        dh_ew_begin((void *)0x1); /* not a pushed surface: untouched */
+        assert(g_ew_nomap == 1);
+        g_buf_map_cnt = 0;
     }
 
     printf("test_display_hook: OK\n");

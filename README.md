@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://codeberg.org/yi5/AnalG3N"><img src="https://img.shields.io/badge/Primary%20Repo-Codeberg-2185D0?style=flat-square&logo=codeberg&logoColor=white&labelColor=1B2430" alt="Primary Repo: Codeberg"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.1%2010.24M%20MRC%20%2B%20Deint-00A89B?style=flat-square&labelColor=1B2430" alt="Release v9.1 10.24M Dual-MRC and Deinterlacer"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.2.0%2015.36M%20CP%20DSP%20%2B%20SHM3-00A89B?style=flat-square&labelColor=1B2430" alt="Release v9.2.0 15.36M CP DSP and Native SHM3"></a>
   <a href="#supported-hardware"><img src="https://img.shields.io/badge/Goggles-DJI%20G3%20%7C%20N3-0284C7?style=flat-square&labelColor=1B2430" alt="DJI Goggles 3 and N3"></a>
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/SECURITY.md"><img src="https://img.shields.io/badge/RF%20Mode-100%25%20RX--Only-16A34A?style=flat-square&labelColor=1B2430" alt="100% RX-Only"></a>
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-D97706?style=flat-square&labelColor=1B2430" alt="GPL-3.0 License"></a>
@@ -34,11 +34,11 @@
 No analog bay, no AV-in dongle, no soldering, and no permanent radio flash. **AnalG3N** runs a volatile Cortex-M7 FM/MRC demodulator directly inside your goggles' built-in **Sparrow2** 5.8 GHz radio and presents smooth, tear-free analog video natively on the micro-OLED, while switching back to 100% stock DJI O4 in one button press.
 
 > [!IMPORTANT]
-> **Latest Analog FPV Upgrade (Much Smoother, Cleaner & Rock-Solid Lock):**
-> - **10.24 MSPS 3:2 Color Dual-Antenna MRC (`45-49 FPS`, `0` overruns):** Rebuilt the Cortex-M7 color path with zero-spill 32-byte `LDMIA` 3:2 complex interpolation and automatic half-updated 16-byte DMA beat detection (`dup2`), fixing low-FPS stutter, 1/8-screen vertical jumps, and lower-third black bars.
-> - **4-Mode Deinterlacer (`DEINTERLACE`):** True half-line parity detection (NTSC 525i / PAL 625i / 240p) with selectable **`BOB`**, **`ELA`** (edge-directed diagonals), **`WEAVE`**, and **`ADAPTIVE`** (YADIF-lite: sharp static OSD + zero motion combing, zero extra latency).
-> - **Hideable Top Info Bar (`TOP INFO BAR`):** Toggle the 16 px top telemetry strip `SHOW` / `HIDE` for an unobstructed edge-to-edge FPV feed.
-> - **Live 4:3 Side Antenna HUD (`4:3 ANTENNA HUD`):** Optional compact Goggles 3 antenna schematic (`OFF` / `LEFT` / `RIGHT`) inside the unused 4:3 black pillarbox showing active `A2`/`A3` paddles (with `+` MRC bridge), internal `R0`/`R1` patches, live 6-bar signal meters, and `REC` timer without covering a single pixel of video.
+> **Latest Analog FPV Upgrade (`v9.2.0`):**
+> - **624 MHz Sparrow2 CP Offload (Full 15.36 MSPS) & 0-Stall L1C2 Fix (G3):** Offloads the `[1,1]/2` complex IF filter and 15.36 MSPS FM/360-MRC discriminator onto Sparrow2's idle 624 MHz CP Cortex-M7 core, paired with a surgical 1-word L1C2 patch that eliminates the 6 ms RX DMA stalls completely.
+> - **Native-Resolution 3-Slot SHM3 & One-Pass NEON Scaler (`SCALE`):** Publishes full native `640x480` NTSC / `640x576` PAL frames straight into a lock-free 3-slot shared buffer (`sdr_shm3.h`) and pre-scales strips into the off-screen 1080p OLED back buffer (`FULL 1080` smooth 2.25x or crisp NTSC `NATIVE 2X`), removing the old `640x360` intermediate downscale and BOB half-line bounce.
+> - **Color Stability, Motion-Compensated Gap Concealment & Black-Flash Hardening:** Adds burst outlier rejection + stateful color-killer hysteresis (eliminating grey bands on brief RF blips), motion-compensated missing-row concealment with blanking-line filtering, black-flash presentation guards, Windows CRLF-safe script deployment, and unified `v9.2.0` version reporting across menu, daemon, logs, and installer (many presenter, color, concealment, and tooling improvements adapted from **[tchomes/HaloG3N](https://codeberg.org/tchomes/HaloG3N)**).
+> - **4-Mode Deinterlacer (`DEINTERLACE`) & Customizable Native 1080p G3 Analog HUD (`ANALOG HUD`):** True half-line parity detection (`BOB`, `ELA`, `WEAVE`, `ADAPTIVE`) plus customizable HUD side, layout, font, size, color, and hideable `TOP DEBUG BAR`.
 
 <table>
 <tr>
@@ -252,13 +252,13 @@ Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.1** streams dua
 | Directory | Contents |
 |---|---|
 | [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click Installer, prebuilt open-source payload (mods, 7 themes, 7 wallpapers), `build_payload.sh`, and 4-tier recovery menu |
-| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 hooks (`s2_ap_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, `fm_cvbs_demod`, `TEST1..TEST20` host verification suite |
+| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 AP + CP hooks (`s2_ap_hook.c`, `s2_cp_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, `fm_cvbs_demod`, `TEST1..TEST25` host verification suite |
 | [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI / QoL / Display mods |
 | [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (1080p USB Screen Mirror & OBS Preview), DUML, ADB root, and 9-gate `safe-restore` |
 | [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR DMA layouts, bootchain/SELinux, display compositor, and firmware matrices |
 | [`docs/media/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/docs/media) | Hero banner, live Goggles 3 captures, Cascade UI renders, SVG diagrams, icons, and muted bench showcase MP4 |
 
-Rebuild every open-source binary in `installer/payload/` from source and run the full `TEST1..TEST20` + payload verification suite (requires `arm-none-eabi-gcc` + Android NDK or Docker):
+Rebuild every open-source binary in `installer/payload/` from source and run the full `TEST1..TEST25` + payload verification suite (requires `arm-none-eabi-gcc` + Android NDK or Docker):
 
 ```sh
 ./installer/build_payload.sh
@@ -283,7 +283,14 @@ Rebuild every open-source binary in `installer/payload/` from source and run the
 
 ---
 
-## License & Attribution
+## Contributors, License & Attribution
+
+### Contributors & Community Forks
+
+- **[LAP87 / OpenDJI](https://github.com/LAP87/OpenDJI):** Original upstream Sparrow2 die research, DUML/root tooling, and the `odji-mods` loader architecture.
+- **[tchomes / HaloG3N](https://codeberg.org/tchomes/HaloG3N):** Major improvements adapted into AnalG3N `v9.2.0`, including the 3-slot native-resolution SHM v3 + one-pass AArch64 NEON filtered scaler (`sdr_shm3.h`, `sdr_scale.h`, `SCALE: FULL 1080 / NATIVE 2X`), staged FIELD back-buffer presentation, black-flash presenter hardening, burst outlier rejection + stateful color-killer hysteresis, motion-compensated gap concealment and blanking-line guard, background status-file worker offloading, unified `analg3n_version.h` versioning, Windows CRLF-safe script deployment, and extracted host test suites (`sdr_command_reader.h`, `sdr_gain.h`, canvas & installer tests).
+
+### License
 
 AnalG3N is licensed under the **GNU General Public License v3.0 or later** (see [`LICENSE`](https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE)). This applies to all AnalG3N code and documentation and to the project as a whole.
 

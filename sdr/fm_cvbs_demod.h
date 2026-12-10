@@ -145,6 +145,12 @@ typedef struct {
     float    tbc_span;
     float    tbc_frame_sync_h;
     float    tbc_frame_blank;
+    /* Stateful TBC color killer (adapted from HaloG3N): saturation EMA + on/off hysteresis
+     * across strips/fields and smoothed PAL ACC gain to stop strip-by-strip color flicker. */
+    float    tbc_sat_ema;
+    float    tbc_acc_ema;
+    int      tbc_color_on;
+    int      tbc_seg_color_ok; /* 1 = the last decoded segment/strip was rendered WITH color */
     float    tbc_best_R;
     int      tbc_has_vsync;
     int      tbc_last_nsegs;
@@ -155,6 +161,17 @@ typedef struct {
     int      field_parity;
     int      field_parity_valid;
     int      interlaced_score;
+
+    /* Strip-path field concealment (adapted from HaloG3N). row_ok[y] = 1: active row y of
+     * the current field was rendered from THIS field's samples; 0: filled from the last
+     * shown field shifted by measured global motion before presentation. */
+    uint8_t  row_ok[CVBS_OUT_H_MAX];
+    int      strip0_seen;   /* strip 0 of the current field decoded (it measures parity) */
+    uint32_t cc_fields;     /* fields that needed concealment (cumulative) */
+    uint32_t cc_rows;       /* rows concealed (cumulative) */
+    uint32_t cc_black;      /* decoded rows rejected as misplaced blanking (black band) */
+    int      cc_dx;         /* last global motion estimate: pixels */
+    int      cc_dy2;        /* last global motion estimate: half field rows */
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
@@ -162,6 +179,25 @@ void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);
 void fm_cvbs_set_deinterlace(fm_cvbs_demod_t *d, cvbs_deint_t mode);
 void fm_cvbs_notify_discontinuity(fm_cvbs_demod_t *d);
+
+/* Strip-path field concealment: keeps every field presentable through brief RF fadeouts
+ * or N3 radio gaps without resetting deinterlace history or showing mixed-time bands. */
+int  fm_cvbs_rows_ok(const fm_cvbs_demod_t *d);
+int  fm_cvbs_rows_ok_prefix(const fm_cvbs_demod_t *d);
+void fm_cvbs_field_finish(fm_cvbs_demod_t *d);
+int  fm_cvbs_conceal_field(fm_cvbs_demod_t *d);
+void fm_cvbs_field_end(fm_cvbs_demod_t *d, int presented);
+void fm_cvbs_conceal_note_shown(fm_cvbs_demod_t *d);
+
+/* Anchor kind of the most recent tracked stream pause (diagnostics only). */
+enum {
+    CVBS_PAUSE_NONE  = 0,
+    CVBS_PAUSE_VSYNC = 1,
+    CVBS_PAUSE_6MS   = 2,
+    CVBS_PAUSE_RING  = 3,
+    CVBS_PAUSE_3MS   = 4
+};
+int fm_cvbs_last_pause_kind(void);
 void fm_cvbs_set_parfor(fm_cvbs_demod_t *d, fm_cvbs_parfor_fn parfor);
 int  fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
 int  fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
@@ -205,6 +241,19 @@ void fm_cvbs_blit_band_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_ar
 void fm_cvbs_blit_640x360_aspect(const fm_cvbs_demod_t *d, uint32_t *dst_argb,
                                  int dst_stride_px, int aspect_16_9);
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px);
+
+/* Native-resolution output for the presenter-side NEON scaler (SHM v3, adapted from HaloG3N).
+ * Full-frame deinterlace modes (ELA, ADAPTIVE, WEAVE with history) yield 2*out_h frame
+ * rows (640x480 NTSC / 640x576 PAL); BOB / RAW yield the out_h field rows tagged
+ * FM_NATIVE_FIELD (+ FM_NATIVE_PARITY when the field sits on the odd frame lines). */
+#define FM_NATIVE_FIELD   1u
+#define FM_NATIVE_PARITY  2u
+#define FM_NATIVE_NEAREST 4u
+void fm_cvbs_native_geometry(const fm_cvbs_demod_t *d, int *out_rows, int *out_frame_h,
+                             unsigned *out_fmt);
+int  fm_cvbs_native_rows_ready(const fm_cvbs_demod_t *d, int field_rows_done);
+void fm_cvbs_render_native_rows(const fm_cvbs_demod_t *d, uint32_t *dst, int dst_stride_px,
+                                int r0, int r1);
 
 #ifdef __cplusplus
 }

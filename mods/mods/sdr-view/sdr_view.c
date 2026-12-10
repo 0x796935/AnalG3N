@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -44,6 +45,46 @@
 
 #include "../../api.h"
 #include "g3_analog_hud.h"
+#include "sdr_shm3.h"
+#include "sdr_scale.h"
+#include "../../analg3n_version.h"
+
+/* Presenter-side scaler state for an SHM3 native frame (NULL = legacy exact 3x path).
+ * Adapted from HaloG3N (https://codeberg.org/tchomes/HaloG3N). */
+typedef struct {
+    sdr_scale_t     sc;
+    const uint32_t *ovl;     /* SHM3 640x16 overlay band (alpha 0 = transparent) or NULL */
+    unsigned        epoch;   /* bumped per prepared frame: invalidates per-thread row caches */
+} sv_scaler_t;
+
+static sv_scaler_t g_scl_live __attribute__((unused));
+static sv_scaler_t g_scl_menu __attribute__((unused));
+static sv_scaler_t g_scl_pre  __attribute__((unused));
+static volatile unsigned g_scl_epoch = 1u;
+
+typedef struct {
+    sdr_scale_cache_t c;
+    unsigned epoch;
+    const sv_scaler_t *owner;
+} sv_tls_cache_t;
+static __thread sv_tls_cache_t *t_scl_cache = NULL;
+
+static sdr_scale_cache_t *sv_scl_cache(const sv_scaler_t *s)
+{
+    sv_tls_cache_t *t = t_scl_cache;
+    if (!t) {
+        t = (sv_tls_cache_t *)calloc(1, sizeof(*t));
+        if (!t) return NULL;
+        t_scl_cache = t;
+        t->epoch = 0u;
+    }
+    if (t->epoch != s->epoch || t->owner != s) {
+        sdr_scale_cache_reset(&t->c);
+        t->epoch = s->epoch;
+        t->owner = s;
+    }
+    return &t->c;
+}
 
 #define SV_FRAME_W      1920
 #define SV_FRAME_H      1080
@@ -428,13 +469,61 @@ static inline void sv_wc_copy_u32(uint32_t *__restrict__ dst,
  * When hud != NULL, composites native 1080p HUD pixels in L1 cache BEFORE the single WC copy
  * to DMA-BUF -> 100% flicker-free & tear-free on 100 Hz OLED and USB mirror!
  * is_4_3 bitmask: bit0 = 4:3 pillarbox skip, bit1 = left 4:3 HUD [238..352), bit2 = right 4:3 HUD [238..352). */
+/* SHM3 scaled rows: output rows [3*y0 .. 3*y1) from the one-pass NEON presenter scaler,
+ * overlay band (rows 0..47), native 1080p HUD, then one WC copy per row. */
+static void sv_blit_scaled_rows_hud(uint32_t **surfs, int nsurf, const sv_scaler_t *scl,
+                                    int y0, int y1, int is_4_3, int full_clear_bars,
+                                    const g3h_cache_t *hud)
+{
+    sdr_scale_cache_t *cache = sv_scl_cache(scl);
+    if (!cache) return;
+    uint32_t row_buf[SV_FRAME_W] __attribute__((aligned(64)));
+    uint32_t tmp[SV_FRAME_W] __attribute__((aligned(64)));
+    int skip_bars = (is_4_3 & 1) && !full_clear_bars;
+    int left_hud  = (is_4_3 & 2) != 0;
+    int right_hud = (is_4_3 & 4) != 0;
+    const sdr_scale_t *sc = &scl->sc;
+    const int vx0 = sc->out_x0, vx1 = sc->out_x0 + sc->out_w;
+
+    for (int y = y0; y < y1; y++) {
+        int in_hud_y = (y >= 112 && y < 248);
+        int ox0 = (skip_bars && y >= 16 && !(left_hud  && in_hud_y)) ? 240 : 0;
+        int ox1 = (skip_bars && y >= 16 && !(right_hud && in_hud_y)) ? 1680 : (int)SV_FRAME_W;
+        for (int r = 0; r < 3; r++) {
+            int oy = y * 3 + r;
+            const uint32_t *v = sdr_scale_out_row(sc, cache, oy, tmp);
+            for (int x = ox0; x < vx0 && x < ox1; x++) row_buf[x] = 0xff000000u;
+            int cx0 = ox0 > vx0 ? ox0 : vx0;
+            int cx1 = ox1 < vx1 ? ox1 : vx1;
+            if (cx1 > cx0) memcpy(row_buf + cx0, v + (cx0 - vx0), (size_t)(cx1 - cx0) * sizeof(uint32_t));
+            for (int x = (vx1 > ox0 ? vx1 : ox0); x < ox1; x++) row_buf[x] = 0xff000000u;
+            if (scl->ovl && oy < (int)(SHM3_OVL_H * 3u)) {
+                const uint32_t *orow = scl->ovl + (size_t)(oy / 3) * SHM3_OVL_W;
+                for (int x = ox0; x < ox1; x++) {
+                    uint32_t p = orow[x / 3];
+                    if (p >> 24) row_buf[x] = p;
+                }
+            }
+            if (hud && g3h_row_hits(hud, oy, oy + 1)) g3h_blend_row_1080p(hud, row_buf, oy, ox0, ox1);
+            for (int i = 0; i < nsurf; i++) {
+                sv_wc_copy_u32(surfs[i] + (size_t)oy * (size_t)SV_FRAME_W + ox0, row_buf + ox0,
+                               (size_t)(ox1 - ox0));
+            }
+        }
+    }
+}
+
 static void sv_blit_3x_direct_rows_hud(uint32_t **surfs, int nsurf, const uint32_t *src_px,
                                        int y0, int y1, int is_4_3, int full_clear_bars,
-                                       const g3h_cache_t *hud)
+                                       const g3h_cache_t *hud, const sv_scaler_t *scl)
 {
-    if (!surfs || nsurf <= 0 || !src_px) return;
+    if (!surfs || nsurf <= 0 || (!src_px && !scl)) return;
     if (y0 < 0) y0 = 0;
     if (y1 > (int)SV_CANVAS_H) y1 = (int)SV_CANVAS_H;
+    if (scl) {
+        sv_blit_scaled_rows_hud(surfs, nsurf, scl, y0, y1, is_4_3, full_clear_bars, hud);
+        return;
+    }
     uint32_t row_buf[SV_FRAME_W] __attribute__((aligned(64)));
     uint32_t hud_buf[SV_FRAME_W] __attribute__((aligned(64)));
     int skip_bars = (is_4_3 & 1) && !full_clear_bars;
@@ -490,7 +579,7 @@ static void sv_blit_3x_direct_rows_hud(uint32_t **surfs, int nsurf, const uint32
 void sv_blit_3x_direct_rows(uint32_t **surfs, int nsurf, const uint32_t *src_px,
                             int y0, int y1, int is_4_3, int full_clear_bars)
 {
-    sv_blit_3x_direct_rows_hud(surfs, nsurf, src_px, y0, y1, is_4_3, full_clear_bars, NULL);
+    sv_blit_3x_direct_rows_hud(surfs, nsurf, src_px, y0, y1, is_4_3, full_clear_bars, NULL, NULL);
 }
 
 /* Exact 3x integer full-screen upscale (640x360 -> 1920x1080) over source rows [y0..y1) into cached RAM. */
@@ -545,6 +634,43 @@ int sv_validate_canvas(const sv_canvas_hdr_t *h, size_t file_size)
     return file_size >= need ? 1 : 0;
 }
 
+/* Black-band detector (full / staged / reserved / pre-push, adapted from HaloG3N). */
+static volatile unsigned long g_blk_ev[4] = { 0UL, 0UL, 0UL, 0UL };
+
+static void sv_black_probe(const uint32_t *surf, const sv_scaler_t *scl, int path)
+{
+    if (!surf || !scl) return;
+    const sdr_scale_t *sc = &scl->sc;
+    if (!sc->src || sc->out_w <= 0 || sc->src_w <= 0) return;
+    const int x0 = sc->out_x0, w = sc->out_w;
+    const int cols[3] = { x0 + w / 6, x0 + w / 2, x0 + (w * 5) / 6 };
+    const int y0 = sc->win_y0, y1 = sc->win_y0 + sc->win_h;
+    int run = 0, hit = 0;
+    for (int oy = y0 + 4; oy < y1 && oy < (int)SV_FRAME_H; oy += 8) {
+        int s0 = 0, wv = 0;
+        sdr_scale_vmap(sc, oy, &s0, &wv);
+        if (s0 < 0 || s0 >= sc->src_h) { run = 0; continue; }
+        const uint32_t *srow = sc->src + (size_t)s0 * (size_t)sc->src_stride;
+        int bad = 0;
+        for (int c = 0; c < 3; c++) {
+            uint32_t o = surf[(size_t)oy * SV_FRAME_W + (size_t)cols[c]];
+            int sx = (int)(((int64_t)(cols[c] - x0) * sc->src_w) / w);
+            if (sx < 0) sx = 0;
+            if (sx >= sc->src_w) sx = sc->src_w - 1;
+            uint32_t s = srow[sx];
+            int o_blk = ((o & 0x00f8f8f8u) == 0u);
+            int s_lit = (((s >> 16) & 0xffu) > 40u || ((s >> 8) & 0xffu) > 40u || (s & 0xffu) > 40u);
+            if (o_blk && s_lit) bad++;
+        }
+        if (bad >= 2) {
+            if (++run == 6) hit = 1;
+        } else {
+            run = 0;
+        }
+    }
+    if (hit) __atomic_add_fetch(&g_blk_ev[path & 3], 1UL, __ATOMIC_RELAXED);
+}
+
 #ifndef ODJI_SDR_VIEW_TEST
 
 static volatile int g_run = 0;
@@ -577,15 +703,29 @@ static volatile int g_fb_front = 0;
 static volatile int g_fb_valid = 0;        /* 1 = g_framebuf[g_fb_front] has a fresh full frame */
 static volatile int g_fb_has_menu = 0;     /* 1 = g_framebuf[g_fb_front] has composited menu */
 static volatile int g_fb_direct_live = 0;  /* 1 = live video active in menu-closed fast path */
+static volatile int g_video_live = 0;      /* 1 = analog video owns panel (pre-push fallback) */
+static volatile unsigned long g_stock_through = 0UL;
 static volatile int g_popup_front = 0;
 static volatile int g_popup_ready = 0;
 static volatile unsigned long g_stock_push_gen = 0;
+static volatile unsigned long g_prepush_blits = 0;
+static volatile unsigned long g_prepush_us_sum = 0;
 static const sv_shm_buf_t *g_shm = NULL;
+static const sdr_shm3_t *g_shm3 = NULL;    /* SHM v3 (native slots) when daemon publishes it */
+static size_t g_shm_map_len = 0;
+static uint32_t g_pub_seen = 0u;           /* futex word observed by last poll */
+static const sv_scaler_t *g_cur_scl = NULL;
+static unsigned g_cur_slot = 0u;
+static uint32_t g_cur_gen = 0u;
+static void sv_scaler_prepare(sv_scaler_t *scl, const sdr_shm3_t *m, unsigned s, uint32_t flags);
 static long g_shm_last_stat_ms = 0;
 
 /* Native 1080p DJI Goggles 3 style Analog HUD cache + live battery reader */
 static g3h_cache_t      g_hud_cache;
 static pthread_mutex_t  g_hud_mtx = PTHREAD_MUTEX_INITIALIZER;
+/* Guards the g_shm mapping against sv_pre_push (UI thread) blitting from it while the
+ * worker unmaps it: that was a use-after-munmap SIGSEGV window in dji_glasses. */
+static pthread_mutex_t  g_shm_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 typedef void *(*sv_ew_get_auto_fn)(const void *desc, const void *vmt);
 typedef void  (*sv_ew_lock_obj_fn)(void *obj);
@@ -677,10 +817,26 @@ static int              g_par_y0 = 0, g_par_y1 = 0;
 static sv_par_fn_t      g_par_fn = NULL;
 static void            *g_par_ctx = NULL;
 
+#ifndef SCHED_RESET_ON_FORK
+#define SCHED_RESET_ON_FORK 0x40000000
+#endif
+/* SCHED_FIFO for the blit threads (calling thread only), same priority as the daemon's demod.
+ * Under CFS, busy dji_glasses threads at the same nice level can delay a blit past VSync,
+ * which shows the frame one refresh later. Reset-on-fork keeps anything spawned from here
+ * a normal task. If the call fails, the nice value set before it still applies. */
+static void sv_set_rt_fifo(void)
+{
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 2;
+    sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp);
+}
+
 static void *sv_par_helper(void *arg)
 {
     int id = (int)(intptr_t)arg;
     setpriority(PRIO_PROCESS, 0, -10); /* match demod priority (-10), stay below USB3 (-16) */
+    sv_set_rt_fifo();
     uint32_t seen = 0u;
     for (;;) {
         uint32_t g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
@@ -823,25 +979,26 @@ typedef struct {
     int is_4_3;
     int full_clear_bars;
     const g3h_cache_t *hud;
+    const sv_scaler_t *scl;
 } sv_direct_par_t;
 
 static void sv_direct_par_slice(int y0, int y1, void *arg)
 {
     const sv_direct_par_t *p = (const sv_direct_par_t *)arg;
-    sv_blit_3x_direct_rows_hud(p->surfs, p->nsurf, p->src_px, y0, y1, p->is_4_3, p->full_clear_bars, p->hud);
+    sv_blit_3x_direct_rows_hud(p->surfs, p->nsurf, p->src_px, y0, y1, p->is_4_3, p->full_clear_bars,
+                               p->hud, p->scl);
 }
 
-/* Ultra-low-latency 3-core parallel direct L1-row NEON 3x upscaler straight into DMA-BUF surfaces!
+/* Ultra-low-latency 3-core parallel direct L1-row NEON upscaler straight into DMA-BUF surfaces!
  * Blits ONLY the dirty source band [dirty_y0..dirty_y1) with HUD fused in L1 cache! */
 static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint32_t *src_px,
                                          int dirty_y0, int dirty_y1, uint32_t shm_flags,
-                                         int *io_pillar_cleared, const g3h_cache_t *hud)
+                                         int *io_pillar_cleared, const g3h_cache_t *hud,
+                                         const sv_scaler_t *scl)
 {
-    int is_4_3 = (shm_flags & 1u) ? 1 :
-                 (src_px[180u * SV_CANVAS_W + 0u]   == 0xff000000u &&
-                  src_px[180u * SV_CANVAS_W + 79u]  == 0xff000000u &&
-                  src_px[180u * SV_CANVAS_W + 560u] == 0xff000000u &&
-                  src_px[180u * SV_CANVAS_W + 639u] == 0xff000000u);
+    /* The daemon always sets bit 0 for 4:3; guessing from black pixels froze the side
+     * strips of dark 16:9 scenes. */
+    int is_4_3 = (shm_flags & 1u) ? 1 : 0;
     int bar_mask = is_4_3 ? (1 | ((shm_flags & 16u) ? 2 : 0) | ((shm_flags & 32u) ? 4 : 0)) : 0;
     int full_clear_bars = (is_4_3 && !(*io_pillar_cleared));
     if (!is_4_3) *io_pillar_cleared = 0;
@@ -851,7 +1008,7 @@ static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint
         y0 = 0;
         y1 = (int)SV_CANVAS_H;
     }
-    sv_direct_par_t ctx = { surfs, nsurf, src_px, bar_mask, full_clear_bars, hud };
+    sv_direct_par_t ctx = { surfs, nsurf, src_px, bar_mask, full_clear_bars, hud, scl };
     sv_par_dispatch(y0, y1, sv_direct_par_slice, &ctx);
     if (is_4_3 && y0 == 0 && y1 == (int)SV_CANVAS_H) *io_pillar_cleared = 1;
 }
@@ -931,11 +1088,17 @@ static void sv_sync_copy_cb(void *arg)
 typedef struct {
     uint32_t *dst_fb;
     const uint32_t *src_px;
+    const sv_scaler_t *scl;
 } sv_up_par_t;
 
 static void sv_up_par_slice(int y0, int y1, void *arg)
 {
     const sv_up_par_t *u = (const sv_up_par_t *)arg;
+    if (u->scl) {
+        uint32_t *one[1] = { u->dst_fb };
+        sv_blit_scaled_rows_hud(one, 1, u->scl, y0, y1, 0, 1, NULL);
+        return;
+    }
     sv_blit_3x_fullscreen_rows(u->dst_fb, SV_FRAME_W, SV_FRAME_H,
                                u->src_px, (int)SV_CANVAS_W, (int)SV_CANVAS_H, y0, y1);
 }
@@ -950,7 +1113,17 @@ typedef struct {
     int *pillar_cleared;
     int used_single;
     long blit_end_us;
+    const sv_scaler_t *scl; /* SHM3 native frame scaler, NULL = 640x360 3x path */
+    int stage_y0;           /* canvas rows [0..stage_y0) already staged into stage_surf */
+    uint32_t *stage_surf;
+    uint32_t stage_fgen;    /* display_hook flip generation when they were staged */
+    int staged_used;
 } sv_direct_ctx_t;
+
+static uint32_t (*g_flip_gen_fn)(void) = NULL;
+static int (*g_stage_back)(void (*)(uint32_t *, uint32_t, void *), void *) = NULL;
+static volatile long g_last_stock_us = 0L;
+static volatile unsigned long g_staged_commits = 0UL;
 
 static void sv_sync_direct_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg)
 {
@@ -968,6 +1141,13 @@ static void sv_sync_direct_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg
             ey0 = ey1 = 0;
             pc_local = (c->pillar_cleared && (*c->pillar_cleared & sbit)) ? 1 : 0;
             g_last_blit_surf = dst_surf;
+            /* Staged FIELD presentation: rows [0..stage_y0) already drawn into THIS back buffer
+             * while strip 3 arrived, and nothing pushed or claimed it since -> draw tail only. */
+            if (c->stage_y0 > 0 && c->stage_y0 < (int)SV_CANVAS_H && dst_surf == c->stage_surf &&
+                g_flip_gen_fn && g_flip_gen_fn() == c->stage_fgen) {
+                dy0 = c->stage_y0;
+                c->staged_used = 1;
+            }
         } else {
             if (dst_surf != g_last_blit_surf) {
                 dy0 = 0;
@@ -980,12 +1160,21 @@ static void sv_sync_direct_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg
         }
         uint32_t *one[1] = { dst_surf };
         c->used_single = is_backbuf ? 2 : 1;
-        int locked = (pthread_mutex_trylock(&g_hud_mtx) == 0);
+        int locked = (pthread_mutex_lock(&g_hud_mtx) == 0);
         const g3h_cache_t *hud = locked ? &g_hud_cache : NULL;
-        if (ey1 > ey0) {
-            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, &pc_local, hud);
+        if (c->staged_used && is_backbuf) {
+            int bm = (c->shm_flags & 1u) ? (1 | ((c->shm_flags & 16u) ? 2 : 0) | ((c->shm_flags & 32u) ? 4 : 0)) : 0;
+            sv_direct_par_t pctx = { one, 1, c->src_px, bm, 1, hud, c->scl };
+            sv_par_dispatch(dy0, dy1, sv_direct_par_slice, &pctx);
+            if (locked) pthread_mutex_unlock(&g_hud_mtx);
+            if (c->pillar_cleared && sbit) *c->pillar_cleared &= ~sbit;
+            c->blit_end_us = sv_now_us();
+            return;
         }
-        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, &pc_local, hud);
+        if (ey1 > ey0) {
+            sv_blit_3x_direct_surfs_band(one, 1, c->src_px, ey0, ey1, c->shm_flags, &pc_local, hud, c->scl);
+        }
+        sv_blit_3x_direct_surfs_band(one, 1, c->src_px, dy0, dy1, c->shm_flags, &pc_local, hud, c->scl);
         if (locked) pthread_mutex_unlock(&g_hud_mtx);
         if (c->pillar_cleared && sbit) {
             if (pc_local) *c->pillar_cleared |= sbit;
@@ -995,12 +1184,12 @@ static void sv_sync_direct_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg
         c->used_single = 0;
         g_last_blit_surf = NULL;
         int pc_all = (c->pillar_cleared && *c->pillar_cleared == 0x0f) ? 1 : 0;
-        int locked = (pthread_mutex_trylock(&g_hud_mtx) == 0);
+        int locked = (pthread_mutex_lock(&g_hud_mtx) == 0);
         const g3h_cache_t *hud = locked ? &g_hud_cache : NULL;
         if (c->extra_y1 > c->extra_y0) {
-            sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->extra_y0, c->extra_y1, c->shm_flags, &pc_all, hud);
+            sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->extra_y0, c->extra_y1, c->shm_flags, &pc_all, hud, c->scl);
         }
-        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->shm_flags, &pc_all, hud);
+        sv_blit_3x_direct_surfs_band(g_surfs, g_nsurf, c->src_px, c->dirty_y0, c->dirty_y1, c->shm_flags, &pc_all, hud, c->scl);
         if (locked) pthread_mutex_unlock(&g_hud_mtx);
         if (c->pillar_cleared) *c->pillar_cleared = pc_all ? 0x0f : 0;
     }
@@ -1010,6 +1199,104 @@ static void sv_sync_direct_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg
 static void sv_sync_direct_cb(void *arg)
 {
     sv_sync_direct_flip_cb(sv_get_verified_active_surf(), 0, arg);
+}
+
+/* ---- Tear-free staged FIELD presentation (SHM3, adapted from HaloG3N) ----
+ * Rows of the field being decoded are scaled into the inactive BACK buffer as strips 0..2
+ * finish; at field end only the remaining tail is scaled before the atomic page flip.
+ * Protected by BOTH our display_hook EW render gate (GfxBeginUpdate/GfxEndUpdate bumps
+ * flip_gen and blocks stage_back while EW draws) AND a 1 s quiet window after stock pushes. */
+typedef struct {
+    uint32_t gen;
+    unsigned slot;
+    int done;
+    uint32_t *surf;
+    uint32_t fgen;
+    int src_h, field, parity, nearest, out_x0, out_w;
+} sv_stage_cursor_t;
+static sv_stage_cursor_t g_stc;
+static sv_scaler_t g_scl_stage __attribute__((unused));
+
+typedef struct {
+    const sv_scaler_t *scl;
+    int y0, y1;
+    uint32_t flags;
+    int ok;
+} sv_stage_ctx_t;
+
+static int sv_stage_bar_mask(uint32_t flags)
+{
+    return (flags & 1u) ? (1 | ((flags & 16u) ? 2 : 0) | ((flags & 32u) ? 4 : 0)) : 0;
+}
+
+static void sv_stage_back_cb(uint32_t *dst_surf, uint32_t fgen, void *arg)
+{
+    sv_stage_ctx_t *c = (sv_stage_ctx_t *)arg;
+    c->ok = 0;
+    if (sv_surf_index(dst_surf) < 0) return;
+    if (dst_surf != g_stc.surf || fgen != g_stc.fgen) c->y0 = 0;
+    uint32_t *one[1] = { dst_surf };
+    int locked = (pthread_mutex_lock(&g_hud_mtx) == 0);
+    sv_direct_par_t pctx = { one, 1, NULL, sv_stage_bar_mask(c->flags), 1,
+                             locked ? &g_hud_cache : NULL, c->scl };
+    sv_par_dispatch(c->y0, c->y1, sv_direct_par_slice, &pctx);
+    if (locked) pthread_mutex_unlock(&g_hud_mtx);
+    g_stc.surf = dst_surf;
+    g_stc.fgen = fgen;
+    c->ok = 1;
+}
+
+static void sv_try_stage(uint32_t flags)
+{
+    const sdr_shm3_t *m = g_shm3;
+    if (!m || !g_stage_back) return;
+    unsigned b = __atomic_load_n(&m->build_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+    if (b == __atomic_load_n(&m->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS) return;
+    const sdr_shm3_slot_t *sl = &m->slot[b];
+    uint32_t gen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+    if (gen == 0u || (sl->fmt & SHM3_FMT_UI)) return;
+    unsigned rr = __atomic_load_n(&sl->rows_ready, __ATOMIC_ACQUIRE);
+    if (gen != g_stc.gen || b != g_stc.slot) {
+        memset(&g_stc, 0, sizeof g_stc);
+        g_stc.gen = gen;
+        g_stc.slot = b;
+    }
+    if (sv_now_us() - __atomic_load_n(&g_last_stock_us, __ATOMIC_RELAXED) < 1000000L) return;
+    sv_scaler_prepare(&g_scl_stage, m, b, flags);
+    if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) return;
+    const sdr_scale_t *sc = &g_scl_stage.sc;
+    if (g_stc.done > 0 && (g_stc.src_h != sc->src_h || g_stc.field != sc->field ||
+                           g_stc.parity != sc->parity || g_stc.nearest != sc->nearest ||
+                           g_stc.out_x0 != sc->out_x0 || g_stc.out_w != sc->out_w)) {
+        g_stc.done = 0;
+        g_stc.surf = NULL;
+    }
+    int upto = sdr_scale_out_rows_ready(sc, (int)rr) / 3;
+    if (upto >= (int)SV_CANVAS_H) upto = (int)SV_CANVAS_H - 1;
+    if (upto <= g_stc.done) return;
+    sv_stage_ctx_t c = { &g_scl_stage, g_stc.done, upto, flags, 0 };
+    int rc = g_stage_back(sv_stage_back_cb, &c);
+    if (rc != 0 || !c.ok) {
+        g_stc.done = 0;
+        g_stc.surf = NULL;
+        return;
+    }
+    if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) {
+        memset(&g_stc, 0, sizeof g_stc);
+        return;
+    }
+    g_stc.done = upto;
+    g_stc.src_h = sc->src_h; g_stc.field = sc->field; g_stc.parity = sc->parity;
+    g_stc.nearest = sc->nearest; g_stc.out_x0 = sc->out_x0; g_stc.out_w = sc->out_w;
+}
+
+static int sv_stage_matches_commit(void)
+{
+    if (!g_shm3 || !g_cur_scl || g_stc.done <= 0) return 0;
+    const sdr_scale_t *sc = &g_cur_scl->sc;
+    return g_stc.gen == g_cur_gen && g_stc.slot == g_cur_slot &&
+           g_stc.src_h == sc->src_h && g_stc.field == sc->field && g_stc.parity == sc->parity &&
+           g_stc.nearest == sc->nearest && g_stc.out_x0 == sc->out_x0 && g_stc.out_w == sc->out_w;
 }
 
 static void sv_sync_popup_cb(void *arg)
@@ -1030,15 +1317,18 @@ static void sv_pre_push(void)
     sv_battery_poll_ew_thread();
     if (g_nsurf <= 0) return;
     __atomic_add_fetch(&g_stock_push_gen, 1UL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_stock_us, sv_now_us(), __ATOMIC_RELAXED);
 
     int fb_valid = __atomic_load_n(&g_fb_valid, __ATOMIC_ACQUIRE);
     int fb_has_menu = __atomic_load_n(&g_fb_has_menu, __ATOMIC_ACQUIRE);
     int direct_live = __atomic_load_n(&g_fb_direct_live, __ATOMIC_ACQUIRE);
+    int video_live = __atomic_load_n(&g_video_live, __ATOMIC_ACQUIRE);
 
     uint32_t *act = sv_get_verified_active_surf();
     uint32_t *one[1] = { act };
     uint32_t **dst_surfs = act ? one : g_surfs;
     int dst_nsurf = act ? 1 : g_nsurf;
+    long tp0 = sv_now_us();
 
     /* Case 1: Menu is open (or composited backbuffer is active) -> lock-free copy of
      * the latest complete, already-menu-composited front buffer (ZERO trylock failure!) */
@@ -1050,21 +1340,54 @@ static void sv_pre_push(void)
                 sv_wc_copy_u32(dst_surfs[i], src, (size_t)SV_FRAME_W * (size_t)SV_FRAME_H);
             }
             if (act) g_last_blit_surf = act;
+            __atomic_add_fetch(&g_prepush_blits, 1UL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_prepush_us_sum, (unsigned long)(sv_now_us() - tp0), __ATOMIC_RELAXED);
             return;
         }
     }
 
-    /* Case 2: Live Analog video in menu-closed fast path -> direct L1-row SHM full blit */
-    if (direct_live && g_shm && g_shm->magic == SV_SHM_MAGIC &&
-        (g_shm->mode == 1u || g_shm->mode == 2u)) {
-        int dummy = 0;
-        uint32_t idx = __atomic_load_n(&g_shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        int locked = (pthread_mutex_trylock(&g_hud_mtx) == 0);
-        sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, g_shm->pixels[idx], 0, (int)SV_CANVAS_H,
-                                     g_shm->flags, &dummy, locked ? &g_hud_cache : NULL);
-        if (locked) pthread_mutex_unlock(&g_hud_mtx);
-        if (act) g_last_blit_surf = act;
-        return;
+    /* Case 2: Live Analog video -> paint active SHM3/SHM2 slot guarded by g_shm_mtx so
+     * stock UI pushes never flash black AND unmap never races with pre-push. */
+    if ((direct_live || video_live) && pthread_mutex_trylock(&g_shm_mtx) == 0) {
+        const sdr_shm3_t *shm3 = g_shm3;
+        if (shm3 && __atomic_load_n(&shm3->magic, __ATOMIC_ACQUIRE) == SDR_SHM3_MAGIC &&
+            (shm3->mode == 1u || shm3->mode == 2u)) {
+            int dummy = 0;
+            unsigned s = __atomic_load_n(&shm3->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+            const sdr_shm3_slot_t *sl = &shm3->slot[s];
+            uint32_t gen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+            const sv_scaler_t *scl = NULL;
+            if (gen != 0u && !(sl->fmt & SHM3_FMT_UI)) {
+                sv_scaler_prepare(&g_scl_pre, shm3, s, shm3->flags);
+                scl = &g_scl_pre;
+            }
+            if (gen != 0u && (scl || (sl->w == SHM3_UI_W && sl->h == SHM3_UI_H))) {
+                int locked = (pthread_mutex_lock(&g_hud_mtx) == 0);
+                sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, shm3->pixels[s], 0, (int)SV_CANVAS_H,
+                                             shm3->flags, &dummy, locked ? &g_hud_cache : NULL, scl);
+                if (locked) pthread_mutex_unlock(&g_hud_mtx);
+                if (act) { g_last_blit_surf = act; if (scl) sv_black_probe(act, scl, 3); }
+                pthread_mutex_unlock(&g_shm_mtx);
+                __atomic_add_fetch(&g_prepush_blits, 1UL, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&g_prepush_us_sum, (unsigned long)(sv_now_us() - tp0), __ATOMIC_RELAXED);
+                return;
+            }
+        }
+        const sv_shm_buf_t *shm = g_shm;
+        if (direct_live && shm && shm->magic == SV_SHM_MAGIC && (shm->mode == 1u || shm->mode == 2u)) {
+            int dummy = 0;
+            uint32_t idx = __atomic_load_n(&shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
+            int locked = (pthread_mutex_lock(&g_hud_mtx) == 0);
+            sv_blit_3x_direct_surfs_band(dst_surfs, dst_nsurf, shm->pixels[idx], 0, (int)SV_CANVAS_H,
+                                         shm->flags, &dummy, locked ? &g_hud_cache : NULL, NULL);
+            if (locked) pthread_mutex_unlock(&g_hud_mtx);
+            pthread_mutex_unlock(&g_shm_mtx);
+            if (act) g_last_blit_surf = act;
+            __atomic_add_fetch(&g_prepush_blits, 1UL, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_prepush_us_sum, (unsigned long)(sv_now_us() - tp0), __ATOMIC_RELAXED);
+            return;
+        }
+        pthread_mutex_unlock(&g_shm_mtx);
     }
 
     /* Case 3: Modal RF setup / revert status popup */
@@ -1073,8 +1396,11 @@ static void sv_pre_push(void)
         const uint32_t *pfb = g_popup_fb[pf];
         if (pfb) {
             sv_sync_popup_cb((void *)pfb);
+            return;
         }
     }
+    if (video_live)
+        __atomic_add_fetch(&g_stock_through, 1UL, __ATOMIC_RELAXED);
 }
 
 static void sv_resolve_menu_api(void)
@@ -1107,17 +1433,68 @@ static struct {
 
 static void sv_unmap_shm(void)
 {
-    if (g_shm) {
-        munmap((void *)g_shm, sizeof(sv_shm_buf_t));
+    __atomic_store_n(&g_video_live, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_shm_mtx);
+    if (g_shm || g_shm3) {
+        munmap(g_shm ? (void *)g_shm : (void *)g_shm3, g_shm_map_len);
         g_shm = NULL;
+        g_shm3 = NULL;
+        g_shm_map_len = 0;
+        g_cur_scl = NULL;
     }
+    pthread_mutex_unlock(&g_shm_mtx);
+}
+
+static int sv_shm_mapped(void) { return g_shm != NULL || g_shm3 != NULL; }
+
+static volatile uint32_t *sv_pub_word(void)
+{
+    if (g_shm3) return (volatile uint32_t *)&g_shm3->pub_seq;
+    if (g_shm)  return (volatile uint32_t *)&g_shm->seq;
+    return NULL;
+}
+
+static uint32_t sv_pub_seq(void)
+{
+    volatile uint32_t *w = sv_pub_word();
+    return w ? __atomic_load_n(w, __ATOMIC_ACQUIRE) : 0u;
+}
+
+/* Configure a scaler for SHM3 slot `s`: 4:3 -> 1440 px centred (or 1280x960 NATIVE 2X for NTSC),
+ * 16:9 / ZOOM -> 1920 px full width. */
+static void sv_scaler_prepare(sv_scaler_t *scl, const sdr_shm3_t *m, unsigned s, uint32_t flags)
+{
+    const sdr_shm3_slot_t *sl = &m->slot[s % SHM3_NSLOTS];
+    unsigned w = sl->w, h = sl->h, stride = sl->stride;
+    if (w < 2u || w > SHM3_MAX_W) w = SHM3_MAX_W;
+    if (h < 1u || h > SHM3_MAX_H) h = 1u;
+    if (stride < w || stride > SHM3_MAX_W) stride = SHM3_MAX_W;
+    int is43 = (flags & 1u) ? 1 : 0;
+    unsigned fh = (sl->fmt & SHM3_FMT_FIELD) ? 2u * h : h;
+    int native = (is43 && m->scaler_mode == SHM3_SCALER_NATIVE2X && w == 640u &&
+                  fh >= 440u && fh <= 540u) ? 1 : 0;
+    if (native) {
+        sdr_scale_setup(&scl->sc, m->pixels[s % SHM3_NSLOTS], (int)w, (int)h, (int)stride,
+                        (sl->fmt & SHM3_FMT_FIELD) ? 1 : 0, (sl->fmt & SHM3_FMT_PARITY) ? 1 : 0,
+                        1, (int)(SV_FRAME_W - 2u * w) / 2, (int)(2u * w), (int)SV_FRAME_H);
+        sdr_scale_set_window(&scl->sc, ((int)SV_FRAME_H - 2 * (int)fh) / 2, 2 * (int)fh);
+    } else {
+        sdr_scale_setup(&scl->sc, m->pixels[s % SHM3_NSLOTS], (int)w, (int)h, (int)stride,
+                        (sl->fmt & SHM3_FMT_FIELD) ? 1 : 0, (sl->fmt & SHM3_FMT_PARITY) ? 1 : 0,
+                        (sl->fmt & SHM3_FMT_NEAREST) ? 1 : 0,
+                        is43 ? 240 : 0, is43 ? 1440 : (int)SV_FRAME_W, (int)SV_FRAME_H);
+    }
+    scl->ovl = m->ovl;
+    unsigned e = __atomic_add_fetch(&g_scl_epoch, 1u, __ATOMIC_RELAXED);
+    scl->epoch = e ? e : __atomic_add_fetch(&g_scl_epoch, 1u, __ATOMIC_RELAXED);
 }
 
 static long sv_now_ms(void);
 static int sv_file_exists(const char *p);
 static int sv_read_canvas(uint32_t last_seq, int *seq_changed);
 
-/* Zero-copy lock-free mmap() reader for /tmp/odji-sdr-shm.bin (10 ns atomic load, 0 I/O!) */
+/* Zero-copy lock-free mmap() reader for /tmp/odji-sdr-shm.bin (SHM3 native slots or legacy SHM2). */
 static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
                                      uint64_t *out_ts_us, int *out_dy0, int *out_dy1,
                                      uint32_t *out_flags, g3h_params_t *out_hud,
@@ -1129,25 +1506,36 @@ static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
     if (out_dy1) *out_dy1 = (int)SV_CANVAS_H;
     if (out_flags) *out_flags = 8u; /* full-frame default -> field_end=1 */
     if (out_hud) memset(out_hud, 0, sizeof(*out_hud));
+    g_cur_scl = NULL;
     long now = sv_now_ms();
 
-    if (!g_shm) {
+    if (!sv_shm_mapped()) {
         int fd = open(SV_SHM_PATH, O_RDONLY);
         if (fd >= 0) {
             struct stat st;
-            if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(sv_shm_buf_t)) {
-                void *m = mmap(NULL, sizeof(sv_shm_buf_t), PROT_READ, MAP_SHARED, fd, 0);
-                if (m != MAP_FAILED) {
-                    g_shm = (const sv_shm_buf_t *)m;
-                    g_shm_last_stat_ms = now;
-                    sv_log("mapped zero-copy SHM %s (%zu B)", SV_SHM_PATH, sizeof(sv_shm_buf_t));
+            if (fstat(fd, &st) == 0) {
+                size_t want = 0;
+                int v3 = 0;
+                if ((size_t)st.st_size >= sizeof(sdr_shm3_t)) { want = sizeof(sdr_shm3_t); v3 = 1; }
+                else if ((size_t)st.st_size >= sizeof(sv_shm_buf_t)) want = sizeof(sv_shm_buf_t);
+                if (want) {
+                    void *m = mmap(NULL, want, PROT_READ, MAP_SHARED, fd, 0);
+                    if (m != MAP_FAILED) {
+                        pthread_mutex_lock(&g_shm_mtx);
+                        if (v3) g_shm3 = (const sdr_shm3_t *)m;
+                        else    g_shm  = (const sv_shm_buf_t *)m;
+                        g_shm_map_len = want;
+                        pthread_mutex_unlock(&g_shm_mtx);
+                        g_shm_last_stat_ms = now;
+                        sv_log("mapped zero-copy SHM%s %s (%zu B)", v3 ? "3" : "2", SV_SHM_PATH, want);
+                    }
                 }
             }
             close(fd);
         }
     }
 
-    if (g_shm) {
+    if (sv_shm_mapped()) {
         if (now - g_shm_last_stat_ms >= 250L) {
             g_shm_last_stat_ms = now;
             if (!sv_file_exists(SV_SHM_PATH)) {
@@ -1155,7 +1543,52 @@ static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
                 return NULL;
             }
         }
+    }
+
+    if (g_shm3) {
+        const sdr_shm3_t *m = g_shm3;
+        g_pub_seen = __atomic_load_n(&m->pub_seq, __ATOMIC_ACQUIRE);
+        uint32_t seq = __atomic_load_n(&m->commit_seq, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&m->magic, __ATOMIC_ACQUIRE) != SDR_SHM3_MAGIC || (m->mode != 1u && m->mode != 2u)) {
+            sv_unmap_shm();
+            return NULL;
+        }
+        unsigned s = __atomic_load_n(&m->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+        const sdr_shm3_slot_t *sl = &m->slot[s];
+        uint32_t gen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+        if (gen == 0u) return NULL;
+        g_cur_slot = s;
+        g_cur_gen = gen;
+        if (out_seq) *out_seq = seq;
+        if (out_ts_us) *out_ts_us = m->frame_ts_us;
+        if (out_flags) *out_flags = m->flags;
+        if (out_hud) {
+            g3h_unpack_params(m->flags, m->hud_meta, m->ant_sel, m->signal_db,
+                              sv_battery_read_pct(now), out_hud);
+        }
+        if (seq != last_seq && seq != 0u && seq_changed) *seq_changed = 1;
+        if (sl->fmt & SHM3_FMT_UI) {
+            if (sl->w != SHM3_UI_W || sl->h != SHM3_UI_H) return NULL;
+            return m->pixels[s];
+        }
+        sv_scaler_prepare(&g_scl_live, m, s, m->flags);
+        if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) {
+            s = __atomic_load_n(&m->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+            sl = &m->slot[s];
+            gen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+            if (gen == 0u || (sl->fmt & SHM3_FMT_UI)) return NULL;
+            g_cur_slot = s;
+            g_cur_gen = gen;
+            sv_scaler_prepare(&g_scl_live, m, s, m->flags);
+            if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) return NULL;
+        }
+        g_cur_scl = &g_scl_live;
+        return m->pixels[s];
+    }
+
+    if (g_shm) {
         uint32_t seq = __atomic_load_n(&g_shm->seq, __ATOMIC_ACQUIRE);
+        g_pub_seen = seq;
         if (g_shm->magic != SV_SHM_MAGIC || g_shm->w != SV_CANVAS_W || g_shm->h != SV_CANVAS_H ||
             (g_shm->mode != 1u && g_shm->mode != 2u)) {
             sv_unmap_shm();
@@ -1483,10 +1916,14 @@ static void *sv_worker_main(void *arg)
 {
     (void)arg;
     setpriority(PRIO_PROCESS, 0, -10); /* equal to s2_sdr_daemon demod (-10), below USB3 (-16) */
+    sv_set_rt_fifo();
     sleep(3); /* allow dji_glasses + display-hook to settle */
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     g_push_sync = (int (*)(void (*)(void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_sync");
     g_push_flip = (int (*)(void (*)(uint32_t *, int, void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_flip");
+    g_flip_gen_fn = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_flip_gen");
+    g_stage_back = (int (*)(void (*)(uint32_t *, uint32_t, void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_stage_back");
+    if (!g_flip_gen_fn) g_stage_back = NULL;
     g_set_sdr_pre_push = (void (*)(void (*)(void)))dlsym(RTLD_DEFAULT, "odji_display_hook_set_sdr_pre_push");
     g_notify_analog_present = (void (*)(uint64_t, int, int, int))dlsym(RTLD_DEFAULT, "odji_display_hook_notify_analog_present");
     g_get_active_surf = (uint32_t *(*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_get_active_surface");
@@ -1530,8 +1967,25 @@ static void *sv_worker_main(void *arg)
     int pillar_cleared = 0;
     uint32_t prev_layout_flags = 0xffffffffu;
     unsigned long last_stock_gen = 0;
+    long last_hk_us = 0;
+    long t_wake_us = 0;
+    long perf_sum_wake_us = 0, perf_wake_cnt = 0, perf_sum_pre_us = 0, perf_pre_cnt = 0;
+    unsigned long perf_seq_gaps = 0, perf_torn = 0;
+    unsigned long perf_lat_hist[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    unsigned long perf_stock0 = __atomic_load_n(&g_stock_push_gen, __ATOMIC_RELAXED);
+    unsigned long perf_pp0 = __atomic_load_n(&g_prepush_blits, __ATOMIC_RELAXED);
+    unsigned long perf_ppus0 = __atomic_load_n(&g_prepush_us_sum, __ATOMIC_RELAXED);
+    int32_t hud_sig_shown = -1000000;
+    long last_frame_ms = 0L;
 
     while (g_run) {
+        /* If a committed frame is waiting, present it FIRST and defer housekeeping syscalls
+         * to <= 50 Hz so poll/stat overhead never adds wake-to-push jitter. */
+        long hk_now_us = sv_now_us();
+        int frame_pending = (video_active && !popup_active && sv_shm_mapped() &&
+                             sv_pub_seq() != g_pub_seen);
+        if (!frame_pending || hk_now_us - last_hk_us >= 20000L) {
+        last_hk_us = hk_now_us;
         long now = sv_now_ms();
         if ((evfds[0] < 0 || evfds[1] < 0 || evfds[2] < 0 || !g_menu_ver || !g_menu_composite) &&
             (now - last_ev_scan >= 300L)) {
@@ -1557,6 +2011,7 @@ static void *sv_worker_main(void *arg)
         sv_popup_t pop;
         if (g_nsurf > 0 && sv_read_popup(&pop)) {
             if (video_active) {
+                __atomic_store_n(&g_video_live, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
@@ -1601,6 +2056,7 @@ static void *sv_worker_main(void *arg)
         /* 2. Explicitly disabled -> restore stock surface */
         if (sv_file_exists(SV_DISABLE_FLAG)) {
             if (video_active) {
+                __atomic_store_n(&g_video_live, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
@@ -1614,6 +2070,7 @@ static void *sv_worker_main(void *arg)
             usleep(50000);
             continue;
         }
+        } /* housekeeping gate */
 
         /* 3. Live full-screen 3x NEON Analog FPV video from zero-copy mmap() SHM
          *    + 3-thread dirty-band beam-racing blit + lock-free menu compositing */
@@ -1629,12 +2086,21 @@ static void *sv_worker_main(void *arg)
                                                      &hud_params, &seq_changed)
                                      : NULL;
         if (src_px) {
-            pthread_mutex_lock(&g_hud_mtx);
-            g3h_update_cache(&g_hud_cache, &hud_params);
-            pthread_mutex_unlock(&g_hud_mtx);
+            last_frame_ms = sv_now_ms();
+            /* +-1 dB hysteresis: RSSI jitter must not re-render HUD sprite every field */
+            if (hud_params.sig_db - hud_sig_shown <= 1 && hud_sig_shown - hud_params.sig_db <= 1)
+                hud_params.sig_db = hud_sig_shown;
+            else
+                hud_sig_shown = hud_params.sig_db;
+            int hud_done = 0;
             if (!video_active) {
+                pthread_mutex_lock(&g_hud_mtx);
+                g3h_update_cache(&g_hud_cache, &hud_params);
+                pthread_mutex_unlock(&g_hud_mtx);
+                hud_done = 1;
                 sv_save_video_bg();
                 video_active = 1;
+                __atomic_store_n(&g_video_live, 1, __ATOMIC_RELEASE);
                 last_seq = 0;
                 last_menu_ver = 0;
                 seq_changed = 1;
@@ -1650,6 +2116,9 @@ static void *sv_worker_main(void *arg)
                 perf_frames = 0;
             }
             unsigned long cur_menu_ver = g_menu_ver ? g_menu_ver() : 0UL;
+            if (!seq_changed && video_active && g_cur_scl && cur_menu_ver == 0UL && prev_my1 == 0) {
+                sv_try_stage(shm_flags); /* scale decoded strips 0..2 into back buffer now */
+            }
             if (seq_changed || cur_menu_ver != last_menu_ver) {
                 if (perf_frames == 0UL) perf_win_start_us = sv_now_us();
                 int menu_just_toggled = ((cur_menu_ver != 0UL) != (last_menu_ver != 0UL));
@@ -1661,11 +2130,6 @@ static void *sv_worker_main(void *arg)
                 long t1 = t0, t2 = t0, t3 = t0;
                 int used_single = 0;
                 if (cur_menu_ver == 0UL && prev_my1 == 0 && seq_changed && !menu_just_toggled) {
-                    /* FAST PATH (live flying, no menu): 2-core direct L1-row NEON 3x dirty-band
-                     * straight into single active DMA-BUF under g_push_mtx (~1.5 ms/quarter-strip!).
-                     * Anti-cascade catchup: if exactly 1 strip was skipped (seq_gap == 2), blit ONLY
-                     * the missed strip + current strip (~180 rows = ~3.0 ms < 5 ms strip!) instead of
-                     * forcing all 360 rows, preventing feedback cascades completely! */
                     __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_fb_direct_live, 1, __ATOMIC_RELEASE);
                     sv_direct_ctx_t dctx;
@@ -1676,9 +2140,9 @@ static void *sv_worker_main(void *arg)
                     dctx.extra_y1 = 0;
                     if (seq_gap == 2u) {
                         if (prev_dy1 > 0 && prev_dy1 < dirty_y0) {
-                            dctx.dirty_y0 = prev_dy1; /* contiguous 2-strip catchup */
+                            dctx.dirty_y0 = prev_dy1;
                         } else if (prev_dy1 > 0 && prev_dy1 < (int)SV_CANVAS_H && dirty_y0 == 0) {
-                            dctx.extra_y0 = prev_dy1; /* wrapped tail strip [prev_dy1..360) + [0..90) */
+                            dctx.extra_y0 = prev_dy1;
                             dctx.extra_y1 = (int)SV_CANVAS_H;
                         } else {
                             dctx.dirty_y0 = 0;
@@ -1688,9 +2152,9 @@ static void *sv_worker_main(void *arg)
                         dctx.dirty_y0 = 0;
                         dctx.dirty_y1 = (int)SV_CANVAS_H;
                     }
-                    uint32_t layout_flags = shm_flags & (1u | 16u | 32u | 64u | (3u << 10) | (1u << 15) | (3u << 16));
+                    uint32_t layout_flags = (shm_flags & (1u | 16u | 32u | 64u | (3u << 10) | (1u << 15) | (3u << 16))) |
+                                            (g_shm3 ? ((g_shm3->scaler_mode & 3u) << 24) : 0u);
                     if (layout_flags != prev_layout_flags) {
-                        /* Aspect or HUD side/layout/size changed -> clear old pillarboxes cleanly once */
                         pillar_cleared = 0;
                         prev_layout_flags = layout_flags;
                     }
@@ -1698,6 +2162,17 @@ static void *sv_worker_main(void *arg)
                     dctx.pillar_cleared = &pillar_cleared;
                     dctx.used_single = 0;
                     dctx.blit_end_us = t0;
+                    dctx.scl = g_cur_scl;
+                    dctx.stage_y0 = 0;
+                    dctx.stage_surf = NULL;
+                    dctx.stage_fgen = 0u;
+                    dctx.staged_used = 0;
+                    if (sv_stage_matches_commit()) {
+                        dctx.stage_y0 = g_stc.done;
+                        dctx.stage_surf = g_stc.surf;
+                        dctx.stage_fgen = g_stc.fgen;
+                    }
+                    memset(&g_stc, 0, sizeof g_stc);
                     if (g_push_flip) {
                         g_push_flip(sv_sync_direct_flip_cb, &dctx);
                     } else if (g_push_sync) {
@@ -1707,6 +2182,9 @@ static void *sv_worker_main(void *arg)
                         if (g_repush) g_repush();
                     }
                     used_single = dctx.used_single;
+                    if (dctx.staged_used) __atomic_add_fetch(&g_staged_commits, 1UL, __ATOMIC_RELAXED);
+                    if (g_cur_scl && g_last_blit_surf)
+                        sv_black_probe(g_last_blit_surf, g_cur_scl, dctx.staged_used ? 1 : 0);
                     prev_dy1 = dirty_y1;
                     t1 = t2 = t3 = (dctx.blit_end_us >= t0) ? dctx.blit_end_us : sv_now_us();
                 } else {
@@ -1718,12 +2196,16 @@ static void *sv_worker_main(void *arg)
                     int stock_ticked = (cur_stock_gen != last_stock_gen);
                     last_stock_gen = cur_stock_gen;
 
-                    /* Always build a 100% clean full 1920x1080 frame in g_framebuf[back]
-                     * across 3 cores (~0.7 ms in cached RAM, ZERO locks held!). */
-                    sv_up_par_t upctx = { dst_fb, src_px };
+                    const sv_scaler_t *mscl = NULL;
+                    if (g_cur_scl && g_shm3) {
+                        sv_scaler_prepare(&g_scl_menu, g_shm3, g_cur_slot, shm_flags);
+                        mscl = &g_scl_menu;
+                    }
+                    sv_up_par_t upctx = { dst_fb, src_px, mscl };
                     sv_par_dispatch(0, (int)SV_CANVAS_H, sv_up_par_slice, &upctx);
                     pthread_mutex_lock(&g_hud_mtx);
-                    g3h_composite_band(&g_hud_cache, &dst_fb, 1, src_px, 0, (int)SV_CANVAS_H);
+                    if (mscl) g3h_blend_band_inplace(&g_hud_cache, dst_fb, 0, (int)SV_FRAME_H);
+                    else      g3h_composite_band(&g_hud_cache, &dst_fb, 1, src_px, 0, (int)SV_CANVAS_H);
                     pthread_mutex_unlock(&g_hud_mtx);
                     t1 = sv_now_us();
 
@@ -1796,30 +2278,88 @@ static void *sv_worker_main(void *arg)
                 perf_sum_repush_us += (t4 - t3);
                 if (frame_ts_us > 0ULL && (uint64_t)t4 >= frame_ts_us) {
                     long lat = (long)((uint64_t)t4 - frame_ts_us);
-                    if (lat < 500000L) { perf_sum_lat_us += lat; perf_lat_cnt++; }
+                    if (lat < 500000L) {
+                        perf_sum_lat_us += lat; perf_lat_cnt++;
+                        int hb = (lat < 2000L) ? 0 : (lat < 4000L) ? 1 : (lat < 6000L) ? 2 :
+                                 (lat < 8000L) ? 3 : (lat < 12000L) ? 4 : (lat < 16000L) ? 5 :
+                                 (lat < 25000L) ? 6 : 7;
+                        perf_lat_hist[hb]++;
+                    }
+                }
+                if (t_wake_us > 0L && t0 >= t_wake_us && t0 - t_wake_us < 100000L) {
+                    perf_sum_pre_us += t0 - t_wake_us; perf_pre_cnt++;
+                    if (frame_ts_us > 0ULL && (uint64_t)t_wake_us >= frame_ts_us &&
+                        (uint64_t)t_wake_us - frame_ts_us < 100000ULL) {
+                        perf_sum_wake_us += (long)((uint64_t)t_wake_us - frame_ts_us); perf_wake_cnt++;
+                    }
+                }
+                t_wake_us = 0L;
+                if (seq_gap > 1u) perf_seq_gaps += seq_gap - 1u;
+                if (seq_changed && g_shm &&
+                    __atomic_load_n(&g_shm->seq, __ATOMIC_ACQUIRE) - cur_seq >= 2u) {
+                    perf_torn++;
+                }
+                if (seq_changed && g_shm3 &&
+                    __atomic_load_n(&g_shm3->slot[g_cur_slot].gen, __ATOMIC_ACQUIRE) != g_cur_gen) {
+                    perf_torn++;
                 }
                 if (tot > perf_max_tot_us) perf_max_tot_us = tot;
                 if (++perf_frames >= 120UL) {
                     long win_us = t4 - perf_win_start_us;
                     long fps_x10 = (win_us > 0) ? (1200000000L / win_us) : 0L;
                     long avg_lat = perf_lat_cnt ? (perf_sum_lat_us / perf_lat_cnt) : 0L;
-                    sv_log("perf (120f, %ld.%ldfps, shm->oled=%ldus, menu=%d, surfs=%d, 1surf=%d): up=%ldus menu=%ldus dma=%ldus repush=%ldus max=%ldus",
-                           fps_x10 / 10L, fps_x10 % 10L, avg_lat,
+                    static const int hb_ms[8] = { 2, 4, 6, 8, 12, 16, 25, 999 };
+                    unsigned long p95_need = (unsigned long)perf_lat_cnt - (unsigned long)perf_lat_cnt / 20UL;
+                    unsigned long acc = 0UL;
+                    int p95_ms = 0;
+                    for (int k = 0; k < 8; k++) {
+                        acc += perf_lat_hist[k];
+                        if (acc >= p95_need && perf_lat_cnt > 0) { p95_ms = hb_ms[k]; break; }
+                    }
+                    unsigned long st_now = __atomic_load_n(&g_stock_push_gen, __ATOMIC_RELAXED);
+                    unsigned long pp_now = __atomic_load_n(&g_prepush_blits, __ATOMIC_RELAXED);
+                    unsigned long ppus_now = __atomic_load_n(&g_prepush_us_sum, __ATOMIC_RELAXED);
+                    unsigned long pp_n = pp_now - perf_pp0;
+                    long stock_x10 = (win_us > 0) ? (long)((st_now - perf_stock0) * 10000000UL / (unsigned long)win_us) : 0L;
+                    sv_log("perf (120f, %ld.%ldfps, shm->oled=%ldus p95<%dms, menu=%d, surfs=%d, 1surf=%d): up=%ldus menu=%ldus dma=%ldus repush=%ldus max=%ldus | wake=%ldus pre=%ldus gaps=%lu torn=%lu stock=%ld.%ld/s prepush=%lu(%ldus) staged=%lu shm=%d blk=%lu/%lu/%lu/%lu stk=%lu",
+                           fps_x10 / 10L, fps_x10 % 10L, avg_lat, p95_ms,
                            cur_menu_ver != 0UL ? 1 : 0, g_nsurf, used_single,
                            perf_sum_up_us / 120L, perf_sum_menu_us / 120L,
                            perf_sum_dma_us / 120L, perf_sum_repush_us / 120L,
-                           perf_max_tot_us);
+                           perf_max_tot_us,
+                           perf_wake_cnt ? perf_sum_wake_us / perf_wake_cnt : 0L,
+                           perf_pre_cnt ? perf_sum_pre_us / perf_pre_cnt : 0L,
+                           perf_seq_gaps, perf_torn, stock_x10 / 10L, stock_x10 % 10L,
+                           pp_n, pp_n ? (long)((ppus_now - perf_ppus0) / pp_n) : 0L,
+                           __atomic_exchange_n(&g_staged_commits, 0UL, __ATOMIC_RELAXED),
+                           g_shm3 ? 3 : (g_shm ? 2 : 0),
+                           __atomic_exchange_n(&g_blk_ev[0], 0UL, __ATOMIC_RELAXED),
+                           __atomic_exchange_n(&g_blk_ev[1], 0UL, __ATOMIC_RELAXED),
+                           __atomic_exchange_n(&g_blk_ev[2], 0UL, __ATOMIC_RELAXED),
+                           __atomic_exchange_n(&g_blk_ev[3], 0UL, __ATOMIC_RELAXED),
+                           __atomic_exchange_n(&g_stock_through, 0UL, __ATOMIC_RELAXED));
                     perf_frames = 0;
                     perf_sum_up_us = perf_sum_menu_us = perf_sum_dma_us = perf_sum_repush_us = 0;
                     perf_sum_lat_us = perf_lat_cnt = 0;
                     perf_max_tot_us = 0;
                     perf_win_start_us = t4;
+                    perf_sum_wake_us = perf_wake_cnt = perf_sum_pre_us = perf_pre_cnt = 0;
+                    perf_seq_gaps = perf_torn = 0UL;
+                    for (int k = 0; k < 8; k++) perf_lat_hist[k] = 0UL;
+                    perf_stock0 = st_now; perf_pp0 = pp_now; perf_ppus0 = ppus_now;
                 }
             }
-        } else if (video_active) {
+            if (!hud_done && pthread_mutex_trylock(&g_hud_mtx) == 0) {
+                g3h_update_cache(&g_hud_cache, &hud_params);
+                pthread_mutex_unlock(&g_hud_mtx);
+            }
+        } else if (video_active && (!sv_shm_mapped() || sv_now_ms() - last_frame_ms >= 500L)) {
+            /* Keep last frame on panel up to 500 ms during transient slot rebuilds instead of
+             * restoring the stock black background on a single empty poll. */
             __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_video_live, 0, __ATOMIC_RELEASE);
             if (g_notify_analog_present) g_notify_analog_present(0ULL, 0, 0, 0);
             sv_restore_video_bg();
             sv_unmap_shm();
@@ -1829,12 +2369,12 @@ static void *sv_worker_main(void *arg)
             prev_my0 = prev_my1 = 0;
         }
 
-        if (video_active && g_shm) {
-            /* Cross-process FUTEX_WAIT on g_shm->seq (< 30 us wake when s2_sdr_daemon commits!)
-             * with 8 ms timeout so buttons & menu opens stay responsive at >= 125 Hz even if paused. */
+        if (video_active && sv_shm_mapped()) {
+            /* Cross-process FUTEX_WAIT on publish word (SHM3 pub_seq / SHM2 seq). */
 #ifdef SYS_futex
             struct timespec fts = { 0, 8000000L };
-            long fr = syscall(SYS_futex, (uint32_t *)&g_shm->seq, SV_FUTEX_WAIT, last_seq, &fts, NULL, 0);
+            long fr = syscall(SYS_futex, (uint32_t *)sv_pub_word(), SV_FUTEX_WAIT, g_pub_seen, &fts, NULL, 0);
+            t_wake_us = sv_now_us();
             if (fr < 0 && errno != EAGAIN && errno != ETIMEDOUT && errno != EINTR) {
                 usleep(500);
             }
@@ -1846,6 +2386,7 @@ static void *sv_worker_main(void *arg)
         }
     }
 
+    __atomic_store_n(&g_video_live, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
@@ -1880,6 +2421,7 @@ static int sv_is_ui(void)
 static int sv_init(void)
 {
     if (!sv_is_ui()) return 0;
+    sv_log("init: AnalG3N v" ANALG3N_VERSION);
     g_run = 1;
     if (pthread_create(&g_worker, NULL, sv_worker_main, NULL) != 0) {
         g_run = 0;
@@ -1898,7 +2440,7 @@ static void sv_exit(void)
 
 static const odji_mod_t g_mod = {
     .name        = "sdr-view",
-    .version     = "0.3.0",
+    .version     = ANALG3N_VERSION,
     .api_version = ODJI_MOD_API_VERSION,
     .init        = sv_init,
     .exit        = sv_exit,

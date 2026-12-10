@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-AnalG3N — One-Click Permanent Analog FPV & QoL Installer (v9.1)
+AnalG3N - One-Click Permanent Analog FPV & QoL Installer
+(version: payload/VERSION, generated from mods/analg3n_version.h)
 https://codeberg.org/yi5/AnalG3N (based on OpenDJI, MIT License)
 for DJI Goggles 3 (e3t_zv902, Firmware 01.00.1600 / 10.00.67.17).
 
@@ -15,7 +16,7 @@ Features:
      so writes are routed through the dji_services domain (blackbox RCE, the same
      two-domain path as tools/root/vendor_push.py) with no manual steps. Remounts
      /vendor back to ro and aborts only if neither domain can write.
-  5. Upgrades or freshly installs the complete permanent /vendor/odji v9.1
+  5. Upgrades or freshly installs the complete permanent /vendor/odji
      AnalG3N Analog FPV & QoL stack (zero /system writes, zero proprietary DJI blobs shipped):
        - Full local + on-device backup of stock /vendor/lib64/gps.default.so
        - Surgical 18-byte DT_NEEDED patch (libandroid_net.so -> /vendor/odji/b.so)
@@ -37,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +47,29 @@ ROOT = Path(__file__).resolve().parent
 PAYLOAD_DIR = ROOT / "payload"
 BACKUPS_DIR = ROOT / "backups"
 TOOLS_DIR = ROOT / "tools" if (ROOT / "tools" / "duml").is_dir() else (ROOT.parent / "tools" / "duml")
+
+
+def read_analg3n_version(payload_dir: Path = PAYLOAD_DIR, repo_root: Path = ROOT.parent) -> str:
+    """Release version of the payload being installed.
+
+    Only payload/VERSION counts: build_payload.sh writes it next to the binaries it
+    built. Without it the payload is a prebuilt of unknown build, so it is reported as
+    9.1-unversioned rather than borrowing the source header's number. repo_root is kept
+    for callers/tests. The value is written on the goggles through a shell command, so
+    only [0-9A-Za-z.-] is accepted.
+    """
+    _ = repo_root
+    ok_ver = re.compile(r"[0-9][0-9A-Za-z.\-]{0,31}")
+    try:
+        v = (payload_dir / "VERSION").read_text(encoding="utf-8").strip()
+        if ok_ver.fullmatch(v):
+            return v
+    except OSError:
+        pass
+    return "9.1-unversioned"
+
+
+VERSION = read_analg3n_version()
 
 # Verified Goggles 3 (e3t_zv902) target signature
 EXPECTED_DEVICE = "e3t_zv902"
@@ -119,7 +144,7 @@ def fail(msg: str) -> None:
 
 def banner() -> None:
     print(c("36;1", "=" * 68))
-    print(c("36;1", "   AnalG3N — DJI Goggles 3 Analog FPV & QoL Installer (v9.1)"))
+    print(c("36;1", f"   AnalG3N - DJI Goggles 3 Analog FPV & QoL Installer (v{VERSION})"))
     print(c("36;1", "   https://codeberg.org/yi5/AnalG3N | Based on OpenDJI | RX-Only"))
     print(c("36;1", "=" * 68))
     print()
@@ -367,6 +392,39 @@ class Adb:
             raise RuntimeError(f"adb pull failed ({src} -> {dst}):\n{r.stdout}{r.stderr}")
 
 
+def is_script(path: Path) -> bool:
+    """Shell scripts run on the goggles (Android mksh) and break on CRLF line endings."""
+    if path.suffix in (".sh", ".command"):
+        return True
+    try:
+        with path.open("rb") as f:
+            return f.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def payload_bytes(path: Path) -> bytes:
+    """Exact bytes deployed to the goggles: scripts with LF endings, everything else as-is.
+
+    A Windows checkout with core.autocrlf=true gives .sh files CRLF endings; pushed as-is,
+    s2_rf_switch.sh fails with "syntax error: unexpected 'do'" and analog never starts.
+    """
+    data = path.read_bytes()
+    return data.replace(b"\r\n", b"\n") if is_script(path) else data
+
+
+def push_payload_file(adb, src: Path, dst: str) -> None:
+    """adb push, normalizing scripts to LF through a temp copy (source is never modified)."""
+    data = payload_bytes(src)
+    if data == src.read_bytes():
+        adb.push(src, dst)
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        norm = Path(tmp) / src.name
+        norm.write_bytes(data)
+        adb.push(norm, dst)
+
+
 def file_md5(path: Path) -> str:
     h = hashlib.md5()
     with path.open("rb") as f:
@@ -551,6 +609,7 @@ def wait_for_goggles_adb_root(adb_bin: str, serial: str | None, skip_fw_check: b
 
 REQUIRED_PAYLOAD = [
     "s2_ap_hook_g3.bin",
+    "s2_cp_hook_g3.bin",
     "s2_ap_hook.bin",
     "s2_sdr_daemon",
     "s2_usb3_ctl",
@@ -573,17 +632,23 @@ REQUIRED_PAYLOAD = [
 
 
 def verify_local_payload() -> dict[str, str]:
-    info("Verifying local v9.1 AnalG3N installer payload...")
+    info(f"Verifying local v{VERSION} AnalG3N installer payload...")
     hashes: dict[str, str] = {}
     for rel in REQUIRED_PAYLOAD:
         p = PAYLOAD_DIR / rel
         if not p.is_file():
             raise SystemExit(f"ERROR: Missing payload file: {p}")
-        hashes[rel] = file_md5(p)
+        hashes[rel] = hashlib.md5(payload_bytes(p)).hexdigest()
     hook_sz = (PAYLOAD_DIR / "s2_ap_hook_g3.bin").stat().st_size
     if hook_sz > 16384:
         raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 16 KiB limit ({hook_sz} > 16384 B)")
-    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (M7 hook: {hook_sz} B <= 16384 B).")
+    cp_sz = (PAYLOAD_DIR / "s2_cp_hook_g3.bin").stat().st_size
+    if cp_sz > 6912:
+        raise SystemExit(f"ERROR: s2_cp_hook_g3.bin exceeds 6912 B CP ITCM limit ({cp_sz} > 6912 B)")
+    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (AP hook: {hook_sz} B <= 16384 B, CP DSP hook: {cp_sz} B <= 6912 B).")
+    if VERSION.endswith("-unversioned"):
+        warn("payload/VERSION is missing: these binaries were not built by build_payload.sh,"
+             " so they may not match the current source. Run installer/build_payload.sh first.")
     return hashes
 
 
@@ -947,11 +1012,14 @@ def run_install(
     # dji_services domain can read it (it cannot read /data/local/tmp shell_data_file),
     # so the same staging dir works whichever domain performs the /vendor write.
     stage = "/data/dji/odji_install_stage"
-    info("Pushing AnalG3N v9.1 files to temporary staging folder on the goggles...")
+    prev = adb.shell("cat /vendor/odji/VERSION 2>/dev/null", check=False).stdout.strip()
+    info(f"AnalG3N on the goggles now: {('v' + prev) if prev else 'none, or pre-versioned'}"
+         f" -> installing v{VERSION}")
+    info(f"Pushing AnalG3N v{VERSION} files to temporary staging folder on the goggles...")
     adb.shell(f"mkdir -p /data/dji; rm -rf {stage} && mkdir -p {stage}/mods {stage}/themes {stage}/bg /data/local/tmp/odji_backup")
 
     for rel in REQUIRED_PAYLOAD:
-        adb.push(PAYLOAD_DIR / rel, f"{stage}/{rel}")
+        push_payload_file(adb, PAYLOAD_DIR / rel, f"{stage}/{rel}")
     themes_src = PAYLOAD_DIR / "themes"
     if themes_src.is_dir():
         for entry in sorted(themes_src.iterdir()):
@@ -968,13 +1036,14 @@ def run_install(
     ok("All files staged on the goggles.")
 
     # Phase 1: Install /vendor/odji/* (WITHOUT touching /vendor/lib64/gps.default.so yet!)
-    info("Installing /vendor/odji/ (AnalG3N v9.1 low-latency stack + QoL mods + wallpapers + boot hook)...")
+    info(f"Installing /vendor/odji/ (AnalG3N v{VERSION} low-latency stack + QoL mods + wallpapers + boot hook)...")
     # One command per line (no `\` continuations): vendor_write joins these with
     # ` && ` when the dji_services RCE performs the write. chcon is `|| true`
     # because files created by dji_services already inherit the vendor_file label.
     install_odji_cmd = f"""rm -rf /vendor/odji
 mkdir -p /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg
 cp {stage}/s2_ap_hook_g3.bin /vendor/odji/
+cp {stage}/s2_cp_hook_g3.bin /vendor/odji/
 cp {stage}/s2_ap_hook.bin /vendor/odji/
 cp {stage}/s2_sdr_daemon /vendor/odji/
 cp {stage}/s2_usb3_ctl /vendor/odji/
@@ -988,8 +1057,9 @@ cp {stage}/gps.default.so.stock /vendor/odji/
 cp {stage}/mods/*.so /vendor/odji/mods/
 sh -c "cp -r {stage}/themes/* /vendor/odji/themes/ 2>/dev/null || true"
 sh -c "cp {stage}/bg/*.jpg /vendor/odji/bg/ 2>/dev/null || true"
+sh -c "echo {VERSION} > /vendor/odji/VERSION"
 chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/die_probe /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
-chmod 644 /vendor/odji/*.bin /vendor/odji/b.so /vendor/odji/libodji_loader.so /vendor/odji/gps.default.so.stock /vendor/odji/mods/*.so
+chmod 644 /vendor/odji/*.bin /vendor/odji/b.so /vendor/odji/libodji_loader.so /vendor/odji/gps.default.so.stock /vendor/odji/mods/*.so /vendor/odji/VERSION
 sh -c "chmod 644 /vendor/odji/bg/*.jpg 2>/dev/null || true"
 sh -c "chcon -R u:object_r:vendor_file:s0 /vendor/odji || true\""""
     vendor_write(adb, install_odji_cmd, keep_ro=True)
@@ -1087,7 +1157,8 @@ mv -f /vendor/lib64/gps.default.so.new /vendor/lib64/gps.default.so""", keep_ro=
 
     print()
     print(c("32;1", "=" * 68))
-    print(c("32;1", "  DONE! AnalG3N (v9.1, based on OpenDJI) is installed!"))
+    print(c("32;1", f"  DONE! AnalG3N (v{VERSION}, based on OpenDJI) is installed!"))
+    print(c("32;1", "  Check it on the goggles: AnalG3N menu > SYSTEM & LOGS > VERSION"))
     print(c("32;1", "=" * 68))
     print("  In-goggles usage (no PC required):")
     print("    1. Power on normally (boots 100% into stock DJI O4 with QoL active)")
@@ -1330,7 +1401,7 @@ def run_recover(adb: Adb) -> None:
 def run_recovery_menu(adb: Adb, hashes: dict[str, str], dry_run: bool, skip_fw_check: bool, assume_yes: bool) -> None:
     print(c("36;1", "  Maintenance & Recovery Menu:"))
     print("    [1] Uninstall        — Remove completely & restore 100% stock /vendor")
-    print("    [2] Reinstall/Repair — Cleanly reinstall v9.1 (repairs files, SELinux, crash guard)")
+    print(f"    [2] Reinstall/Repair - Cleanly reinstall v{VERSION} (repairs files, SELinux, crash guard)")
     print("    [3] Backup Restore   — Emergency stock restore from backup (or 18-byte inverse)")
     print("    [4] Show Status      — Read-only device, firmware & RF status check")
     print("    [5] Recover          — Unstick USB/OTG mode & restore stock (power-cycle guide)")
@@ -1357,6 +1428,8 @@ def run_status(adb: Adb) -> None:
     print(adb.shell(
         "echo \"Device  : $(getprop ro.product.device)\"; "
         "echo \"Firmware: $(getprop ro.dji.build.version) (inc $(getprop ro.build.version.incremental))\"; "
+        "echo \"AnalG3N : $(cat /vendor/odji/VERSION 2>/dev/null || echo 'not installed, or pre-versioned')\"; "
+        "echo \"SDR     : $(grep ^version= /data/local/tmp/odji/analog.status 2>/dev/null || echo 'version= not reported (daemon not running or older)')\"; "
         "echo \"RF-State: $(/vendor/odji/s2_rf_switch.sh status 2>/dev/null || echo 'not installed')\"; "
         "echo \"/vendor : $(mount | grep ' /vendor ')\"; "
         "echo \"Hook    : $(ls -la /vendor/odji/b.so 2>/dev/null || echo 'not installed')\"; "
@@ -1367,10 +1440,10 @@ def run_status(adb: Adb) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AnalG3N Permanent Analog FPV & QoL Installer (v9.1)")
+    ap = argparse.ArgumentParser(description=f"AnalG3N Permanent Analog FPV & QoL Installer (v{VERSION})")
     ap.add_argument("--dry-run", action="store_true", help="Verify device & create backup only, write nothing to /vendor")
     ap.add_argument("--uninstall", action="store_true", help="Remove /vendor/odji and restore stock /vendor")
-    ap.add_argument("--reinstall", action="store_true", help="Cleanly reinstall / repair v9.1 (files, SELinux, crash guard)")
+    ap.add_argument("--reinstall", action="store_true", help=f"Cleanly reinstall / repair v{VERSION} (files, SELinux, crash guard)")
     ap.add_argument("--restore-backup", nargs="?", const="", default=None, metavar="PATH",
                     help="Emergency restore of stock gps.default.so from backup (or 18-byte inverse)")
     ap.add_argument("--menu", action="store_true", help="Interactive menu (Uninstall / Reinstall / Backup Restore / Status / Recover)")

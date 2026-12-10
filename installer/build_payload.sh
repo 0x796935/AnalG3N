@@ -21,7 +21,12 @@ fi
 
 echo "[3/3] Staging fresh open-source binaries into installer/payload/..."
 mkdir -p "$PAY/mods" "$PAY/themes" "$PAY/bg"
+# Release version (single source: mods/analg3n_version.h); installed as /vendor/odji/VERSION.
+VER="$(sed -n 's/^#define ANALG3N_VERSION "\([^"]*\)".*/\1/p' "$ROOT/mods/analg3n_version.h" | tr -d '\r')"
+[ -n "$VER" ] || { echo "ERROR: ANALG3N_VERSION not found in mods/analg3n_version.h" >&2; exit 1; }
+printf '%s\n' "$VER" > "$PAY/VERSION"
 cp "$ROOT/sdr/s2_ap_hook_g3.bin" "$PAY/"
+cp "$ROOT/sdr/s2_cp_hook_g3.bin" "$PAY/"
 cp "$ROOT/sdr/s2_ap_hook.bin" "$PAY/"
 cp "$ROOT/sdr/s2_sdr_daemon" "$PAY/"
 cp "$ROOT/sdr/s2_usb3_ctl" "$PAY/"
@@ -38,4 +43,4 @@ cp -r "$ROOT/mods/mods/analog-menu/themes/"* "$PAY/themes/"
 rm -f "$PAY/bg/"*.jpg
 cp "$ROOT/mods/mods/analog-menu/wallpapers/"*.jpg "$PAY/bg/" 2>/dev/null || true
 python3 "$ROOT/installer/installer.py" --selftest
-echo "OK: installer/payload/ refreshed and verified!"
+echo "OK: installer/payload/ (AnalG3N v$VER) refreshed and verified!"

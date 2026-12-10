@@ -34,6 +34,16 @@ echo "Built s2_ap_hook_g3.bin ($(fsize s2_ap_hook_g3.bin) bytes)"
 
 arm-none-eabi-nm s2_ap_hook_g3.elf | grep -E "odji_omc_hook|odji_sdr_task|__bss"
 
+arm-none-eabi-gcc $CFLAGS -fno-stack-protector -T s2_cp_hook.ld s2_cp_hook.c -o s2_cp_hook_g3.elf
+arm-none-eabi-objcopy -O binary s2_cp_hook_g3.elf s2_cp_hook_g3.bin
+cp_sz="$(fsize s2_cp_hook_g3.bin)"
+echo "Built s2_cp_hook_g3.bin (${cp_sz} bytes)"
+if [ "$cp_sz" -gt 6912 ]; then
+    echo "ERROR: s2_cp_hook_g3.bin (${cp_sz}B) exceeds 6912 B CP ITCM hole (0x6e500..0x6ffff)!" >&2
+    exit 1
+fi
+arm-none-eabi-nm s2_cp_hook_g3.elf | grep -E "cp_hook_idle|__cp_bss" | tee /dev/stderr | grep -q "^0006e500 T cp_hook_idle"
+
 # Cross-compile freestanding static aarch64 USB 3.0 client & SDR daemon for N3/G3 E3T Linux
 if [ -n "$AARCH64_CC" ]; then
     AARCH64_FLAGS="-mcpu=cortex-a53 -O2 -Wall -Wextra -fno-stack-protector -nostdlib -nostdinc -fno-builtin -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096"
@@ -42,7 +52,7 @@ if [ -n "$AARCH64_CC" ]; then
         echo "Built s2_usb3_ctl ($(fsize s2_usb3_ctl) bytes)"
     fi
     if [ -f s2_sdr_daemon.c ]; then
-        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
+        $AARCH64_CC -mcpu=cortex-a53 -mno-outline-atomics -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
         echo "Built s2_sdr_daemon ($(fsize s2_sdr_daemon) bytes)"
     fi
     if [ -f fm_cvbs_demod.c ]; then
@@ -74,6 +84,24 @@ if [ -f fm_s8_ap.h ] && [ -f test_fm_s8_ap.c ] && command -v gcc >/dev/null 2>&1
     gcc -O2 -Wall -Wextra test_fm_s8_ap.c -lm -o /tmp/test_fm_s8_ap_build
     /tmp/test_fm_s8_ap_build
     rm -f /tmp/test_fm_s8_ap_build
+fi
+
+if [ -f test_canvas_resolution.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra -I../mods/mods/sdr-view test_canvas_resolution.c -o /tmp/test_canvas_resolution_build
+    /tmp/test_canvas_resolution_build
+    rm -f /tmp/test_canvas_resolution_build
+fi
+
+if [ -f sdr_command_reader.h ] && [ -f test_sdr_command_reader.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra test_sdr_command_reader.c -o /tmp/test_sdr_command_reader_build
+    /tmp/test_sdr_command_reader_build
+    rm -f /tmp/test_sdr_command_reader_build
+fi
+
+if [ -f sdr_gain.h ] && [ -f test_sdr_gain.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra test_sdr_gain.c -o /tmp/test_sdr_gain_build
+    /tmp/test_sdr_gain_build
+    rm -f /tmp/test_sdr_gain_build
 fi
 
 if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then

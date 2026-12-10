@@ -193,6 +193,70 @@ int main(int argc, char **argv)
         assert(hcache.main_valid == 0 && hcache.rec_valid == 0);
     }
 
+    /* SHM3 presenter path: scaled direct rows == reference scaler (+ overlay band),
+     * band-split invariance, 4:3 pillar skipping, overlay transparency, and black-band probe. */
+    {
+        static uint32_t nat[640 * 480];
+        static uint32_t ovl[SHM3_OVL_W * SHM3_OVL_H];
+        uint32_t *ref = (uint32_t *)malloc((size_t)SV_FRAME_W * SV_FRAME_H * 4u);
+        uint32_t *out = (uint32_t *)malloc((size_t)SV_FRAME_W * SV_FRAME_H * 4u);
+        assert(ref && out);
+        for (int i = 0; i < 640 * 480; i++) nat[i] = 0xff000000u | ((uint32_t)i * 2654435761u >> 8);
+        memset(ovl, 0, sizeof ovl);
+        for (int x = 100; x < 200; x++) ovl[5 * SHM3_OVL_W + x] = 0xffff0000u;
+        static sv_scaler_t scl;
+        memset(&scl, 0, sizeof scl);
+        sdr_scale_setup(&scl.sc, nat, 640, 480, 640, 0, 0, 0, 240, 1440, SV_FRAME_H);
+        scl.ovl = ovl;
+        scl.epoch = 77u;
+        static sdr_scale_cache_t rc;
+        sdr_scale_cache_reset(&rc);
+        sdr_scale_frame_band(ref, SV_FRAME_W, SV_FRAME_W, SV_FRAME_H, &scl.sc, &rc, 0, SV_FRAME_H);
+        for (int oy = 0; oy < 48; oy++)
+            for (int x = 0; x < SV_FRAME_W; x++) {
+                uint32_t p = ovl[(oy / 3) * SHM3_OVL_W + x / 3];
+                if (p >> 24) ref[(size_t)oy * SV_FRAME_W + x] = p;
+            }
+        uint32_t *one[1] = { out };
+        memset(out, 0x11, (size_t)SV_FRAME_W * SV_FRAME_H * 4u);
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 0, (int)SV_CANVAS_H, 1, 1, NULL, &scl);
+        assert(memcmp(out, ref, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+        assert(out[15 * SV_FRAME_W + 300] == 0xffff0000u);
+        assert(out[15 * SV_FRAME_W + 900] == ref[15 * SV_FRAME_W + 900] && (out[15 * SV_FRAME_W + 900] >> 24) == 0xffu);
+        memset(out, 0x22, (size_t)SV_FRAME_W * SV_FRAME_H * 4u);
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 0, 117, 1, 1, NULL, &scl);
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 117, 240, 1, 1, NULL, &scl);
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 240, (int)SV_CANVAS_H, 1, 1, NULL, &scl);
+        assert(memcmp(out, ref, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+        memset(out, 0x33, (size_t)SV_FRAME_W * SV_FRAME_H * 4u);
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 0, (int)SV_CANVAS_H, 1, 0, NULL, &scl);
+        assert(out[100 * SV_FRAME_W + 10] == 0x33333333u && out[100 * SV_FRAME_W + 1900] == 0x33333333u);
+        assert(out[10 * SV_FRAME_W + 10] == ref[10 * SV_FRAME_W + 10]);
+        assert(out[100 * SV_FRAME_W + 960] == ref[100 * SV_FRAME_W + 960]);
+        for (int i = 0; i < 640 * 480; i++) nat[i] ^= 0x00ffffffu;
+        scl.epoch = 78u;
+        sdr_scale_cache_reset(&rc);
+        sdr_scale_frame_band(ref, SV_FRAME_W, SV_FRAME_W, SV_FRAME_H, &scl.sc, &rc, 48, SV_FRAME_H);
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 16, (int)SV_CANVAS_H, 1, 1, NULL, &scl);
+        assert(memcmp(out + 48 * SV_FRAME_W, ref + 48 * SV_FRAME_W, (size_t)SV_FRAME_W * (SV_FRAME_H - 48) * 4u) == 0);
+        for (int i = 0; i < 640 * 480; i++) nat[i] |= 0xff606060u;
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 0, (int)SV_CANVAS_H, 1, 1, NULL, &scl);
+        unsigned long b0 = g_blk_ev[1];
+        sv_black_probe(out, &scl, 1);
+        assert(g_blk_ev[1] == b0);
+        memset(out + (size_t)400 * SV_FRAME_W, 0, (size_t)SV_FRAME_W * 200u * 4u);
+        sv_black_probe(out, &scl, 1);
+        assert(g_blk_ev[1] == b0 + 1UL);
+        sv_blit_3x_direct_rows_hud(one, 1, NULL, 0, (int)SV_CANVAS_H, 1, 1, NULL, &scl);
+        memset(out + (size_t)400 * SV_FRAME_W, 0, (size_t)SV_FRAME_W * 24u * 4u);
+        sv_black_probe(out, &scl, 1);
+        assert(g_blk_ev[1] == b0 + 1UL);
+        free(out);
+        free(ref);
+        printf("  SHM3 scaled presenter rows OK\n");
+        printf("  black-band probe OK\n");
+    }
+
     free(src);
     free(fb);
     printf("sdr-view host test: PASS\n");

@@ -52,6 +52,7 @@
 #endif
 
 #include "api.h"
+#include "analg3n_version.h"
 #include "log_cleaner.h"
 #include "../sdr-view/g3_analog_hud.h"
 
@@ -76,7 +77,7 @@
 #define AM_THEME_DIR    AM_DIR "/themes"
 #define AM_DEFAULT_THEME "dji-dark"
 #define AM_DEFAULT_BG   "analg3n_topo.jpg"
-#define AM_VERSION      "9.1"
+#define AM_VERSION      ANALG3N_VERSION   /* single source: mods/analg3n_version.h */
 
 /* Cascade geometry on 1920x1080 OLED */
 #define AM_EDGE_MGN  32
@@ -125,6 +126,7 @@ typedef struct {
     int scan_bands;      /* 0 ALL 88, 1 COMMON 48 */
     int aspect;          /* 0 4:3, 1 16:9, 2 ZOOM */
     int oled_hz_mode;    /* G3 only: 0 60HZ ECO, 1 100HZ LOW-LAT, 2 100HZ GENLOCK */
+    int scale_native;    /* 0 FULL 1080 (smooth 2.25x, 1440x1080), 1 NATIVE 2X (exact 1280x960 crisp, NTSC) */
     int antenna;         /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 DUAL MRC (ANT2+3) */
     int gain;            /* 0 AUTO, 1..10 */
     int startup;         /* 0 ALWAYS DIGITAL, 1 REMEMBER */
@@ -169,6 +171,7 @@ typedef struct {
     char die[32];
     char air_model[48], air_sw[32], air_hw[32];
     char scan_mask[32]; /* hex, 88 bits: 11 bands x 8 channels */
+    char version[16];   /* s2_sdr_daemon build (version=), empty from older daemons */
     unsigned long log_files;
     uint64_t      log_bytes;
     int           log_scanned;
@@ -757,6 +760,7 @@ void am_settings_defaults(am_settings_t *s)
     s->scan_bands = 1;         /* COMMON 48 */
     s->aspect = 0;             /* 4:3 */
     s->oled_hz_mode = 2;       /* 100HZ GENLOCK (default on G3; hidden on N3) */
+    s->scale_native = 0;       /* FULL 1080 (default; smooth NEON 2.25x, works on PAL & NTSC) */
     s->antenna = 0;            /* AUTO 4CH */
     s->gain = 0;               /* AUTO */
     s->startup = 0;            /* ALWAYS DIGITAL */
@@ -862,6 +866,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     am_get_int(text, "scan_bands", &s->scan_bands);
     am_get_int(text, "aspect", &s->aspect);
     am_get_int(text, "oled_hz_mode", &s->oled_hz_mode);
+    am_get_int(text, "scale_mode", &s->scale_native);
     am_get_int(text, "antenna", &s->antenna);
     am_get_int(text, "gain", &s->gain);
     am_get_int(text, "startup", &s->startup);
@@ -927,6 +932,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->scan_bands = am_clampi(s->scan_bands, 0, 1);
     s->aspect = am_clampi(s->aspect, 0, 2);
     s->oled_hz_mode = am_clampi(s->oled_hz_mode, 0, 2);
+    s->scale_native = am_clampi(s->scale_native, 0, 1);
     s->antenna = am_clampi(s->antenna, 0, 8);
     if (s->antenna > 5) s->antenna = 5; /* migrate legacy dual 6/7/8 -> clean 0x0c DUAL MRC (2+3) */
     s->gain = am_clampi(s->gain, 0, 10);
@@ -956,7 +962,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
     else snprintf(fine, sizeof fine, "%d", s->fine_tune);
     return snprintf(out, n,
         "mode=%d\nband=%s\nchannel=%d\nfreq_mhz=%d\nfine_tune=%s\n"
-        "standard=%d\nvideo_mode=%d\ndeinterlace=%d\nscan_bands=%d\naspect=%d\noled_hz_mode=%d\nantenna=%d\n"
+        "standard=%d\nvideo_mode=%d\ndeinterlace=%d\nscan_bands=%d\naspect=%d\noled_hz_mode=%d\nscale_mode=%d\nantenna=%d\n"
         "gain=%d\nstartup=%d\nmenu_side=%d\ntheme=%s\ntheme_idx=%d\n"
         "night_stock_ui=%d\nbrightness=%d\nhome_bg=%s\nidle_bg=%s\nbg_rev=%d\n"
         "dji_menu_beeps=%d\ndji_warnings=%d\nodji_menu_beeps=%d\n"
@@ -966,7 +972,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "dvr_log=%d\ndvr_quality=%d\ndebug=%d\ncontrast=%d\nsaturation=%d\n"
         "mirror=%d\nflip=%d\npreset_slot=%d\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
-        s->standard, s->video_mode, s->deinterlace, s->scan_bands, s->aspect, s->oled_hz_mode, s->antenna,
+        s->standard, s->video_mode, s->deinterlace, s->scan_bands, s->aspect, s->oled_hz_mode, s->scale_native, s->antenna,
         s->gain, s->startup, s->menu_side, s->theme, s->theme_idx,
         s->night_stock_ui, s->brightness, s->home_bg, s->idle_bg, s->bg_rev,
         s->dji_menu_beeps, s->dji_warnings, s->odji_menu_beeps,
@@ -1004,6 +1010,7 @@ void am_status_parse(const char *text, am_status_t *st)
     if (am_get_str(text, "air_sw", n.air_sw, sizeof n.air_sw) == 0) any = 1;
     if (am_get_str(text, "air_hw", n.air_hw, sizeof n.air_hw) == 0) any = 1;
     if (am_get_str(text, "scan_mask", n.scan_mask, sizeof n.scan_mask) == 0) any = 1;
+    if (am_get_str(text, "version", n.version, sizeof n.version) == 0) any = 1;
     if (!any) return;
     n.signal_db = am_clampi(n.signal_db, -120, 0);
     *st = n;
@@ -1025,7 +1032,7 @@ static int am_scan_found(const am_status_t *st, int band, int ch)
 enum {
     /* Analog FPV */
     R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_OLED_HZ,
-    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID,
+    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, R_SCALE,
     /* Analog HUD Customization */
     R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR,
     /* Audio & Beeps */
@@ -1067,11 +1074,11 @@ static const char *const AM_CAT_NAMES[AM_CAT_COUNT] = {
 
 static const int AM_CAT_ANALOG_G3[20] = {
     R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_OLED_HZ,
-    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1
+    R_SCALE, R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1
 };
 
 static const int AM_CAT_ROWS[AM_CAT_COUNT][20] = {
-    { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_ANTENNA,
+    { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_SCALE, R_ANTENNA,
       R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
     { R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR, -1 },
     { R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET, -1 },
@@ -1121,6 +1128,7 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
     case R_DEINTERLACE:   return (am_row_meta_t){ "DEINTERLACE", AM_RK_CHOICE, 0 };
     case R_ASPECT:        return (am_row_meta_t){ "ASPECT RATIO", AM_RK_CHOICE, 0 };
     case R_OLED_HZ:       return (am_row_meta_t){ "OLED REFRESH", AM_RK_CHOICE, 0 };
+    case R_SCALE:         return (am_row_meta_t){ "SCALE", AM_RK_CHOICE, 0 };
     case R_ANTENNA:       return (am_row_meta_t){ "ANTENNA", AM_RK_CHOICE, 0 };
     case R_GAIN:          return (am_row_meta_t){ "RX GAIN", AM_RK_CHOICE, 0 };
     case R_STANDARD:      return (am_row_meta_t){ "TV STANDARD", AM_RK_CHOICE, 0 };
@@ -1253,6 +1261,7 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_DEINTERLACE:   snprintf(buf, n, "%s", deint[am_clampi(s->deinterlace, 0, 3)]); return;
     case R_ASPECT:        snprintf(buf, n, "%s", asp[am_clampi(s->aspect, 0, 2)]); return;
     case R_OLED_HZ:       snprintf(buf, n, "%s", ohz[am_clampi(s->oled_hz_mode, 0, 2)]); return;
+    case R_SCALE:         snprintf(buf, n, "%s", s->scale_native ? "NATIVE 2X" : "FULL 1080"); return;
     case R_ANTENNA:
         if (s->antenna == 0 && !g_has_oled_100hz) snprintf(buf, n, "AUTO 2CH");
         else snprintf(buf, n, "%s", ant[am_clampi(s->antenna, 0, 5)]);
@@ -1324,7 +1333,13 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_STATS:         snprintf(buf, n, "SHOW"); return;
     case R_DIAG:          snprintf(buf, n, "CAPTURE"); return;
     case R_SD_SAFE_INFO:  snprintf(buf, n, "NEVER TOUCHED"); return;
-    case R_ABOUT:         snprintf(buf, n, "AnalG3N v" AM_VERSION); return;
+    case R_ABOUT:
+        /* Flag a partial deploy: the SDR daemon reports its own build in analog.status. */
+        if (st && st->version[0] && strcmp(st->version, AM_VERSION) != 0)
+            snprintf(buf, n, "v" AM_VERSION " (SDR %s)", st->version);
+        else
+            snprintf(buf, n, "AnalG3N v" AM_VERSION);
+        return;
     }
     snprintf(buf, n, "-");
 }
@@ -1366,6 +1381,7 @@ static int am_pick_count(int row_id, int theme_count)
     case R_DEINTERLACE: return 4;
     case R_ASPECT:      return 3;
     case R_OLED_HZ:    return 3;
+    case R_SCALE:      return 2;
     case R_ANTENNA:    return g_has_oled_100hz ? 6 : 4;
     case R_HUD_SIDE:   return 3; /* RIGHT, LEFT, OFF */
     case R_HUD_LAYOUT: return 2; /* G3 BAR (ORIG), SIDE MIDDLE (4:3) */
@@ -1395,6 +1411,7 @@ static int am_pick_current(int row_id, const am_settings_t *s)
     case R_DEINTERLACE: return am_clampi(s->deinterlace, 0, 3);
     case R_ASPECT:      return am_clampi(s->aspect, 0, 2);
     case R_OLED_HZ:    return am_clampi(s->oled_hz_mode, 0, 2);
+    case R_SCALE:      return am_clampi(s->scale_native, 0, 1);
     case R_ANTENNA:    return am_ant_val_to_pick(am_clampi(s->antenna, 0, 5));
     case R_HUD_SIDE:   return am_hud_side_val_to_pick(s->hud_side);
     case R_HUD_LAYOUT: return am_clampi(s->hud_layout, 0, 1);
@@ -1469,6 +1486,9 @@ static void am_pick_label(int row_id, int idx, const am_settings_t *s,
         snprintf(buf, n, "%s", o[am_clampi(idx, 0, 2)]);
         return;
     }
+    case R_SCALE:
+        snprintf(buf, n, "%s", am_clampi(idx, 0, 1) ? "NATIVE 2X (1280x960 CRISP)" : "FULL 1080 (SMOOTH 2.25X)");
+        return;
     case R_ANTENNA: {
         static const char *const a[6] = {
             "AUTO 4CH (BEST)", "ANT2 (LEFT)", "ANT3 (RIGHT)", "RX0", "RX1",
@@ -2315,6 +2335,11 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
                    : (s->oled_hz_mode == 1 ? "OLED: 100HZ LOW-LATENCY"
                                            : "OLED: 100HZ VSYNC GENLOCK"));
         return AM_RES_APPLY;
+    case R_SCALE:
+        s->scale_native = am_clampi(idx, 0, 1);
+        ui->dirty = 1; ui->backend_dirty = 1;
+        am_toast(ui, s->scale_native ? "SCALE: NATIVE 2X (PAL USES FULL 1080)" : "SCALE: FULL 1080");
+        return AM_RES_APPLY;
     case R_ANTENNA: {
         static const char *const at[6] = {
             "ANTENNA: AUTO", "ANTENNA: ANT2", "ANTENNA: ANT3", "ANTENNA: RX0",
@@ -3030,6 +3055,7 @@ static void am_apply_actions(void)
     am_append_cmd("set-standard %d", g_set.standard);
     am_append_cmd("set-vmode %d", g_set.video_mode);
     am_append_cmd("set-deinterlace %d", g_set.deinterlace);
+    am_append_cmd("set-scale %d", g_set.scale_native ? 1 : 0);
     am_append_cmd("set-aspect %d", g_set.aspect);
     am_append_cmd("set-antenna %d", g_set.antenna);
     am_append_cmd("set-banner %d", g_set.banner ? 1 : 0);

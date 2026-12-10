@@ -5,7 +5,26 @@
 - AnalG3N is now licensed under **GPL-3.0-or-later** (`LICENSE`). Earlier releases remain available under MIT.
 - The original OpenDJI MIT notice (`Copyright (c) 2026 LAP87`) is preserved in `LICENSE.MIT` and `mods/LICENSE`; unmodified OpenDJI files keep their MIT headers, and modified files note that they contain MIT code.
 
-## v9.1 (Latest: 10.24 MSPS 3:2 Dual-Ant MRC, 4-Mode Deinterlacer, Vertical-Lock Fixes & 4:3 Side Antenna HUD)
+## v9.2.0 (624 MHz CP 15.36 MSPS DSP Offload, 0-Stall L1C2 Fix, Native SHM3 Scaler, Color/Concealment Upgrades & tchomes/HaloG3N Integration)
+
+- **Sparrow2 624 MHz CP Cortex-M7 DSP Offload & 0-Stall L1C2 Fix (Goggles 3, `sdr/s2_cp_hook.c`, `sdr/s2_ap_hook.c`, `sdr/s2_rf_switch.sh`, `TEST21`):**
+  - Offloaded the `[1,1]/2` complex IF prefilter and 15.36 MSPS FM / dual-antenna 360-MRC discriminator onto Sparrow2's idle 624 MHz CP core (`s2_cp_hook_g3.bin`, `<= 6,912 B` ITCM hole at `0x0006e500`), doubling usable analog baseband bandwidth and keeping AP free for USB 3.0 TX with zero overruns (N3 cleanly falls back to AP 10.24 MSPS).
+  - Applied a surgical 1-word L1C2 patch (`0x730572e4 -> 0xbf00bf00` in `sdr/s2_rf_switch.sh`) eliminating the periodic 6 ms RX DMA stalls at their hardware source (`events=0`).
+  - Added blank-free fixed-timing OLED presentation with `GfxBeginUpdate`/`GfxEndUpdate` EW render gating (`mods/mods/display-hook/display_hook.c`), `SCHED_FIFO` real-time scheduling, pipelined `g_spec_req` USB epochs, H-step strip re-anchoring, field-aligned TBC resync windows, and BT.601 PAL vertical framing.
+- **Native-Resolution 3-Slot SHM v3, One-Pass NEON Scaler & Staged Back-Buffer Presentation (adapted from [tchomes/HaloG3N](https://codeberg.org/tchomes/HaloG3N)):**
+  - Added lock-free 3-slot native-resolution shared memory (`mods/mods/sdr-view/sdr_shm3.h`, `640x480` NTSC / `640x576` PAL + `640x16` overlay band) and one-pass AArch64 NEON filtered scaling (`mods/mods/sdr-view/sdr_scale.h`), removing the legacy `640x360` intermediate downscale and BOB half-line parity bounce.
+  - Added staged `FIELD` back-buffer pre-scaling (`odji_display_hook_flip_gen()`, `odji_display_hook_stage_back()`, `video_stage_rows()`) so strips 0..2 scale into the off-screen 1080p OLED buffer while strip 3 arrives, keeping 0% tearing and 0% panel blanks.
+  - Added `SCALE` row in `ANALOG FPV` menu (`FULL 1080` smooth 2.25x default, or crisp `NATIVE 2X` 1280x960 on NTSC 4:3; `scale_mode=` / `set-scale`).
+  - Hardened `mod_sdr_view.so` against black flashes during live video (`g_video_live` + 500 ms hold + `sv_pre_push()` SHM3 fallback, blocking HUD mutex during blit, `+-1 dB` RSSI hysteresis, and `<= 50 Hz` housekeeping deferral).
+- **Color Demod Stability, Gap Concealment & Blanking-Line Guard (adapted from [tchomes/HaloG3N](https://codeberg.org/tchomes/HaloG3N), `sdr/fm_cvbs_demod.{c,h}`, `TEST22..TEST25`):**
+  - Added >60-degree burst phase outlier rejection, stateful peak-hold/hysteresis color killer (`tbc_sat_ema` / `tbc_acc_ema` / `tbc_color_on`), rate-limited `click_rate` rise, chaos-row half-saturation previous-field chroma hold, and identity/3-tap LPF skip to eliminate grey horizontal bands during brief RF blips (`TEST23`).
+  - Added per-row validity tracking (`row_ok[]`), blanking-line black-band filtering (`vbi=`), and motion-compensated missing-row concealment (`fm_cvbs_conceal_field()`, `conceal=0|1`, `set-conceal`) with a zero-cost fast path when all rows are clean (`TEST24`, `TEST25`).
+- **Daemon Housekeeping, Single-Source Versioning, CRLF-Safe Installer & Host Tests (adapted from [tchomes/HaloG3N](https://codeberg.org/tchomes/HaloG3N)):**
+  - Offloaded `analog.status` sysfs thermal reads and `/data` atomic renames to a low-priority futex-woken `aux_worker_main()` thread; applied forced `NTSC`/`PAL` standard immediately before initial lock; wired `sdr/sdr_command_reader.h` (including honoring `set-mode digital` during auto-scan) and `sdr/sdr_gain.h` directly into `s2_sdr_daemon.c`.
+  - Added single-source `mods/analg3n_version.h` (`9.2.0`) feeding `analog-menu` (including SDR daemon version-mismatch warning in `VERSION`), `s2_sdr_daemon` (`--version`, startup banner, `version=` in `analog.status`), `sdr-view` / `display-hook` logs, `installer/payload/VERSION`, and `/vendor/odji/VERSION` (`installer.py --status`).
+  - Added `.gitattributes` and `push_payload_file()` LF normalization in `installer/installer.py` to prevent Windows CRLF checkouts from breaking on-device shell scripts, plus host test suites (`installer/tests/test_installer.py`, `sdr/test_canvas_resolution.c`, `sdr/test_sdr_command_reader.c`, `sdr/test_sdr_gain.c`, `mods/mods/switch-aircraft/test_switch_aircraft.c`).
+
+## v9.1 (10.24 MSPS 3:2 Dual-Ant MRC, 4-Mode Deinterlacer, Vertical-Lock Fixes & 4:3 Side Antenna HUD)
 
 - **10.24 MSPS 3:2 Complex-Interpolated Color Pipeline & Half-Updated DMA Beat Fix (`sdr/s2_ap_hook.c`, `sdr/fm_cvbs_demod.{c,h}`, `sdr/s2_sdr_daemon.c`, `TEST19` & `TEST20`):**
   - Replaced the 15.36 MSPS color loop with a zero-spill, 32-byte-aligned `LDMIA` 3:2 complex-interpolated FM discriminator (`m7_fm_32_asm`) at 10.24 MSPS (`24.04 dB` NTSC/PAL PSNR, `45-49 FPS` live on Goggles 3 with `0` overruns, `0` resyncs, and `0` dropped fields; `s2_ap_hook_g3.bin = 16,103 B`, `s2_ap_hook.bin = 15,801 B`).

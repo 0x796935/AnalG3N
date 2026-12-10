@@ -857,7 +857,7 @@ static void g3h_update_cache(g3h_cache_t *c, const g3h_params_t *p)
                          c->last_main.auto_ant_idx != p->auto_ant_idx ||
                          c->last_main.band_idx     != p->band_idx     ||
                          c->last_main.ch_idx       != p->ch_idx       ||
-                         c->last_main.sig_db       != p->sig_db       ||
+                         (p->cvbs_ok && c->last_main.sig_db != p->sig_db) || /* "NO SIG": dBm not drawn */
                          c->last_main.cvbs_ok      != p->cvbs_ok      ||
                          c->last_main.bat_pct      != p->bat_pct);
         if (need_main) {
@@ -1101,6 +1101,18 @@ static inline void g3h_composite_sprite(uint32_t **surfs, int nsurf, const uint3
         for (int i = 0; i < nsurf; i++) {
             memcpy(surfs[i] + (size_t)y * 1920u + (size_t)x0, row_buf, (size_t)span * 4u);
         }
+    }
+}
+
+/* Blend the HUD in place over output rows [oy0..oy1) of a 1920-wide frame that already
+ * holds the final video (presenter-scaled SHM3 frames: no 640x360 source to re-sample). */
+static inline void g3h_blend_band_inplace(const g3h_cache_t *c, uint32_t *fb, int oy0, int oy1)
+{
+    if (!c || !fb) return;
+    if (oy0 < 0) oy0 = 0;
+    if (oy1 > 1080) oy1 = 1080;
+    for (int oy = oy0; oy < oy1; oy++) {
+        if (g3h_row_hits(c, oy, oy + 1)) g3h_blend_row_1080p(c, fb + (size_t)oy * 1920u, oy, 0, 1920);
     }
 }
 

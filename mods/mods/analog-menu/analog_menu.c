@@ -2929,6 +2929,8 @@ static pthread_mutex_t g_state_mtx = PTHREAD_MUTEX_INITIALIZER;
 static volatile unsigned long g_menu_rev = 1;
 static unsigned long g_layer_rev = 0;
 static am_rect_t g_layer_rect = {0, 0, 0, 0};
+static uint16_t g_row_x0[AM_FRAME_H];
+static uint16_t g_row_x1[AM_FRAME_H];
 
 static void am_log(const char *fmt, ...)
 {
@@ -3345,6 +3347,18 @@ ODJI_MOD_API_EXPORT int odji_analog_menu_composite_rect(uint32_t *fb, int stride
             memset(g_canvas + (long)py * AM_FRAME_W + r.x, 0, (size_t)r.w * 4u);
         am_draw(g_canvas, AM_FRAME_W, &g_theme, &g_set, &g_st, &g_ui, &g_bg, am_now_ms());
         g_layer_rect = r;
+        int rx0_c = r.x < 0 ? 0 : r.x;
+        int ry0_c = r.y < 0 ? 0 : r.y;
+        int rx1_c = r.x + r.w > AM_FRAME_W ? AM_FRAME_W : r.x + r.w;
+        int ry1_c = r.y + r.h > AM_FRAME_H ? AM_FRAME_H : r.y + r.h;
+        for (int py = ry0_c; py < ry1_c; py++) {
+            const uint32_t *srow = g_canvas + (long)py * AM_FRAME_W;
+            int lx = rx0_c, rx = rx1_c;
+            while (lx < rx && (srow[lx] >> 24) == 0u) lx++;
+            while (rx > lx && (srow[rx - 1] >> 24) == 0u) rx--;
+            g_row_x0[py] = (uint16_t)lx;
+            g_row_x1[py] = (uint16_t)rx;
+        }
         g_layer_rev = rev;
     }
     am_rect_t r = g_layer_rect;
@@ -3357,28 +3371,48 @@ ODJI_MOD_API_EXPORT int odji_analog_menu_composite_rect(uint32_t *fb, int stride
     if (out_w) *out_w = x1 - x0;
     if (out_h) *out_h = y1 - y0;
     for (int py = y0; py < y1; py++) {
+        int rx0 = (int)g_row_x0[py];
+        int rx1 = (int)g_row_x1[py];
+        if (rx0 >= rx1) continue;
         const uint32_t *src = g_canvas + (long)py * AM_FRAME_W;
         uint32_t *dst = fb + (long)py * stride;
-        int px = x0;
+        int px = rx0;
 #ifdef __ARM_NEON
-        uint8x8_t v255_8 = vdup_n_u8(255u);
-        uint16x8_t v255_16 = vdupq_n_u16(255u);
-        for (; px + 8 <= x1; px += 8) {
-            uint8x8x4_t s = vld4_u8((const uint8_t *)(src + px));
-            uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + px));
-            uint8x8_t a  = s.val[3];
-            uint8x8_t ia = vsub_u8(v255_8, a);
-            uint8x8x4_t o;
-            o.val[0] = vshrn_n_u16(vmlal_u8(vmlal_u8(v255_16, s.val[0], a), d.val[0], ia), 8);
-            o.val[1] = vshrn_n_u16(vmlal_u8(vmlal_u8(v255_16, s.val[1], a), d.val[1], ia), 8);
-            o.val[2] = vshrn_n_u16(vmlal_u8(vmlal_u8(v255_16, s.val[2], a), d.val[2], ia), 8);
-            o.val[3] = v255_8;
-            vst4_u8((uint8_t *)(dst + px), o);
+        uint8x16_t v255_16b = vdupq_n_u8(255u);
+        uint16x8_t v255_16  = vdupq_n_u16(255u);
+        for (; px + 16 <= rx1; px += 16) {
+            uint8x16x4_t s = vld4q_u8((const uint8_t *)(src + px));
+            uint8x16_t a = s.val[3];
+#if defined(__aarch64__)
+            if (vmaxvq_u8(a) == 0u) continue;
+            if (vminvq_u8(a) == 255u) {
+                memcpy(dst + px, src + px, 64u);
+                continue;
+            }
+#endif
+            uint8x16x4_t d = vld4q_u8((const uint8_t *)(dst + px));
+            uint8x16_t ia = vsubq_u8(v255_16b, a);
+            uint8x16x4_t o;
+            for (int ch = 0; ch < 3; ch++) {
+                uint16x8_t lo = vmlal_u8(vmlal_u8(v255_16, vget_low_u8(s.val[ch]), vget_low_u8(a)),
+                                         vget_low_u8(d.val[ch]), vget_low_u8(ia));
+#if defined(__aarch64__)
+                uint16x8_t hi = vmlal_high_u8(vmlal_high_u8(v255_16, s.val[ch], a), d.val[ch], ia);
+#else
+                uint16x8_t hi = vmlal_u8(vmlal_u8(v255_16, vget_high_u8(s.val[ch]), vget_high_u8(a)),
+                                         vget_high_u8(d.val[ch]), vget_high_u8(ia));
+#endif
+                o.val[ch] = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+            }
+            o.val[3] = v255_16b;
+            vst4q_u8((uint8_t *)(dst + px), o);
         }
 #endif
-        for (; px < x1; px++) {
+        for (; px < rx1; px++) {
             uint32_t sv = src[px];
             uint32_t a = sv >> 24;
+            if (a == 0u) continue;
+            if (a == 255u) { dst[px] = sv; continue; }
             uint32_t a256 = a + (a >> 7);
             uint32_t ia = 256u - a256;
             uint32_t d = dst[px];
@@ -3632,6 +3666,16 @@ static void *am_worker(void *arg)
 static int am_start(void)
 {
     if (g_run) return 0;
+    {
+        pthread_mutexattr_t ma;
+        if (pthread_mutexattr_init(&ma) == 0) {
+#ifdef PTHREAD_PRIO_INHERIT
+            if (pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT) == 0)
+                pthread_mutex_init(&g_state_mtx, &ma);
+#endif
+            pthread_mutexattr_destroy(&ma);
+        }
+    }
     g_run = 1;
     g_canvas = calloc((size_t)AM_FRAME_W * AM_FRAME_H, sizeof(uint32_t));
     am_theme_defaults(&g_theme);

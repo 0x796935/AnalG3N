@@ -316,21 +316,35 @@ cmd_setup() {
     lk_sync_prompt || { fail_and_revert "LK UART prompt sync failed"; return 1; }
     lk_send_cmd "mb 0x6110bcc9 0x57" 200000 >/dev/null
 
-    # Stage all 12 stock images into volatile Sparrow2 RAM
+    # Stage all 12 stock images into volatile Sparrow2 RAM.
+    # On Goggles 3, DJI hardlinks /vendor/modem_firmware/sparrow2/*.img to whichever
+    # aircraft the user last selected (O4 Lite, O4 Pro, Avata 2, O3, Neo, etc.), each
+    # with different ap/cp/l1c layouts. Always stage our verified za530_lite set for
+    # volatile Analog RX when present; reverting to digital still boots the user's
+    # active aircraft from /vendor/modem_firmware/sparrow2/ untouched.
+    MODEM_DIR="/vendor/modem_firmware/sparrow2"
+    MODEM_SET="$MODEM_DIR"
+    if [ "$prod" = "e3t_zv902" ] && \
+       [ -f "$MODEM_DIR/za530_lite/ap.img" ] && \
+       [ -f "$MODEM_DIR/za530_lite/l1c.img" ] && \
+       [ -f "$MODEM_DIR/za530_lite/cp.img" ]; then
+        MODEM_SET="$MODEM_DIR/za530_lite"
+    fi
+    log_msg "modem_set=$MODEM_SET"
     stage_idx=0
     for spec in \
-        "modem-pub_key:/vendor/modem_firmware/sparrow2/bootarea.img" \
-        "modem-sparrow-scp:/vendor/modem_firmware/sparrow2/scp.img" \
+        "modem-pub_key:$MODEM_DIR/bootarea.img" \
+        "modem-sparrow-scp:$MODEM_SET/scp.img" \
         "modem-sparrow-info:/cali/sdr/nvram/share_info.bin" \
         "modem-sparrow-amt:/cali/sdr/nvram/amt.bin" \
-        "modem-sparrow-pwr:/vendor/modem_firmware/sparrow2/pwr.bin" \
+        "modem-sparrow-pwr:$MODEM_SET/pwr.bin" \
         "modem-sparrow-cpnvram:/cali/sdr/nvram/cp_nvram.bin" \
         "modem-sparrow-rfnvram:/cali/sdr/nvram/rf_nvram.bin" \
-        "modem-sparrow-ipc:/vendor/modem_firmware/sparrow2/ipc.bin" \
-        "modem-sparrow-dsp:/vendor/modem_firmware/sparrow2/dsp.img" \
-        "modem-sparrow-l1c:/vendor/modem_firmware/sparrow2/l1c.img" \
-        "modem-sparrow-cp:/vendor/modem_firmware/sparrow2/cp.img" \
-        "modem-sparrow-ap:/vendor/modem_firmware/sparrow2/ap.img"
+        "modem-sparrow-ipc:$MODEM_SET/ipc.bin" \
+        "modem-sparrow-dsp:$MODEM_SET/dsp.img" \
+        "modem-sparrow-l1c:$MODEM_SET/l1c.img" \
+        "modem-sparrow-cp:$MODEM_SET/cp.img" \
+        "modem-sparrow-ap:$MODEM_SET/ap.img"
     do
         stage_idx=$((stage_idx + 1))
         part="${spec%%:*}"
@@ -449,7 +463,7 @@ cmd_setup() {
         lk_send_cmd "mb $addr 0x06" 60000 >/dev/null
     done
 
-    DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbflash modem-sparrow-dsp /vendor/modem_firmware/sparrow2/dsp.img >/dev/null 2>&1 || true
+    DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbflash modem-sparrow-dsp "$MODEM_SET/dsp.img" >/dev/null 2>&1 || true
     sleep 2
     stop_uart_reader
 

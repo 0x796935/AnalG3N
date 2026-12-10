@@ -154,8 +154,9 @@ typedef struct {
     float    tbc_best_R;
     int      tbc_has_vsync;
     int      tbc_last_nsegs;
-    int      tbc_last_err;
+    int      tbc_last_err;        /* strip decode: 9 = strip (almost) entirely inside a gap-fill hole */
     int      tbc_last_err_val;
+    int      hole_s, hole_e;      /* strip decode: sample range without RF data (hole_e <= hole_s: none) */
 
     /* Interlaced field parity tracking (0 = even/top 0.0H, 1 = odd/bottom 0.5H) */
     int      field_parity;
@@ -175,10 +176,13 @@ typedef struct {
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
+/* 1 = decode NTSC chroma with V = +1 in the TBC/strip renderer (djAI's real-capture hue fix); 0 = -1 */
+extern int fmcvbs_ntsc_vflip;
 void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);
 void fm_cvbs_set_deinterlace(fm_cvbs_demod_t *d, cvbs_deint_t mode);
 void fm_cvbs_notify_discontinuity(fm_cvbs_demod_t *d);
+void fm_cvbs_notify_skipped_strip0(fm_cvbs_demod_t *d);
 
 /* Strip-path field concealment: keeps every field presentable through brief RF fadeouts
  * or N3 radio gaps without resetting deinterlace history or showing mixed-time bands. */

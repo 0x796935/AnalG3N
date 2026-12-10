@@ -157,7 +157,8 @@ static uint8_t  g_rx_buf[2048];
  * DUMP_CTL, 0 x11}. 2026-12-10: during stalls the dump engine's ring/base/cfg and the RFIC SPI
  * command words were unchanged; the source is the stock receiver's frame detector false-triggering
  * on strong in-band signals (1/min quiet, ~17/s next to a VTX). Not fixed: parking the L1C2 1 ms
- * task or masking the detector both break cold DMA arms. */
+ * task or masking the detector both break cold DMA arms. Hidden instead by the gap filler (FM flag
+ * 8192): [5] gaps filled, [6] output bytes of the last fill, [7] measured ring rate (B / 2^20 DWT). */
 static uint32_t g_diag[8 + 16 * 16] __attribute__((section(".bss.odji_diag")));
 static uint8_t  g_stream_buf[65536]; /* 64 KiB TX packing buffer in former LK SRAM */
 #define FM_FIELD_MAX_BYTES 327680u   /* 320 KiB = 21.33 ms @ 15.36 MSPS = full 288-line PAL / 240-line NTSC field */
@@ -189,12 +190,13 @@ static uint8_t  g_warm_dup2;        /* 1 if 2-ant RXDFE DMA writes 16 B/sample h
 #ifdef TARGET_G3_1400
 static uint8_t  g_cp_need_reseed;   /* 1 = force CP cold DC/envelope seed on next chunk */
 
-static __attribute__((noinline)) int cp_exec_job(
-    uint32_t op, uint32_t flags, uint32_t src, uint32_t dst,
-    uint32_t ns, uint32_t active_hint, uint32_t *out_ma)
+/* Start a CP job; returns its sequence number (0 = CP not ready). The control block belongs to the CP
+ * until cp_wait_job() returned for it. */
+static __attribute__((noinline)) uint32_t cp_submit_job(
+    uint32_t op, uint32_t flags, uint32_t src, uint32_t dst, uint32_t ns, uint32_t active_hint)
 {
     cp_ctrl_t *cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
-    if (cp->cp_ready != CP_READY_MAGIC) return 0;
+    if (cp->cp_ready != CP_READY_MAGIC) return 0u;
     uint32_t seq = cp->done_seq + 1u;
     if (seq == 0u) seq = 1u;
     cp->op          = op;
@@ -206,6 +208,12 @@ static __attribute__((noinline)) int cp_exec_job(
     cp->magic       = CP_CTRL_MAGIC;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     cp->req_seq     = seq;
+    return seq;
+}
+
+static __attribute__((noinline)) int cp_wait_job(uint32_t seq, uint32_t *out_ma)
+{
+    cp_ctrl_t *cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     uint32_t t0 = XTASK_GET_TICK();
     while (cp->done_seq != seq) {
         uint32_t dt = XTASK_GET_TICK() - t0;
@@ -215,6 +223,14 @@ static __attribute__((noinline)) int cp_exec_job(
     __asm__ volatile("dmb sy\n\t" ::: "memory");
     if (out_ma) *out_ma = cp->out_mean_abs;
     return 1;
+}
+
+static __attribute__((noinline)) int cp_exec_job(
+    uint32_t op, uint32_t flags, uint32_t src, uint32_t dst,
+    uint32_t ns, uint32_t active_hint, uint32_t *out_ma)
+{
+    const uint32_t seq = cp_submit_job(op, flags, src, dst, ns, active_hint);
+    return seq ? cp_wait_job(seq, out_ma) : 0;
 }
 
 static inline void cp_idle_hint(void)
@@ -1350,6 +1366,10 @@ static __attribute__((noinline)) uint32_t fm_seed_dc_env(
     return (ma > 0xffffu) ? 0xffffu : ma;
 }
 
+#ifdef TARGET_G3_1400
+#include "s2_dcf.h"
+#endif
+
 /* Detect 16 B/sample half-updated 2-ant DMA beats ([A[k],B[k-1]], [A[k],B[k]])
  * vs clean 8 B/sample beats ([A[k],B[k]]). Phase-invariant: both eq_e and eq_o
  * place time-aligned (A[0], B[0]) at (p[0], p[3]) and (A[1], B[1]) at (p[4], p[7])! */
@@ -1751,9 +1771,37 @@ stop:
  *   bit 1 (2): decim2_bw      - 4-tap [1,1,1,1]/4 anti-aliased 2:1 decimator (7.68 MSPS FAST B/W)
  *   bit 2 (4): async_tx       - overlap M7 FM-demod with odji_usb_tx_task 16 KiB USB3 DMA (~45-50 FPS!)
  *   bit 3 (8): keep_dma_warm  - keep RXDFE DMA continuously running across fields (0 ms re-arm gap!)
+ *   bit 13 (8192): gap_fill   - when the RXDFE DMA stands still (the stock receiver's 6.000 ms seize, only
+ *                               with a signal on air), emit FM_FILL_WORD marker bytes for the samples that
+ *                               never arrived, at their exact stream position, so the sample timeline stays
+ *                               intact; the daemon blanks the run and conceals those rows (ported from djAI).
+ *   bit 14 (16384): dc_fit    - G3 CP offload: fit the DC per <= 512-sample segment by circle fit and hand
+ *                               the CP one DC per segment (cut at DC steps) instead of its mean tracker.
  * hdr.status packs (mean_abs << 16) | (tx_diag << 6) | (prev overruns & 0x3f); tx_diag =
  * dup2 << 9 | prev tx_full_waits << 6 | start lag behind DMA in 0.25 ms units (6 bits).
  */
+#define DWT_CYCCNT_REG (*(volatile uint32_t *)0xE0001004u)
+#define FM_FILL_WORD   0x807f807fu   /* +127 / -128 alternating: never produced by the FM packers in runs */
+#ifdef TARGET_G3_1400
+/* dc_fit pipeline: the AP fits chunk N+1 while the CP demodulates chunk N (the CP alone uses ~87 % of
+ * real time, the serial fit pushed it past). A TX slot the CP job writes is published (g_tx_wr) only
+ * once that job is done. Waits for the job in flight and publishes; 0 = the CP job failed. */
+static int cp_pipe_flush(uint32_t *io_inflight, uint32_t *io_pub, uint32_t *io_ma)
+{
+    if (!*io_inflight) return 1;
+    uint32_t ma = *io_ma;
+    const int ok = cp_wait_job(*io_inflight, &ma);
+    *io_inflight = 0u;
+    if (ok) *io_ma = ma;
+    if (*io_pub) {
+        __asm__ volatile("dmb sy\n\t" ::: "memory");
+        g_tx_wr = *io_pub;
+        *io_pub = 0u;
+    }
+    return ok;
+}
+#endif
+static uint32_t g_rate_q20;          /* gap filler: ring bytes per 2^20 DWT cycles (EMA over streams) */
 static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
 {
@@ -1806,6 +1854,16 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     fm_dc_q10[0] = 0; fm_dc_q10[1] = 0; fm_dc_q10[2] = 0; fm_dc_q10[3] = 0;
     uint32_t fm_ma_ab[2];
     fm_ma_ab[0] = 0u; fm_ma_ab[1] = 0u;
+#ifdef TARGET_G3_1400
+    const int dc_fit = (flags & 16384u) ? 1 : 0;   /* circle-fit DC for the CP offload (daemon set-dcfit) */
+    dcf_t dcf_a, dcf_b;
+    dcf_reset(&dcf_a);
+    dcf_reset(&dcf_b);
+    cp_ctrl_t *const cpc = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+    uint32_t cp_inflight = 0u;   /* seq of the CP job in flight (dc_fit pipeline), 0 = none */
+    uint32_t cp_pub      = 0u;   /* g_tx_wr to publish once it is done, 0 = nothing */
+    uint32_t stg[CP_MAX_SEG][3]; /* next job's DC segments, staged while the CP still reads seg[] */
+#endif
     int      dc_seeded   = 0;
     int      warm_ok     = 0;
     int      dup2        = 0;
@@ -1967,7 +2025,29 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const uint32_t need_dma_bytes = need_samps << samp_shift;
     g_diag[3] = t_field0;
     g_diag[4] = 0u;
+
+    /* Gap filler. off = dma_total - rate * (now - cyc0) in ring bytes; the DMA can only lag the clock,
+     * so env (the highest off since the last gap) minus off at the resume is what never arrived. */
+    REG32(0xE000EDFCu) |= (1u << 24); /* DEMCR.TRCENA */
+    REG32(0xE0001000u) |= 1u;         /* DWT_CTRL.CYCCNTENA */
+    const int      gap_fill     = ((flags & 8192u) && keep_dma_warm) ? 1 : 0;
+    const uint32_t unit_samps   = decim2_bw ? 8u : (use_cp ? 4u : 12u);  /* packer input granule */
+    /* 15.36 MSPS x 8 B (x2 with dup2) at DWT 624 MHz (measured on G3 by djAI), self-calibrated below */
+    const uint32_t rate_nom_q20 = 206488u << dup2;
+    const uint32_t rate_q20     = (g_rate_q20 > (rate_nom_q20 >> 1) && g_rate_q20 < (rate_nom_q20 << 1))
+                                  ? g_rate_q20 : rate_nom_q20;
+    /* output bytes of the nominal 6.000 ms seize: 92160 input samples at the packer's ratio */
+    const uint32_t fill_nom     = decim2_bw ? 46080u : (use_cp ? 92160u : 61440u);
+    const uint32_t cyc0         = DWT_CYCCNT_REG;
+    uint32_t last_adv_c = cyc0, flow_bytes = 0u, flow_cyc = 0u;
+    uint32_t fill_pending = 0u, fill_at_total = 0u;
+    int32_t  off_env = 0;
+    int      off_env_ok = 0;
     while (produced < total_out_bytes) {
+#ifdef TARGET_G3_1400
+        /* publish a finished CP job's slot right away (also while waiting for samples) */
+        if (cp_inflight && cpc->done_seq == cp_inflight) (void)cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs);
+#endif
         if (!dma_frozen) {
             uint32_t ctl_now = REG32(L1C_RXDFE_DUMP_CTL + 0x00u);
             if (ctl_now != expected_ctl) {
@@ -1982,6 +2062,38 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                                                      : (ring_len - prev_wr + wr_off);
                 prev_wr = wr_off;
                 dma_total += delta;
+                if (delta != 0u) {   /* gap detection + ring-rate measurement */
+                    const uint32_t now_c = DWT_CYCCNT_REG;
+                    const uint32_t adv_c = now_c - last_adv_c;
+                    const int32_t  off   = (int32_t)(dma_total -
+                                           (uint32_t)(((uint64_t)(now_c - cyc0) * rate_q20) >> 20));
+                    if (adv_c > 1000u * 624u) {   /* > 1 ms without DMA progress: a seize ended */
+                        if (off_env_ok && off_env > off) {
+                            const uint32_t miss_s = (uint32_t)(off_env - off) >> samp_shift;
+                            uint32_t miss_out = decim2_bw ? (miss_s >> 1) : (use_cp ? miss_s : ((miss_s / 3u) << 1));
+                            /* The seize is a fixed 6.000 ms of the sample clock (djAI measured 92096..92140
+                             * output samples, limited by the poll): snap to it, the decoder needs the line
+                             * grid to continue within a few samples. Anything else is not filled: a poll
+                             * stall longer than one ring lap (5-10 ms) also shows up here as a deficit. */
+                            const int is_seize = (miss_out > fill_nom - fill_nom / 30u &&
+                                                  miss_out < fill_nom + fill_nom / 30u) ? 1 : 0;
+                            if (gap_fill && is_seize && fill_nom < (total_out_bytes >> 1)) {
+                                miss_out = fill_nom;
+                                if (!fill_pending) fill_at_total = dma_total - delta;
+                                fill_pending += miss_out;
+                                g_diag[5]++;
+                                g_diag[6] = miss_out;
+                            }
+                        }
+                        off_env = off;
+                        off_env_ok = 1;
+                    } else {
+                        flow_bytes += delta;
+                        flow_cyc   += adv_c;
+                        if (!off_env_ok || off > off_env) { off_env = off; off_env_ok = 1; }
+                    }
+                    last_adv_c = now_c;
+                }
                 {
                     /* Log DMA stalls >= 2 ms (in single-antenna mode the M7 outruns the DMA, so
                      * a poll without progress for 2 ticks means the DMA itself stopped). */
@@ -2019,13 +2131,37 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             if (rd_off >= ring_len) rd_off -= ring_len;
             avail -= 737280u;
         }
+        /* Gap filler: read the ring up to where the seize began, then emit the missing samples as markers */
+        uint32_t fill_n = 0u;
+        int      capped = 0;
+        if (fill_pending) {
+            const uint32_t until = fill_at_total - (dma_total - avail);   /* ring bytes left before the gap */
+            if ((int32_t)until < (int32_t)(unit_samps << samp_shift)) {
+                fill_n = fill_pending;
+            } else if (until < avail) {
+                avail  = until;
+                capped = 1;
+            }
+        }
         uint32_t rem_out     = total_out_bytes - produced;
         uint32_t rem_samps   = decim2_bw ? (rem_out << 1)
                                          : (use_cp ? rem_out : ((rem_out >> 1) * 3u));
         uint32_t avail_samps = avail >> samp_shift;
-        if (dma_frozen) {
+        if (fill_n) {
+            /* no ring read this pass */
+#ifdef TARGET_G3_1400
+        } else if (cp_inflight && !dma_frozen && !capped && avail_samps < 4096u && avail_samps < rem_samps) {
+            /* dc_fit pipeline: the CP is busy, let the next job grow to >= half a slot instead of queueing
+             * a small one (each CP job has a fixed cost, and the CP alone runs at ~87 % of real time) */
+            if (XTASK_GET_TICK() - last_yield_tick >= 25u) {
+                VTASK_DELAY(1);
+                last_yield_tick = XTASK_GET_TICK();
+            }
+            continue;
+#endif
+        } else if (dma_frozen) {
             if (avail_samps < (decim2_bw ? 8u : (use_cp ? 4u : 12u))) break;
-        } else if (avail_samps < 512u && avail_samps < rem_samps) {
+        } else if (!capped && avail_samps < 512u && avail_samps < rem_samps) {
             if (++stalls >= 512u) {
                 uint32_t now_tk = XTASK_GET_TICK();
                 if (!stalling) {
@@ -2042,7 +2178,18 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         }
         stalls   = 0u;
         stalling = 0;
-        uint32_t take = avail_samps;
+        uint32_t take = 0u;
+        if (fill_n) {
+#ifdef TARGET_G3_1400
+            /* the fill may complete a slot: the CP job before it must be published first */
+            if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) { dma_frozen = 1; break; }
+#endif
+            if (fill_n > rem_out) fill_n = rem_out;
+            if (fill_n > tx_target - tx_fill) fill_n = tx_target - tx_fill;
+            fill_n &= ~3u;
+            if (fill_n == 0u) { fill_pending = 0u; continue; }
+        } else {
+        take = avail_samps;
         if (take > rem_samps) take = rem_samps;
         uint32_t max_take = use_cp ? 8192u : 8184u;
         if (take > max_take) take = max_take;
@@ -2058,12 +2205,14 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         else if (use_cp) take &= ~3u;
         else             take = (take / 12u) * 12u;
         if (take == 0u) { rd_off = 0u; continue; }
+        }
 
         const uint32_t *chunk_src = (const uint32_t *)(uintptr_t)(ring_base + rd_off);
         if (g_tx_err) break;
         if (tx_fill == 0u) {
+            /* tx_slot_seq, not g_tx_wr: a slot of the CP job in flight is written but not yet published */
             uint32_t tw = 0u;
-            while ((g_tx_wr - g_tx_rd) >= TX_RING_SLOTS) {
+            while ((tx_slot_seq - g_tx_rd) >= TX_RING_SLOTS) {
                 if (tw == 0u && tx_full_waits < 7u) tx_full_waits++;
                 if (g_tx_err || ++tw > 1500u) break;
                 VTASK_DELAY(1);
@@ -2074,21 +2223,70 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         uint32_t *out_ptr32 = (uint32_t *)(g_fm_field + (slot * TX_SLOT_BYTES) + tx_fill);
 
         uint32_t n_out   = decim2_bw ? (take >> 1) : (use_cp ? take : ((take / 3u) << 1));
+        if (fill_n) {
+            for (uint32_t k = 0u; k < (fill_n >> 2); k++) out_ptr32[k] = FM_FILL_WORD;
+            n_out = fill_n;
+            fill_pending -= fill_n;
+        } else
 #ifdef TARGET_G3_1400
         if (use_cp) {
             uint32_t cpf = CP_FLG_CLICK_BLANK |
                            (dual_mrc ? CP_FLG_DUAL_MRC : 0u) |
                            (dup2 ? CP_FLG_DUP2 : 0u) |
                            (g_cp_need_reseed ? CP_FLG_SEED_DC : 0u);
-            uint32_t cp_ma = live_mean_abs;
-            if (!cp_exec_job(decim2_bw ? CP_OP_DEMOD_7M_BW : CP_OP_DEMOD_15M,
-                             cpf, (uint32_t)(uintptr_t)chunk_src,
-                             (uint32_t)(uintptr_t)out_ptr32, take, 1u, &cp_ma)) {
-                dma_frozen = 1;
-                break;
+            if (dc_fit) {
+                /* DC per <= 512-sample segment from the circle fit (1-ant cuts a segment at a DC step),
+                 * fitted while the CP still demodulates the previous chunk */
+                const uint32_t fit_c0 = DWT_CYCCNT_REG;
+                const uint32_t ws = dup2 ? 4u : 2u, b_off = dup2 ? 3u : 1u;
+                if (fm_ma_ab[0] == 0u) fm_ma_ab[0] = live_mean_abs;
+                uint32_t ns = 0u, off = 0u;
+                while (off < take && ns < CP_MAX_SEG) {
+                    uint32_t len = take - off;
+                    if (len > DCF_TAKE && ns < CP_MAX_SEG - 1u) len = DCF_TAKE;
+                    uint32_t cut = 0u;
+                    const uint32_t *s = chunk_src + off * ws;
+                    const uint32_t da = dcf_update(s, ws, len, &dcf_a, &fm_dc_q10[0], &fm_dc_q10[1],
+                                                   &fm_ma_ab[0], dual_mrc ? NULL : &cut);
+                    const uint32_t db = dual_mrc ? dcf_update(s + b_off, ws, len, &dcf_b, &fm_dc_q10[2],
+                                                              &fm_dc_q10[3], &fm_ma_ab[1], NULL) : 0u;
+                    if (cut) len = cut;
+                    stg[ns][0] = len;
+                    stg[ns][1] = da;
+                    stg[ns][2] = db;
+                    ns++;
+                    off += len;
+                }
+                const uint32_t fc = DWT_CYCCNT_REG - fit_c0;
+                /* the previous job must be done before its control block is reused */
+                if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) { dma_frozen = 1; break; }
+                for (uint32_t i = 0u; i < ns; i++) {
+                    cpc->seg[i][0] = stg[i][0];
+                    cpc->seg[i][1] = stg[i][1];
+                    cpc->seg[i][2] = stg[i][2];
+                }
+                const uint32_t ma = fm_ma_ab[0], mb = dual_mrc ? fm_ma_ab[1] : 0u;
+                cpc->seg_ma = ((ma > 0xffffu ? 0xffffu : ma) << 16) | (mb > 0xffffu ? 0xffffu : mb);
+                cpc->n_seg  = ns;
+                cpc->param0 = fc;   /* DIAG (readmem 611ff074 8): AP fit cycles, last job / stream max */
+                if (fc > cpc->param1 || produced == 0u) cpc->param1 = fc;
+                cp_inflight = cp_submit_job(decim2_bw ? CP_OP_DEMOD_7M_BW : CP_OP_DEMOD_15M,
+                                            cpf, (uint32_t)(uintptr_t)chunk_src,
+                                            (uint32_t)(uintptr_t)out_ptr32, take, 1u);
+                if (!cp_inflight) { dma_frozen = 1; break; }
+                g_cp_need_reseed = 0u;
+            } else {
+                uint32_t cp_ma = live_mean_abs;
+                cpc->n_seg = 0u;   /* CP's own mean-based DC tracker, synchronous as before */
+                if (!cp_exec_job(decim2_bw ? CP_OP_DEMOD_7M_BW : CP_OP_DEMOD_15M,
+                                 cpf, (uint32_t)(uintptr_t)chunk_src,
+                                 (uint32_t)(uintptr_t)out_ptr32, take, 1u, &cp_ma)) {
+                    dma_frozen = 1;
+                    break;
+                }
+                g_cp_need_reseed = 0u;
+                live_mean_abs = cp_ma;
             }
-            g_cp_need_reseed = 0u;
-            live_mean_abs = cp_ma;
         } else
 #endif
         {
@@ -2111,6 +2309,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             g_tx_len[slot] = tx_fill;
             __asm__ volatile("dmb sy\n\t" ::: "memory");
             tx_slot_seq++;
+#ifdef TARGET_G3_1400
+            if (cp_inflight) cp_pub = tx_slot_seq;   /* published once the CP job is done */
+            else
+#endif
             g_tx_wr = tx_slot_seq;
             tx_fill = 0u;
             uint32_t rem_o = total_out_bytes - produced;
@@ -2128,6 +2330,21 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         }
     }
 
+#ifdef TARGET_G3_1400
+    /* the last CP job: its output must be in place before the tail / the next stream touches the slots */
+    if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) dma_frozen = 1;
+#endif
+    {   /* measured ring rate (bytes per 2^20 DWT cycles), 32-bit only: q = B / (C >> 8), then the fraction */
+        const uint32_t c8 = flow_cyc >> 8;
+        if (keep_dma_warm && c8 > 20000u) {   /* > ~9 ms of steady flow */
+            const uint32_t q1 = flow_bytes / c8, r1 = flow_bytes % c8;
+            const uint32_t meas = (q1 << 12) + ((r1 << 12) / c8);
+            if (meas > (rate_nom_q20 >> 1) && meas < (rate_nom_q20 << 1))
+                g_rate_q20 = (g_rate_q20 > (rate_nom_q20 >> 1) && g_rate_q20 < (rate_nom_q20 << 1))
+                             ? (g_rate_q20 - (g_rate_q20 >> 3) + (meas >> 3)) : meas;
+            g_diag[7] = g_rate_q20;
+        }
+    }
     g_last_stream_overruns = overruns;
     if (!g_tx_err && (tx_fill > 0u || produced < total_out_bytes)) {
         if (tx_fill > 0u) {

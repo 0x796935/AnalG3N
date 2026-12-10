@@ -42,6 +42,8 @@
 #define CP_FLG_GAIN_2X      (1u << 5)  /* Reserved                                                 */
 #define CP_FLG_SEED_DC      (1u << 6)  /* Cold-seed I/Q DC + envelope from first 128 samples       */
 
+#define CP_MAX_SEG          40u        /* DC segments per job: 8192 samples / 512 + step cuts       */
+
 typedef struct {
     /* ---- CP-owned status & live silicon telemetry (0x00..0x4f) ---- */
     volatile uint32_t cp_ready;        /* +0x00: CP_READY_MAGIC once CP hook entered & MPU set    */
@@ -71,10 +73,17 @@ typedef struct {
     volatile uint32_t param0;          /* +0x74: reserved                                         */
     volatile uint32_t param1;          /* +0x78: reserved                                         */
     volatile uint32_t active_hint;     /* +0x7c: 1 = AP actively streaming (CP fast-polls)        */
+
+    /* ---- AP-owned DC segments (0x80..): the AP fits the DC (circle fit, ported from djAI) and
+     * splits the job where it steps; n_seg = 0 -> the CP's own mean-based DC tracker as before ---- */
+    volatile uint32_t n_seg;           /* +0x80: segments in seg[] (sum of lengths = n_samps)     */
+    volatile uint32_t seg_ma;          /* +0x84: envelope mean_abs (maA << 16 | maB)              */
+    volatile uint32_t seg[CP_MAX_SEG][3]; /* +0x88: { n_samps (multiple of 4), dc_a, dc_b } packed int16 I | Q << 16 */
 } cp_ctrl_t;
 
 _Static_assert(offsetof(cp_ctrl_t, done_seq) == 0x1c, "cp_ctrl_t.done_seq offset");
 _Static_assert(offsetof(cp_ctrl_t, magic)    == 0x50, "cp_ctrl_t.magic offset");
-_Static_assert(sizeof(cp_ctrl_t)             == 0x80, "cp_ctrl_t size != 128 B");
+_Static_assert(offsetof(cp_ctrl_t, n_seg)    == 0x80, "cp_ctrl_t.n_seg offset");
+_Static_assert(sizeof(cp_ctrl_t)             <= 0x1000, "cp_ctrl_t exceeds its 4 KiB page");
 
 #endif /* S2_CP_OFFLOAD_H */

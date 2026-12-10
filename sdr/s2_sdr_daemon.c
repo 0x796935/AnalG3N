@@ -2463,6 +2463,73 @@ static void dump_note(u64 wr, u32 status)
     g_dump_nev++;
 }
 
+/* Gap fill (ported from djAI; analog.cmd: set-gapfill 0|1). With a signal on air the stock receiver
+ * seizes the RX DMA for 6.000 ms (~17/s next to a VTX, see the hook's g_diag). The hook (FM flag 8192)
+ * then emits marker bytes (+127 / -128 alternating) for the samples that never arrived, so the sample
+ * timeline stays intact. bb_ring_push() replaces the marker by the blank level and records the hole; the
+ * strip decoder leaves rows inside a hole to the concealment instead of losing the field. */
+#define FM_FLAG_GAP_FILL 8192u
+static volatile u32 g_gapfill = 1u;
+/* Circle-fit DC for the CP offload (ported from djAI; analog.cmd: set-dcfit 0|1): the hook fits the
+ * receiver's stepping DC offset per <= 512 samples instead of the CP's slow mean tracker. */
+#define FM_FLAG_DC_FIT 16384u
+static volatile u32 g_dcfit = 1u;
+static volatile u32 g_fill_byte;          /* raw int8 blank level, set once a strip has measured it */
+/* Holes (marker runs) in absolute stream positions. Single writer: the stream thread. */
+#define BB_HOLES 32u
+static struct { u64 s, e; } g_bb_holes[BB_HOLES];
+static volatile u32 g_bb_hole_n;          /* holes recorded so far (index = n % BB_HOLES) */
+static volatile u64 g_bb_hole_open;       /* start + 1 of a hole that still runs at the ring head, else 0 */
+
+static inline int bb_is_mark(u8 b) { return (b == 0x7fu || b == 0x80u) ? 1 : 0; }
+static inline int bb_mark8(const u8 *p)
+{
+    if (!bb_is_mark(p[0]) || (u8)(p[0] ^ p[1]) != 0xffu) return 0;
+    return (p[2] == p[0] && p[3] == p[1] && p[4] == p[0] && p[5] == p[1] && p[6] == p[0] && p[7] == p[1]) ? 1 : 0;
+}
+static void bb_hole_record(u64 s, u64 e)
+{
+    u32 n = g_bb_hole_n;
+    g_bb_holes[n % BB_HOLES].s = s;
+    g_bb_holes[n % BB_HOLES].e = e;
+    __atomic_store_n(&g_bb_hole_n, n + 1u, __ATOMIC_RELEASE);
+}
+static void bb_ring_fill(u64 pos, u32 n, u8 v)
+{
+    for (u32 k = 0u; k < n; k++) g_bb_ring[(u32)((pos + k) & (u64)BB_RING_MASK)] = v;
+}
+/* Find marker runs (>= 256 B) in a chunk about to land at stream position wr; returns the ranges to blank */
+static u32 bb_hole_scan(const u8 *src, u32 n, u64 wr, u32 pa[4], u32 pb[4])
+{
+    u32 np = 0u, i = 0u;
+    u64 open = g_bb_hole_open;
+    if (open) {
+        while (i < n && bb_is_mark(src[i])) i++;
+        pa[np] = 0u; pb[np] = i; np++;
+        if (i >= n) return np;
+        bb_hole_record(open - 1ULL, wr + i);
+        __atomic_store_n(&g_bb_hole_open, 0ULL, __ATOMIC_RELEASE);
+    }
+    for (; i + 8u <= n && np < 4u; i += 64u) {
+        if (!bb_mark8(src + i)) continue;
+        u32 a = i, b = i + 8u;
+        while (a > 0u && bb_is_mark(src[a - 1u])) a--;
+        while (b < n && bb_is_mark(src[b])) b++;
+        if (b < n && b - a < 256u) { i = b & ~63u; continue; }
+        u64 hs = wr + a;
+        if (a == 0u) {   /* the run may have started in the tail of the previous chunk */
+            u32 back = 0u;
+            while (back < 128u && hs > 0ULL && bb_is_mark(g_bb_ring[(u32)((hs - 1ULL) & (u64)BB_RING_MASK)])) { hs--; back++; }
+            if (back) bb_ring_fill(hs, back, (u8)(g_fill_byte & 0xffu));
+        }
+        pa[np] = a; pb[np] = b; np++;
+        if (b >= n) { __atomic_store_n(&g_bb_hole_open, hs + 1ULL, __ATOMIC_RELEASE); return np; }
+        bb_hole_record(hs, wr + b);
+        i = b & ~63u;
+    }
+    return np;
+}
+
 static void bb_ring_push(const u8 *src, u32 n)
 {
     if (n == 0u) return;
@@ -2474,6 +2541,8 @@ static void bb_ring_push(const u8 *src, u32 n)
         for (u64 i = 0u; i < k; i++) g_dump_buf[g_dump_len + i] = src[i];
         g_dump_len += k;
     }
+    u32 hpa[4], hpb[4];
+    const u32 hnp = g_gapfill ? bb_hole_scan(src, n, wr, hpa, hpb) : 0u;
     u32 off = (u32)(wr & (u64)BB_RING_MASK);
     u32 first = BB_RING_SZ - off;
     if (first > n) first = n;
@@ -2493,6 +2562,8 @@ static void bb_ring_push(const u8 *src, u32 n)
         }
         for (; k < rem; k++) d1[k] = s1[k];
     }
+    for (u32 h = 0u; h < hnp; h++)
+        if (hpb[h] > hpa[h]) bb_ring_fill(wr + hpa[h], hpb[h] - hpa[h], (u8)(g_fill_byte & 0xffu));
     u64 nwr = wr + (u64)n;
     __atomic_store_n(&g_bb_wr, nwr, __ATOMIC_RELEASE);
     u64 tgt = __atomic_load_n(&g_bb_wake_target, __ATOMIC_RELAXED);
@@ -3133,7 +3204,10 @@ static void demod_worker_main(void)
                  * keeping H-sync phase lock intact (avoids 40 ms full-field TBC fallback!) */
                 s_skip_cnt++;
                 strip_retry = 0;
-                if (next_slice == 0 && !g_conceal) fm_cvbs_notify_discontinuity(&g_demod);
+                if (next_slice == 0) {
+                    if (g_conceal) fm_cvbs_notify_skipped_strip0(&g_demod);
+                    else           fm_cvbs_notify_discontinuity(&g_demod);
+                }
                 if (is_last_st) {
                     int pr = strip_field_present(field_strip_mask, &skipped_fields_consec);
                     if (pr) {
@@ -3160,9 +3234,25 @@ static void demod_worker_main(void)
 
             u32 h_before = g_demod.hsync_count;
             u32 c_before = g_demod.color_lines_count;
+            {   /* gap-fill holes inside this window (sample index in g_slice_buf) */
+                u64 hs = ~0ULL, he = 0ULL;
+                const u32 hn = __atomic_load_n(&g_bb_hole_n, __ATOMIC_ACQUIRE);
+                for (u32 k = 0u; k < BB_HOLES && k < hn; k++) {
+                    const u32 h = (hn - 1u - k) % BB_HOLES;
+                    if (g_bb_holes[h].e <= win_start) break;   /* older holes lie further back */
+                    if (g_bb_holes[h].s >= win_end) continue;
+                    if (g_bb_holes[h].s < hs) hs = g_bb_holes[h].s;
+                    if (g_bb_holes[h].e > he) he = g_bb_holes[h].e;
+                }
+                const u64 op = __atomic_load_n(&g_bb_hole_open, __ATOMIC_ACQUIRE);
+                if (op && op - 1ULL < win_end) { if (op - 1ULL < hs) hs = op - 1ULL; he = win_end; }
+                g_demod.hole_s = (he > hs && hs > win_start) ? (int)(hs - win_start) : 0;
+                g_demod.hole_e = (he > hs) ? ((he < win_end) ? (int)(he - win_start) : (int)win_len) : 0;
+            }
             double v_rel = stream_vsync_abs - (double)win_start;
             int sl_ok = fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
                                                     next_slice, num_strips, &v_rel);
+            g_demod.hole_s = 0; g_demod.hole_e = 0;   /* the full-field paths must not see a stale range */
             u64 t_dec1 = now_us();
 
             if (sl_ok == 2 && !strip_retry) {
@@ -3229,10 +3319,16 @@ static void demod_worker_main(void)
                  * H-sync fade / post-pause VBI cutoff). On vertical loss (err==3/4/8), dead RF (err==1),
                  * or phase mismatch (err==7), drop immediately to 4 ms full-field TBC re-lock! */
                 int lerr = g_demod.tbc_last_err;
-                if (lerr == 6 && strip_miss_streak < 2) {
+                /* err 9: the strip lay (almost) entirely inside a gap-fill hole. The timeline is intact,
+                 * so the next strip is where the prediction says: coast, the rows are concealed. A 6 ms
+                 * hole spans <= 2 NTSC strips; a real signal loss runs out after one field and relocks. */
+                if ((lerr == 6 && strip_miss_streak < 2) || (lerr == 9 && strip_miss_streak < num_strips)) {
                     strip_miss_streak++;
                     s_coast_cnt++;
-                    if (next_slice == 0 && !g_conceal) fm_cvbs_notify_discontinuity(&g_demod);
+                    if (next_slice == 0) {
+                        if (g_conceal) fm_cvbs_notify_skipped_strip0(&g_demod);
+                        else           fm_cvbs_notify_discontinuity(&g_demod);
+                    }
                     if (is_last_st) {
                         int pr = strip_field_present(field_strip_mask, &skipped_fields_consec);
                         if (pr) {
@@ -3264,6 +3360,13 @@ static void demod_worker_main(void)
                 continue;
             }
             strip_miss_streak = 0;
+            {   /* blank level for the gap fill, in raw FM-S8 units */
+                float bl = g_demod.tbc_frame_blank;
+                int fb = (int)(bl >= 0.0f ? bl + 0.5f : bl - 0.5f);
+                if (g_demod.invert_fm) fb = -fb;
+                if (fb < -127) fb = -127; else if (fb > 126) fb = 126;   /* never a marker byte */
+                g_fill_byte = (u32)fb & 0xffu;
+            }
             field_strip_mask |= (1u << (u32)(next_slice & 3));
             if (sl_ok == 1) {
                 est_v = (double)win_start + v_rel;
@@ -3387,7 +3490,7 @@ static void demod_worker_main(void)
             s_slice_ok_cnt++;
             if (++s_perf_sync_n >= 256u) {
                 u64 fc = s_flip_cnt ? (u64)s_flip_cnt : 1ULL;
-                char pb[448], *pp = pb;
+                char pb[512], *pp = pb;
                 pp = buf_str(pp, "[perf] mode=SYNC4 vm="); pp = buf_u64(pp, (u64)cur_vmode);
                 pp = buf_str(pp, " di="); pp = buf_u64(pp, (u64)g_demod.deinterlace_mode);
                 pp = buf_str(pp, " il="); pp = buf_u64(pp, (u64)g_demod.interlaced_score);
@@ -3407,6 +3510,7 @@ static void demod_worker_main(void)
                 *pp++ = '/'; pp = buf_u64(pp, (u64)g_cc_rows_cnt);
                 pp = buf_str(pp, " vbi="); pp = buf_u64(pp, (u64)g_cc_black_cnt);
                 pp = buf_str(pp, " sc="); pp = buf_u64(pp, (u64)(__atomic_load_n(&g_scale_native, __ATOMIC_RELAXED) ? 1u : 0u));
+                pp = buf_str(pp, " holes="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_hole_n, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " ovr="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_overruns, __ATOMIC_RELAXED));
                 u32 txd = __atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED);
                 pp = buf_str(pp, " dup="); pp = buf_u64(pp, (u64)((txd >> 9) & 1u));
@@ -4363,6 +4467,12 @@ int c_main(int argc, char **argv)
                             __atomic_store_n(&g_scale_native, sn, __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-conceal ")) {
                             __atomic_store_n(&g_conceal, parse_dec(line + 12) ? 1 : 0, __ATOMIC_RELAXED);
+                        } else if (starts_with(line, "set-gapfill ")) {
+                            g_gapfill = (parse_dec(line + 12) != 0) ? 1u : 0u;   /* next stream request */
+                        } else if (starts_with(line, "set-dcfit ")) {
+                            g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
+                        } else if (starts_with(line, "set-ntsc-vflip ")) {
+                            fmcvbs_ntsc_vflip = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "record-toggle")) {
                             int nw = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE) ? 0 : 1;
                             if (nw && cur_mode != 1) nw = 0; /* only record active analog feed */
@@ -4445,6 +4555,9 @@ int c_main(int argc, char **argv)
                                 lp = buf_str(lp, " ctl_undone=");     lp = buf_u64(lp, sl[1]);
                                 lp = buf_str(lp, " last_ctl=0x");     lp = buf_hex16(lp, sl[2] >> 16); lp = buf_hex16(lp, sl[2]);
                                 lp = buf_str(lp, " progress_tick=");  lp = buf_u64(lp, sl[3]);
+                                lp = buf_str(lp, " fills=");          lp = buf_u64(lp, sl[5]);
+                                lp = buf_str(lp, " fill_out=");       lp = buf_u64(lp, sl[6]);
+                                lp = buf_str(lp, " rate_q20=");       lp = buf_u64(lp, sl[7]);
                                 *lp++ = '\n';
                                 sys_write(1, lb, (size_t)(lp - lb));
                                 for (u32 i = (sl[0] > 16u) ? sl[0] - 16u : 0u; i < sl[0]; i++) {
@@ -4516,6 +4629,8 @@ int c_main(int argc, char **argv)
                 /* CP offload: full 15.36 MSPS + [1,1]/2 IF + 360-MRC; AP fallback: 10.24M 3:2 */
                 fm_flags |= cp_on ? 64u : 32u;
             }
+            if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
+            if (!is_probe && g_dcfit)   fm_flags |= FM_FLAG_DC_FIT;
             if (worker_ok && is_probe) {
                 /* Ultra-fast 4 ms 4-antenna simultaneous RF+FM-SNR diversity blitz probe!
                  * Uses CMD_SCAN_CH(a0=0) to capture 0x0c (ANT2+ANT3) & 0x03 (RX0+RX1) for ~1.5 ms each

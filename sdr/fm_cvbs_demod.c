@@ -146,6 +146,7 @@ static int      s_deint_h[3]       = { 0, 0, 0 };
 static int      s_deint_parity[3]  = { 0, 0, 0 };
 static int      s_deint_valid[3]   = { 0, 0, 0 };
 static int      s_deint_head       = 0;
+int fmcvbs_ntsc_vflip = 0;
 static uint32_t s_deint_saved_fnum = 0u;
 
 /* Concealment history (adapted from HaloG3N): last field shown, full height, as presented. */
@@ -200,6 +201,17 @@ static void deint_snapshot_before_write(const fm_cvbs_demod_t *d)
     s_deint_parity[s_deint_head] = d->field_parity & 1;
     s_deint_valid[s_deint_head]  = 1;
     s_deint_saved_fnum           = d->frames_completed;
+}
+
+/* Advance field parity cleanly when strip 0 is skipped/coasted under concealment,
+ * so strips 1..3 of an interlaced field never inherit the previous field's parity. */
+void fm_cvbs_notify_skipped_strip0(fm_cvbs_demod_t *d)
+{
+    if (!d) return;
+    deint_snapshot_before_write(d);
+    if (d->field_parity_valid && d->interlaced_score >= 2) {
+        d->field_parity ^= 1;
+    }
 }
 
 /* Field-end snapshot (strip path): the field exactly as shown becomes the deinterlace
@@ -2149,7 +2161,10 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
 
             const float ref_c = -ur;
             const float ref_s = -ui;
-            const float v_sign_f = is_pal ? (-(float)pal_vs) : -1.0f;
+            /* NTSC V sign. -1 decodes a SMPTE 170M signal correctly (TEST15: burst on -U, V leading U).
+             * djAI reports +1 gives the right hues on real captures (yellow showed green, red pink);
+             * unconfirmed here, so it is a runtime knob (analog.cmd: set-ntsc-vflip 1) for an A/B check. */
+            const float v_sign_f = is_pal ? (-(float)pal_vs) : (fmcvbs_ntsc_vflip ? 1.0f : -1.0f);
 
             double ph_init = wrap_2pi_d(c->w_sc_d * (double)f_act0 +
                                         (c->w_sc_eff_d - c->w_sc_d) * (double)(c->act_start_off - c->cb_mid_off));
@@ -2873,6 +2888,13 @@ static void tbc_analyze_slice(int m0, int m1, int slice_id, void *vctx)
 /* Decode and render one phase-contiguous TBC segment (or sub-field active band [y_lo..y_hi))
  * with its OWN coherent color burst lock. Reuses seg->duty[] (0 redundant duty scans!) and
  * runs edge snap + burst demod in parallel across all cores! */
+/* Line starting at sample ls touches the gap-fill hole (with 2 lines before / 1 after, see below) */
+static inline int tbc_line_in_hole(const fm_cvbs_demod_t *d, double ls, double L)
+{
+    return (d->hole_e > d->hole_s &&
+            ls + 2.05 * L > (double)d->hole_s && ls - 1.10 * L < (double)d->hole_e) ? 1 : 0;
+}
+
 static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                     int sign, int is_pal, float span, float sync_thr,
                                     const tbc_seg_t *seg, const float *opt_duty,
@@ -2954,6 +2976,15 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
     }
     CPROF_END(cp_an, 0);
 
+    /* Gap-fill hole (no RF data): those lines neither lock nor render, so the rows are left to the
+     * concealment. Also the two lines before it (the 2D comb reads the line below) and the one after
+     * (discriminator click at the resume). */
+    uint8_t in_hole[TBC_MAX_LINES];
+    for (int m = 0; m < n_lines; m++) {
+        in_hole[m] = (uint8_t)tbc_line_in_hole(d, t0 + (double)m * L_exact, L_exact);
+        if (in_hole[m]) { line_locked[m] = 0u; b_ok[m] = 0u; }
+    }
+
     float frame_blank = 0.0f;
     double s_1 = 0.0, s_m = 0.0, s_mm = 0.0, s_e = 0.0, s_me = 0.0;
     for (int m = 0; m < n_lines; m++) {
@@ -2978,6 +3009,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
         *out_tail_break = -1;
         int cur_miss = 0;
         for (int m = 0; m < n_lines; m++) {
+            if (in_hole[m]) { cur_miss = 0; continue; }   /* a known hole is not a pause cliff */
             if (!line_locked[m]) {
                 if (++cur_miss >= 4) {
                     int b0 = m - 3;
@@ -3211,6 +3243,7 @@ static void tbc_render_segment_band(fm_cvbs_demod_t *d, const int8_t *bb, uint32
          * decode snow-corrupted lines at crystal-locked t_edge[m]=t_pred with frame_blank instead
          * of leaving blank/smear bands, while strictly preferring genuinely locked lines and
          * rejecting any V-sync/VBI broad-pulse line (never paints black VBI bars into active video!). */
+        if (in_hole[m]) continue;
         const int is_lck = line_locked[m] ? 1 : 0;
         if (!is_lck) {
             if (!allow_flywheel) continue;
@@ -4746,6 +4779,15 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
  *   1 = strip decoded & rendered cleanly
  *   2 = Sparrow2 pause tracked cleanly (0 pixels touched; *io_vsync_rel updated to post-pause)
  *   3 = strip rendered cleanly BEFORE a tail pause AND *io_vsync_rel updated to post-pause! */
+/* Active rows [y0, y1) of the field at origin v_rel that a gap-fill hole takes away */
+static int tbc_hole_rows(const fm_cvbs_demod_t *d, double v_rel, double L, int first_active, int y0, int y1)
+{
+    int n = 0;
+    if (d->hole_e <= d->hole_s) return 0;
+    for (int y = y0; y < y1; y++) n += tbc_line_in_hole(d, v_rel + (double)(first_active + y) * L, L);
+    return n;
+}
+
 int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                 int strip_idx, int num_strips, double *io_vsync_rel)
 {
@@ -4777,6 +4819,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     for (int i = 0; i < 256; i++) hist[i] = 0u;
     uint32_t h_total = 0u, click_hits = 0u, click_chk = 0u;
     for (uint32_t i = 4u; i + 4u < count; i += 16u) {
+        if ((int)i >= d->hole_s - 4 && (int)i < d->hole_e + 4) continue;   /* gap fill: no RF data */
         int v = (int)bb[i] * sign;
         int b = v + 128;
         if (b < 0) b = 0; else if (b > 255) b = 255;
@@ -4804,7 +4847,8 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         if (!got98 && acc >= t98) { p98 = (float)(b - 128); got98 = 1; break; }
     }
     float sl_span = p98 - p2;
-    if (sl_span < 10.0f) { d->tbc_last_err = 1; d->tbc_last_err_val = (int)sl_span; return 0; } /* Dead/flatline RF */
+    const int has_hole = (d->hole_e > d->hole_s) ? 1 : 0;
+    if (sl_span < 10.0f) { d->tbc_last_err = has_hole ? 9 : 1; d->tbc_last_err_val = (int)sl_span; return 0; } /* Dead/flatline RF */
 
     float est_span_sh = d->tbc_frame_sync_h * 3.5f;
     if (est_span_sh < 18.0f) est_span_sh = d->tbc_span;
@@ -4847,7 +4891,13 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         float best_vsum = 0.0f, best_vcent = 0.0f, best_vpeak = 0.0f;
         int best_vlen = 0, best_m0 = -1;
         int32_t thr4 = 0;
-        for (int vpass = 0; vpass < 2; vpass++) {
+        /* A gap-fill hole over the V-sync or the blanking lines after it: the origin cannot be measured
+         * (and broad pulses cut short would move it by a line). The timeline is intact, so the caller's
+         * prediction is good to a few samples: decode the lines outside the hole with it (djAI). */
+        const int vs_hidden = (has_hole &&
+                               (double)d->hole_e > v_rel - 6.0 * L_exact &&
+                               (double)d->hole_s < v_rel + 20.0 * L_exact) ? 1 : 0;
+        for (int vpass = 0; vpass < (vs_hidden ? 0 : 2); vpass++) {
         const float vs_thr_s = (d->tbc_frame_sync_h > 6.0f)
                                    ? (((vpass == 0) ? d->tbc_frame_blank : (p2 + d->tbc_frame_sync_h)) - 0.48f * d->tbc_frame_sync_h)
                                    : (sync_thr - 0.04f * span);
@@ -4896,11 +4946,13 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         int vs_m = pre_l;
         int vs_flywheel = 0;
         int meas_par = -1;
-        if (best_vsum < 1.25f || best_vpeak < 0.55f || best_vlen < 2 || best_vlen > 6) {
+        if (vs_hidden) {
+            vs_flywheel = 1;   /* predicted origin, parity advances by itself */
+        } else if (best_vsum < 1.25f || best_vpeak < 0.55f || best_vlen < 2 || best_vlen > 6) {
             /* Check if a Sparrow2 hardware pause skipped over V-sync! */
             double v_post = 0.0;
             int diag_err = 0;
-            if (tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
+            if (!has_hole && tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
                                       v_rel, 16, &v_post, &diag_err)) {
                 *io_vsync_rel = v_post;
                 return 2;
@@ -4937,7 +4989,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
             if (d_orig < -4 || d_orig > 4) {
                 double v_post = 0.0;
                 int diag_err = 0;
-                if (tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
+                if (!has_hole && tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
                                           v_rel, 16, &v_post, &diag_err)) {
                     *io_vsync_rel = v_post;
                     return 2;
@@ -4962,6 +5014,12 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         }
         if (seg_t0 < 24.0 || n_l < strip_y1 - 2) {
             d->tbc_last_err = 5; d->tbc_last_err_val = n_l;
+            return 0;
+        }
+
+        /* Nothing left to decode outside a gap-fill hole: coast before touching parity/history */
+        if (has_hole && strip_y1 - tbc_hole_rows(d, v_rel, L_exact, first_active, 0, strip_y1) < 6) {
+            d->tbc_last_err = 9; d->tbc_last_err_val = strip_idx;
             return 0;
         }
 
@@ -5035,7 +5093,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
                 if (vbi_hit) {
                     double v_post = 0.0;
                     int diag_err = 0;
-                    if (tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
+                    if (!has_hole && tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
                                               v_rel, 16, &v_post, &diag_err)) {
                         *io_vsync_rel = v_post;
                         return 2;
@@ -5061,6 +5119,11 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         pp_hi       = ren_y1;
         need_active = (strip_y1 - strip_y0 <= n_l) ? (strip_y1 - strip_y0) : n_l;
     }
+    if (has_hole) {
+        /* lines inside a hole cannot lock: judge the strip on the lines that had RF data */
+        need_active -= tbc_hole_rows(d, v_rel, L_exact, first_active, (strip_idx == 0) ? 0 : strip_y0, strip_y1);
+        if (need_active < 6) { d->tbc_last_err = 9; d->tbc_last_err_val = strip_idx; return 0; }
+    }
 
     uint8_t row_written[CVBS_OUT_H_MAX];
     for (int y = 0; y < active_h; y++) row_written[y] = 0u;
@@ -5070,7 +5133,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     float sl_sh = d->tbc_frame_sync_h, sl_blank = d->tbc_frame_blank;
     double ols_t0 = seg.t0, ols_L = L_exact;
     int min_req = (need_active * 68) / 100;
-    if (min_req < 16) min_req = 16;
+    if (min_req < (has_hole ? 6 : 16)) min_req = has_hole ? 6 : 16;
     int tail_break = -1;
     int weak_flywheel = 0;
 
@@ -5089,13 +5152,13 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         double v_post = 0.0;
         int diag_err = 0, diag_err2 = 0;
         int scan_s = (tail_break >= 0) ? (int)(seg.t0 + (double)tail_break * L_exact) : 16;
-        if (tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
+        if (!has_hole && tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
                                   v_rel, scan_s, &v_post, &diag_err)) {
             *io_vsync_rel = v_post;
             return 2;
         }
         /* Retry full-strip scan if tail_break started too late, WITHOUT clobbering diag_err! */
-        if (scan_s > 64 &&
+        if (!has_hole && scan_s > 64 &&
             tbc_track_pause_exact(bb, count, sign, fs, is_pal, L_exact, sync_thr, span,
                                   v_rel, 16, &v_post, &diag_err2)) {
             *io_vsync_rel = v_post;
@@ -5124,7 +5187,10 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         } else {
             /* diag_err == 999 means post-pause VBI cutoff near strip end: return err=6 (coast)
              * with 0 pixels touched so the very next strip tracks post-pause active lines in 0.15 ms! */
-            if (diag_err > 0 && diag_err < 999) {
+            if (has_hole) {
+                d->tbc_last_err = 9;   /* coast across the hole; rows are concealed */
+                d->tbc_last_err_val = (strip_idx << 8) | ((int)total_locked & 0xff);
+            } else if (diag_err > 0 && diag_err < 999) {
                 d->tbc_last_err = 7;
                 d->tbc_last_err_val = (strip_idx << 12) | (diag_err & 0xfff);
             } else {
@@ -5301,7 +5367,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     if (tail_break >= 0) {
         double v_post = 0.0;
         int scan_s = (int)(seg.t0 + (double)tail_break * new_L);
-        if (tbc_track_pause_exact(bb, count, sign, fs, is_pal, new_L, sync_thr, span,
+        if (!has_hole && tbc_track_pause_exact(bb, count, sign, fs, is_pal, new_L, sync_thr, span,
                                   new_v_rel, scan_s, &v_post, (int *)0)) {
             *io_vsync_rel = v_post;
             return 3; /* clean strip rendered + post-pause phase locked! */
@@ -5392,6 +5458,16 @@ int fm_cvbs_conceal_field(fm_cvbs_demod_t *d)
         return n_bad;
     }
     const uint32_t *prev = s_cc_prev;
+    /* On interlaced WEAVE/ADAPTIVE streams, prefer the same-parity history field
+     * (2 fields ago, exact vertical scanline match) over opposite-parity s_cc_prev
+     * so concealed strips never inject half-line-shifted rows into deinterlace. */
+    if (d->interlaced_score >= 2 && d->deinterlace_mode >= CVBS_DEINT_WEAVE && s_deint_owner == d) {
+        int want_p = d->field_parity & 1;
+        int h1 = (s_deint_head + 2) % 3;
+        if (s_deint_valid[h1] && s_deint_h[h1] == h && s_deint_parity[h1] == want_p) {
+            prev = s_deint_fb[h1];
+        }
+    }
     const int n_ok = h - n_bad;
 
     int dy2 = 0, dx = 0;
@@ -5694,7 +5770,8 @@ static void deint_ela_row(const uint32_t *__restrict__ s0, const uint32_t *__res
     }
 
 #if CVBS_HAS_NEON
-    const uint8x16_t v_bias  = vdupq_n_u8(6);
+    const uint8x16_t v_bias  = vdupq_n_u8(10);
+    const uint8x16_t v_dmax  = vdupq_n_u8(48);
     const uint8x16_t v_alpha = vdupq_n_u8(255);
     uint8x16x4_t s0_c = vld4q_u8((const uint8_t *)&s0[0]);
     uint8x16x4_t s1_c = vld4q_u8((const uint8_t *)&s1[0]);
@@ -5736,8 +5813,10 @@ static void deint_ela_row(const uint32_t *__restrict__ s0, const uint32_t *__res
                                    vrhaddq_u8(vabdq_u8(y0_m2, y1_c),  vabdq_u8(y0_c,  y1_p2)));
         uint8x16_t cR = vrhaddq_u8(vabdq_u8(y0_p1, y1_m1),
                                    vrhaddq_u8(vabdq_u8(y0_c,  y1_m2), vabdq_u8(y0_p2, y1_c)));
-        uint8x16_t mL = vandq_u8(vcltq_u8(vqaddq_u8(cL, v_bias), c0), vcleq_u8(cL, cR));
-        uint8x16_t mR = vandq_u8(vcltq_u8(vqaddq_u8(cR, v_bias), c0), vcltq_u8(cR, cL));
+        uint8x16_t mL = vandq_u8(vandq_u8(vcltq_u8(vqaddq_u8(cL, v_bias), c0), vcleq_u8(cL, cR)),
+                                 vcltq_u8(cL, v_dmax));
+        uint8x16_t mR = vandq_u8(vandq_u8(vcltq_u8(vqaddq_u8(cR, v_bias), c0), vcltq_u8(cR, cL)),
+                                 vcltq_u8(cR, v_dmax));
 
         uint8x16x4_t res;
         for (int ch = 0; ch < 3; ch++) {
@@ -5790,9 +5869,9 @@ static void deint_ela_row(const uint32_t *__restrict__ s0, const uint32_t *__res
         int cL = ((int)dL[x] + 2 * (int)dL[x + 1] + (int)dL[x + 2] + 2) >> 2;
         int cR = ((int)dR[x] + 2 * (int)dR[x + 1] + (int)dR[x + 2] + 2) >> 2;
         uint32_t a = s0[x], b = s1[x];
-        if (cL + 6 < c0 && cL <= cR) {
+        if (cL + 10 < c0 && cL <= cR && cL < 48) {
             a = s0[x - 1]; b = s1[x + 1];
-        } else if (cR + 6 < c0 && cR < cL) {
+        } else if (cR + 10 < c0 && cR < cL && cR < 48) {
             a = s0[x + 1]; b = s1[x - 1];
         }
         out[x] = blend_argb_q8(a, b, 128u);
@@ -5816,13 +5895,17 @@ static void deint_adaptive_row(const uint32_t *__restrict__ up, const uint32_t *
     uint8_t m_raw[CVBS_OUT_W + 2] __attribute__((aligned(16)));
     const int has_prev2 = (prev2_up && prev2_dn) ? 1 : 0;
     const int has_prev3 = (has_prev2 && prev3_w) ? 1 : 0;
-    const uint8_t t_lo  = has_prev3 ? 10u : 12u;
+    const uint8_t t_lo  = has_prev3 ? 14u : 16u;
 
 #if CVBS_HAS_NEON
     const uint8_t *__restrict__ p_up = (const uint8_t *)up;
     const uint8_t *__restrict__ p_dn = (const uint8_t *)dn;
     const uint8_t *__restrict__ p_w1 = (const uint8_t *)prev_w;
     uint8x16_t row_max = vdupq_n_u8(0);
+    /* Weight G (primary luma) at 1.0x and B/R (higher PAL/NTSC chroma-subcarrier noise) at 0.5x
+     * so static RF color noise never triggers false WEAVE<->ELA shimmer while real luma &
+     * saturated color motion still switches cleanly to 100% MELA. */
+    const uint8x16_t v_br_mask = vreinterpretq_u8_u32(vdupq_n_u32(0x00ff00ffu));
 
     if (has_prev3) {
         const uint8_t *__restrict__ p_u2 = (const uint8_t *)prev2_up;
@@ -5835,7 +5918,8 @@ static void deint_adaptive_row(const uint32_t *__restrict__ up, const uint32_t *
                 uint8x16_t du = vabdq_u8(vld1q_u8(p_up + b), vld1q_u8(p_u2 + b));
                 uint8x16_t dd = vabdq_u8(vld1q_u8(p_dn + b), vld1q_u8(p_d2 + b));
                 uint8x16_t dw = vabdq_u8(vld1q_u8(p_w1 + b), vld1q_u8(p_w3 + b));
-                md[k] = vmaxq_u8(dw, vmaxq_u8(du, dd));
+                uint8x16_t mx = vmaxq_u8(dw, vmaxq_u8(du, dd));
+                md[k] = vorrq_u8(vbicq_u8(mx, v_br_mask), vshrq_n_u8(vandq_u8(mx, v_br_mask), 1));
             }
             uint8x16_t m16 = neon_max_ch16(md[0], md[1], md[2], md[3]);
             row_max = vmaxq_u8(row_max, m16);
@@ -5859,7 +5943,7 @@ static void deint_adaptive_row(const uint32_t *__restrict__ up, const uint32_t *
                     uint8x16_t dd = vabdq_u8(d0, vld1q_u8(p_d2 + b));
                     ov = vmaxq_u8(ov, vmaxq_u8(du, dd));
                 }
-                md[k] = ov;
+                md[k] = vorrq_u8(vbicq_u8(ov, v_br_mask), vshrq_n_u8(vandq_u8(ov, v_br_mask), 1));
             }
             uint8x16_t m16 = neon_max_ch16(md[0], md[1], md[2], md[3]);
             row_max = vmaxq_u8(row_max, m16);
@@ -5925,9 +6009,11 @@ static void deint_adaptive_row(const uint32_t *__restrict__ up, const uint32_t *
             uint32_t w1 = prev_w[x], w3 = prev3_w[x];
             int md = 0;
             for (int s = 0; s <= 16; s += 8) {
+                int sh = (s == 8) ? 0 : 1; /* full G luma weight, half B/R chroma weight */
                 int du = (int)((u0 >> s) & 0xffu) - (int)((u2 >> s) & 0xffu); if (du < 0) du = -du;
                 int dd = (int)((d0 >> s) & 0xffu) - (int)((d2 >> s) & 0xffu); if (dd < 0) dd = -dd;
                 int dw = (int)((w1 >> s) & 0xffu) - (int)((w3 >> s) & 0xffu); if (dw < 0) dw = -dw;
+                du >>= sh; dd >>= sh; dw >>= sh;
                 if (du > md) md = du;
                 if (dd > md) md = dd;
                 if (dw > md) md = dw;
@@ -5940,16 +6026,18 @@ static void deint_adaptive_row(const uint32_t *__restrict__ up, const uint32_t *
             uint32_t u0 = up[x], d0 = dn[x], w0 = prev_w[x];
             int md = 0;
             for (int s = 0; s <= 16; s += 8) {
+                int sh = (s == 8) ? 0 : 1;
                 int uc = (int)((u0 >> s) & 0xffu);
                 int dc = (int)((d0 >> s) & 0xffu);
                 int wc = (int)((w0 >> s) & 0xffu);
                 int lo = uc < dc ? uc : dc;
                 int hi = uc > dc ? uc : dc;
-                int ov = (wc < lo) ? (lo - wc) : ((wc > hi) ? (wc - hi) : 0);
+                int ov = ((wc < lo) ? (lo - wc) : ((wc > hi) ? (wc - hi) : 0)) >> sh;
                 if (ov > md) md = ov;
                 if (has_prev2) {
                     int du = uc - (int)((prev2_up[x] >> s) & 0xffu); if (du < 0) du = -du;
                     int dd = dc - (int)((prev2_dn[x] >> s) & 0xffu); if (dd < 0) dd = -dd;
+                    du >>= sh; dd >>= sh;
                     if (du > md) md = du;
                     if (dd > md) md = dd;
                 }

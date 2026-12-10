@@ -104,6 +104,12 @@ if [ -f sdr_gain.h ] && [ -f test_sdr_gain.c ] && command -v gcc >/dev/null 2>&1
     rm -f /tmp/test_sdr_gain_build
 fi
 
+if [ -f s2_dcf.h ] && [ -f test_dcf.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra test_dcf.c -lm -o /tmp/test_dcf_build
+    /tmp/test_dcf_build
+    rm -f /tmp/test_dcf_build
+fi
+
 if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then
     gcc -O2 -Wall -Wextra analog_offline.c fm_cvbs_demod.c analog_routes.c -lm -o /tmp/analog_offline_build
     gcc -O3 -Wall -Wextra fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/test_fm_cvbs_dump

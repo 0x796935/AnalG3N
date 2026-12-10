@@ -528,7 +528,8 @@ static __attribute__((naked, noinline)) void cp_demod_asm(
 }
 
 static __attribute__((noinline)) uint32_t cp_demod_block(
-    const uint32_t *src, void *dst, uint32_t n_samps, uint32_t flags, int bw_decim2)
+    const uint32_t *src, void *dst, uint32_t n_samps, uint32_t flags, int bw_decim2,
+    const cp_ctrl_t *seg)   /* != NULL with n_seg: DC per segment from the AP's circle fit */
 {
     const int dual_mrc  = (flags & CP_FLG_DUAL_MRC) ? 1 : 0;
     const int dup2      = (dual_mrc && (flags & CP_FLG_DUP2)) ? 1 : 0;
@@ -543,6 +544,32 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
 
     cp_mpu_r10_set(1);
     cp_dcache_invalidate((uintptr_t)src, n_samps * (word_stride * 4u));
+
+    const uint32_t n_seg = seg ? seg->n_seg : 0u;
+    if (n_seg) {
+        const uint32_t ma = seg->seg_ma;
+        g_st.ma_a   = ma >> 16;
+        g_st.ma_b   = dual_mrc ? (ma & 0xffffu) : 0u;
+        g_st.seeded = 1;
+        uint32_t ma_m = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
+        if (ma_m > 2048u) ma_m = 2048u;
+        g_st.click_thr = (do_click && ma_m >= 24u) ? ((ma_m * ma_m) >> 5) : 0u;
+        const uint32_t mode = (!dual_mrc ? 0u : (dup2 ? 2u : 1u)) + (bw_decim2 ? 3u : 0u);
+        uint8_t *d = (uint8_t *)dst;
+        uint32_t done = 0u;
+        for (uint32_t i = 0u; i < n_seg && i < CP_MAX_SEG; i++) {
+            uint32_t len = seg->seg[i][0] & ~3u;
+            if (len > n_samps - done) len = n_samps - done;
+            if (len == 0u) continue;
+            g_st.dc_a = seg->seg[i][1];
+            g_st.dc_b = dual_mrc ? seg->seg[i][2] : 0u;
+            cp_demod_asm(src + done * word_stride, d, len >> 2, &g_st, g_lut64, mode);
+            d    += bw_decim2 ? (len >> 1) : len;
+            done += len;
+        }
+        cp_mpu_r10_set(0);
+        return bw_decim2 ? (done >> 1) : done;
+    }
 
     g_st.dc_a = cp_update_dc(src, word_stride, n_samps,
                              &g_st.dc_ai_q10, &g_st.dc_aq_q10, &g_st.ma_a, cold_seed);
@@ -577,10 +604,10 @@ static __attribute__((noinline)) void cp_run_bench(cp_ctrl_t *c)
     const uint32_t *src = (const uint32_t *)(uintptr_t)(c->src_addr ? c->src_addr : 0x73280000u);
     void *dst = (void *)0x611e8000u;
     cp_reset_state();
-    (void)cp_demod_block(src, dst, 256u, CP_FLG_DUAL_MRC | CP_FLG_SEED_DC, 0);
+    (void)cp_demod_block(src, dst, 256u, CP_FLG_DUAL_MRC | CP_FLG_SEED_DC, 0, NULL);
     for (uint32_t i = 0u; i < 5u; i++) {
         uint32_t t0 = REG32(DWT_CYCCNT);
-        (void)cp_demod_block(src, dst, 4096u, bf[i], (i >= 3u) ? 1 : 0);
+        (void)cp_demod_block(src, dst, 4096u, bf[i], (i >= 3u) ? 1 : 0, NULL);
         c->bench[i] = REG32(DWT_CYCCNT) - t0;
     }
 }
@@ -631,7 +658,7 @@ void cp_hook_idle(void)
                     uint32_t        ns  = c->n_samps;
                     if (src && dst && ns > 0u) {
                         out_n = cp_demod_block(src, dst, ns, c->flags,
-                                               (op == CP_OP_DEMOD_7M_BW) ? 1 : 0);
+                                               (op == CP_OP_DEMOD_7M_BW) ? 1 : 0, c);
                     }
                 }
                 uint32_t t1 = REG32(DWT_CYCCNT);

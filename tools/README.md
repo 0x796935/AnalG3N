@@ -24,3 +24,17 @@ Lean host-side utilities required for **ADB root**, **read-only status/recon**, 
 - [`tools/safe-restore/README.md`](safe-restore/README.md) — 9 safety gates and brick recovery matrix.
 - `tools/safe-restore/safe_restore.py` — double-verified SHA-256 partition `backup`, `verify`, multi-gated `restore`, and offline `selftest`.
 - `tools/safe-restore/rescue_die.py` — automated BootROM (`gpio0` → `2ca3:0040`) → `brload` → LK (`18d1:d00d`) rescue confirmation for Sparrow2.
+
+### `tools/fw_offset_finder.py` - Automated Firmware Offset Finder & Bundle Collector
+- Pure Python 3.9+ (zero external dependencies) utility for diagnosing MD5 / firmware mismatches on DJI Goggles 3 (`e3t_zv902`) and Goggles N3 (`e3t_zv300`) and recovering every AnalG3N UI and receive-only Sparrow2 offset automatically.
+- **Users (read-only diagnosis & privacy-safe bundle):**
+  ```bash
+  python3 tools/fw_offset_finder.py collect --bundle g3_fw_bundle.tar.gz
+  ```
+  Checks device build props, all `/vendor/modem_firmware/sparrow2/` aircraft modem sets (including instant detection when `za530_lite/ap.img` already matches `01.00.1600` even if paired to O4 Pro / Avata 2 / O3 / Neo), and locally analyzes `libew_gls.so` + `gps.default.so`. Produces a small (~5 KiB) `report.json` bundle containing zero `/cali/` calibration data, zero serial numbers, and zero proprietary DJI binaries unless `--include-modem-imgs` is explicitly passed.
+- **Maintainers (offline offset discovery & code generation):**
+  ```bash
+  python3 tools/fw_offset_finder.py analyze <bundle_or_dump_dir> --emit-code
+  ```
+  Automatically resolves offsets across `libew_gls.so` (Android `APS2` / `DT_RELA` GOT + VMT + AArch64 prologues), `gps.default.so`, `lk_bllk.bin`, `ap.bin`, `cp.bin` (including Thumb-2 `b.w` branch encoding), `l1c_bllk.bin`, `l1c2.bin`, and `IM*H` `.img` headers, comparing every entry against the `01.00.1600` baseline and emitting ready-to-paste C `#define`s and `s2_rf_switch.sh` lines.
+- **Offline unit tests:** `python3 tools/test_fw_offset_finder.py`.

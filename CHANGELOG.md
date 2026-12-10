@@ -24,6 +24,17 @@
   - Added single-source `mods/analg3n_version.h` (`9.2.0`) feeding `analog-menu` (including SDR daemon version-mismatch warning in `VERSION`), `s2_sdr_daemon` (`--version`, startup banner, `version=` in `analog.status`), `sdr-view` / `display-hook` logs, `installer/payload/VERSION`, and `/vendor/odji/VERSION` (`installer.py --status`).
   - Added `.gitattributes` and `push_payload_file()` LF normalization in `installer/installer.py` to prevent Windows CRLF checkouts from breaking on-device shell scripts, plus host test suites (`installer/tests/test_installer.py`, `sdr/test_canvas_resolution.c`, `sdr/test_sdr_command_reader.c`, `sdr/test_sdr_gain.c`, `mods/mods/switch-aircraft/test_switch_aircraft.c`).
 
+## v9.1 (Native 1080p G3 Analog HUD, Live Customization Menu, Double-Buffered OLED Flip & SD DVR)
+
+- **Native 1080p Goggles 3 Analog HUD (`mods/mods/sdr-view/g3_analog_hud.h`, `mods/mods/sdr-view/sdr_view.c`):**
+  - Added a single-pass SDF-rendered 1080p HUD in `mod_sdr_view.so` with live goggles battery telemetry (`libew_gls.so`), active antenna paddles / X-patches, slanted signal bars, channel/mode pill, and pulsing `REC` indicator. The top debug bar is now hidden by default.
+- **`ANALOG HUD` Customization Menu (`mods/mods/analog-menu/analog_menu.c`):**
+  - Added a dedicated page with a large live preview and `16:9` / `4:3` OLED position map: `HUD SIDE` (`RIGHT` / `LEFT` / `OFF`), `HUD LAYOUT` (`G3 BAR` / 4:3 `SIDE MIDDLE`), 4 fonts (DJI Italic, Clean Sans, Tactical, Retro Pixel), 4 sizes (`80%-135%`), 8 color palettes, and the `TOP DEBUG BAR` toggle. Replaces the `4:3 ANTENNA HUD` row; existing `ant_hud=` settings are migrated.
+- **Hardware Double-Buffered OLED Flip (`mods/mods/display-hook/display_hook.c`):**
+  - Added true page-flipping (`odji_display_hook_push_flip()`) and stabilized OLED genlock on unlocked / snow frames.
+- **Pipeline & DVR Fixes (`sdr/fm_cvbs_demod.c`, `sdr/s2_ap_hook.c`, `sdr/s2_sdr_daemon.c`):**
+  - Hardened TBC pause propagation (3 ms + 6 ms + ring-wrap), guarded 240p cameras in `WEAVE` / `ADAPTIVE` deinterlacing, reduced M7 dual-antenna MRC block overhead (`blk=1280`), fixed a `>16 KB` `analog.cmd` stall, and routed DVR output directly to `/mnt/media_rw/sdcard0/DCIM/AnalG3N`.
+
 ## v9.1 (10.24 MSPS 3:2 Dual-Ant MRC, 4-Mode Deinterlacer, Vertical-Lock Fixes & 4:3 Side Antenna HUD)
 
 - **10.24 MSPS 3:2 Complex-Interpolated Color Pipeline & Half-Updated DMA Beat Fix (`sdr/s2_ap_hook.c`, `sdr/fm_cvbs_demod.{c,h}`, `sdr/s2_sdr_daemon.c`, `TEST19` & `TEST20`):**

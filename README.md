@@ -70,7 +70,7 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
 </p>
 
 > [!NOTE]
-> **Earlier-build footage:** This bench demo clip was recorded on an **earlier build**, *before* the **AnalG3N** rebrand, the upgraded 10.24 MSPS Dual-Antenna MRC (`0x0c` `ANT2+ANT3`) pipeline, 4-mode deinterlacing, vertical-jump / black-bar fixes, tear-free `SYNC4` atomic double-buffering, zero-green-halo chroma protection, hideable top bar, and 4:3 side antenna visual. The live captures and feature list above reflect the current `v9.1` pipeline.
+> **Earlier-build footage:** This bench demo clip was recorded on an **earlier build**, *before* the **AnalG3N** rebrand, the upgraded 10.24 MSPS Dual-Antenna MRC (`0x0c` `ANT2+ANT3`) pipeline, 4-mode deinterlacing, vertical-jump / black-bar fixes, tear-free `SYNC4` atomic double-buffering, zero-green-halo chroma protection, hideable top bar, and 4:3 side antenna visual. The live captures above were taken on the `v9.1` pipeline; the feature list reflects the current `v9.2.0` release.
 
 ---
 
@@ -81,7 +81,7 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
 <td width="50%" valign="top">
 <img src="docs/media/icons/vrx.svg" width="32" alt=""><br>
 <b>Built-In 5.8 GHz Analog VRX + Clean 4:3 HUD</b><br>
-Uses your goggles' internal Sparrow2 radio across <b>11 bands / 88 channels</b> (4.99-6.00 GHz), with auto-scan, 11×8 channel grid, <code>4:3</code> / <code>16:9</code> / <code>ZOOM</code>, hideable <code>TOP INFO BAR</code>, and a live <code>4:3 ANTENNA HUD</code> schematic (<code>OFF</code> / <code>LEFT</code> / <code>RIGHT</code>) tucked cleanly inside the pillarbox.
+Uses your goggles' internal Sparrow2 radio across <b>11 bands / 88 channels</b> (4.99-6.00 GHz), with auto-scan, 11×8 channel grid, <code>4:3</code> / <code>16:9</code> / <code>ZOOM</code>, hideable <code>TOP DEBUG BAR</code>, and a customizable native 1080p <code>ANALOG HUD</code> (side <code>RIGHT</code> / <code>LEFT</code> / <code>OFF</code>, G3 bar or 4:3 side-middle layout, 4 fonts, 4 sizes, 8 colors) with battery, antenna, signal, channel and <code>REC</code> telemetry.
 </td>
 <td width="50%" valign="top">
 <img src="docs/media/icons/mrc.svg" width="32" alt=""><br>
@@ -93,7 +93,7 @@ Hardware-verified <code>0x0c</code> (<code>ANT2+ANT3</code>) 10.24 MSPS color &a
 <td width="50%" valign="top">
 <img src="docs/media/icons/sync.svg" width="32" alt=""><br>
 <b>4-Mode Deinterlacer, Tear-Free <code>SYNC4</code> &amp; 100 Hz OLED Genlock</b><br>
-True half-line interlace parity with selectable <code>BOB</code> / <code>ELA</code> / <code>WEAVE</code> / <code>ADAPTIVE</code> (YADIF-lite), locked V-sync anchoring (no jumps or lower-third black bars), and atomic <code>SHM[0] ↔ SHM[1]</code> flips. G3 unlocks <code>100HZ GENLOCK</code>, <code>100HZ LOW-LAT</code>, and <code>60HZ ECO</code> (auto-hidden on 60 Hz N3).
+True half-line interlace parity with selectable <code>BOB</code> / <code>ELA</code> / <code>WEAVE</code> / <code>ADAPTIVE</code> (YADIF-lite), locked V-sync anchoring (no jumps or lower-third black bars), and native-resolution 3-slot SHM3 frames pre-scaled into the off-screen 1080p back buffer (<code>SCALE</code>: <code>FULL 1080</code> / <code>NATIVE 2X</code>). G3 unlocks <code>100HZ GENLOCK</code>, <code>100HZ LOW-LAT</code>, and <code>60HZ ECO</code> (auto-hidden on 60 Hz N3).
 </td>
 <td width="50%" valign="top">
 <img src="docs/media/icons/switch.svg" width="32" alt=""><br>
@@ -220,28 +220,31 @@ No PC or phone needed after install; everything runs natively on the goggles:
 
 ## Under the Hood
 
-Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.1** streams dual-antenna MRC baseband directly from Sparrow2's Cortex-M7 over USB 3.0 into a 3-core AArch64 NEON demodulator and atomic double-buffered micro-OLED compositor:
+Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.2.0** demodulates dual-antenna MRC baseband on Sparrow2's Cortex-M7 cores, streams it over USB 3.0 into a 3-core AArch64 NEON CVBS decoder, and presents native-resolution frames through a staged, double-buffered micro-OLED compositor:
 
 <p align="center">
-  <img src="docs/media/pipeline.svg" alt="AnalG3N v9.1 End-to-End Signal Pipeline" width="100%">
+  <img src="docs/media/pipeline.svg" alt="AnalG3N End-to-End Signal Pipeline" width="100%">
 </p>
 
 <details>
-<summary><strong>Technical Breakdown: 10.24 MSPS Dual-Antenna MRC (<code>0x0c</code>), 4-Mode Deinterlacer, <code>SYNC4</code> &amp; On-Device Mods</strong></summary>
+<summary><strong>Technical Breakdown: 15.36 MSPS CP Offload, Dual-Antenna MRC (<code>0x0c</code>), SHM3 Scaler, 4-Mode Deinterlacer &amp; On-Device Mods</strong></summary>
 
-1. **Sparrow2 Cortex-M7 Hook (`sdr/s2_ap_hook.c`, `16,103 B` G3 / `15,801 B` N3):**
-   - Hardware-verified continuous `0x0c` (`ANT2+ANT3`) dual-antenna Maximal-Ratio Combining via 32-byte aligned AXI INCR8 `ldmia` bursts: zero-spill 10.24 MSPS 3:2 complex-interpolated color MRC (`m7_fm_32_asm`, **`45-49 FPS` with `0 overruns`**) and 7.68 MSPS 2-transition coherent MRC (`m7_fm_dual_coh_decim2_asm`).
+1. **Sparrow2 Cortex-M7 Hooks (`sdr/s2_ap_hook.c` `15,939 B` G3 / `15,165 B` N3, `sdr/s2_cp_hook.c` `6,545 B` G3):**
+   - **624 MHz CP offload (G3):** the `[1,1]/2` complex IF prefilter and the 15.36 MSPS FM / dual-antenna MRC discriminator run on Sparrow2's otherwise idle CP core (`s2_cp_hook_g3.bin`, `<= 6,912 B` ITCM hole at `0x0006e500`), leaving the AP core free for USB 3.0 TX with zero overruns. N3 falls back to the AP 10.24 MSPS path.
+   - **0-stall L1C2 fix (G3):** a 1-word L1C2 patch (`sdr/s2_rf_switch.sh`) removes the periodic 6 ms RX DMA stalls at their source.
+   - Hardware-verified continuous `0x0c` (`ANT2+ANT3`) dual-antenna Maximal-Ratio Combining via 32-byte aligned AXI INCR8 `ldmia` bursts: zero-spill 10.24 MSPS 3:2 complex-interpolated color MRC on the AP (`m7_fm_32_asm`, **`45-49 FPS` with `0 overruns`**) and 7.68 MSPS 2-transition coherent MRC (`m7_fm_dual_coh_decim2_asm`).
    - Automatic `detect_dual_dup2()` handling for half-updated 16 B/sample `RXDFE` DMA beats (`[A[k], B[k-1]]`, `[A[k], B[k]]`), eliminating vertical sync slips and dropped fields in `DUAL 2+3`.
    - `32 × 8 KiB` (`0.533 ms`/slot) async USB 3.0 TX ring with contiguous burst coalescing, zero-wait warm-DMA header emission, `+4.9 dB` extra RFIC gain step, and hard-blocked `TXDFE` registers.
 2. **Freestanding ARM64 Daemon & CVBS Demodulator (`sdr/s2_sdr_daemon.c`, `sdr/fm_cvbs_demod.c`):**
    - **1 MiB lock-free circular baseband ring** fed live on every `2048 B` async USB 3.0 URB completion, with ring-wrap & discontinuity tracking plus locked V-sync anchoring (`ancA = 0.00L`) to prevent vertical frame jumps and lower-third black bars.
    - **4-Mode Deinterlacer (`BOB` / `ELA` / `WEAVE` / `ADAPTIVE` YADIF-lite):** Half-line interlace parity detector (`NTSC 525i`, `PAL 625i`, `240p`) combined with zero-extra-latency motion-adaptive spatial/temporal compositing (`TEST18`).
-   - **Pause-Immune 4-Strip TBC + Atomic Double-Buffered `SYNC4` Presentation:** Decodes 4-strip slices internally into `g_demod.fb` and commits one complete `640×360` frame per field into alternating lock-free shared-memory slots (`SHM[0] ↔ SHM[1]`), plus optional `TOP INFO BAR` hide and `4:3 ANTENNA HUD` (`LEFT` / `RIGHT` / `OFF`) pillarbox schematic.
-   - High-luma zero-green-halo chroma protection, weak-signal H/V flywheel coasting, auto color-killer, and 4 ms 4-chain diversity blitz (`AUTO 4CH` on G3 / `AUTO 2CH` on N3).
+   - **Pause-Immune 4-Strip TBC + Native-Resolution SHM3:** Decodes 4-strip slices and publishes full native `640x480` NTSC / `640x576` PAL frames (plus a `640x16` overlay band) into a lock-free 3-slot shared buffer (`sdr_shm3.h`), with no `640x360` intermediate downscale.
+   - **Color stability & gap concealment:** burst phase outlier rejection, stateful color-killer hysteresis, chaos-row chroma hold, per-row validity tracking with blanking-line filtering (`vbi=`), and motion-compensated missing-row concealment (`conceal=0|1`, `set-conceal`) (`TEST22..TEST25`).
+   - High-luma zero-green-halo chroma protection, weak-signal H/V flywheel coasting, and 4 ms 4-chain diversity blitz (`AUTO 4CH` on G3 / `AUTO 2CH` on N3). Thermal status reads and `/data` writes run on a low-priority background worker.
 3. **8 Isolated `LD_PRELOAD` Mods (`mods/`):**
-   - `mod_display_hook.so`: G3-gated OLED refresh & VSync Genlock (`100HZ GENLOCK` / `100HZ LOW-LAT` / `60HZ ECO`), VSync pre-push, and opt-in AG3N USB Screen Mirror (~3-5 FPS) + OLED keep-awake.
-   - `mod_sdr_view.so`: Cross-process `SYS_futex` wakeup (`< 30 µs`), 3-core AArch64 NEON OLED blitting (with fast 4:3 pillarbox + active side-HUD band routing), and volatile RF popups.
-   - `mod_analog_menu.so`: 3-column Cascade UI (including `DEINTERLACE`, `TOP INFO BAR`, and `4:3 ANTENNA HUD` controls), 7 hot-reloadable themes, Night-Green stock UI tint, and SD-safe internal log cleaner.
+   - `mod_display_hook.so`: G3-gated OLED refresh & VSync Genlock (`100HZ GENLOCK` / `100HZ LOW-LAT` / `60HZ ECO`), hardware double-buffered page flips with staged `FIELD` back-buffer pre-scaling and blank-free `GfxBeginUpdate`/`GfxEndUpdate` gating, and opt-in AG3N USB Screen Mirror (~3-5 FPS) + OLED keep-awake.
+   - `mod_sdr_view.so`: Cross-process `SYS_futex` wakeup (`< 30 µs`), one-pass AArch64 NEON filtered scaler (`sdr_scale.h`, `FULL 1080` 2.25x or NTSC `NATIVE 2X`), native 1080p `ANALOG HUD` with live goggles battery telemetry, black-flash hardening, and volatile RF popups.
+   - `mod_analog_menu.so`: 3-column Cascade UI (including `DEINTERLACE`, `SCALE`, and the `ANALOG HUD` customization page with live preview: side, layout, font, size, color, `TOP DEBUG BAR`), 7 hot-reloadable themes, Night-Green stock UI tint, SD-safe internal log cleaner, and SDR daemon version-mismatch warning.
    - `mod_input_guard.so` · `mod_sounds.so` · `mod_background.so` · `mod_cal_hide.so` · `mod_switch_aircraft.so`.
 
 </details>

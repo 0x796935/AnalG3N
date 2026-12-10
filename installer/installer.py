@@ -640,12 +640,13 @@ def verify_local_payload() -> dict[str, str]:
             raise SystemExit(f"ERROR: Missing payload file: {p}")
         hashes[rel] = hashlib.md5(payload_bytes(p)).hexdigest()
     hook_sz = (PAYLOAD_DIR / "s2_ap_hook_g3.bin").stat().st_size
-    if hook_sz > 16384:
-        raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 16 KiB limit ({hook_sz} > 16384 B)")
+    # 24 KiB = HOOK_ITCM in s2_ap_hook.ld and the on-device loader's check (s2_rf_switch.sh)
+    if hook_sz > 24576:
+        raise SystemExit(f"ERROR: s2_ap_hook_g3.bin exceeds 24 KiB ITCM limit ({hook_sz} > 24576 B)")
     cp_sz = (PAYLOAD_DIR / "s2_cp_hook_g3.bin").stat().st_size
     if cp_sz > 6912:
         raise SystemExit(f"ERROR: s2_cp_hook_g3.bin exceeds 6912 B CP ITCM limit ({cp_sz} > 6912 B)")
-    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (AP hook: {hook_sz} B <= 16384 B, CP DSP hook: {cp_sz} B <= 6912 B).")
+    ok(f"All {len(REQUIRED_PAYLOAD)} payload files verified (AP hook: {hook_sz} B <= 24576 B, CP DSP hook: {cp_sz} B <= 6912 B).")
     if VERSION.endswith("-unversioned"):
         warn("payload/VERSION is missing: these binaries were not built by build_payload.sh,"
              " so they may not match the current source. Run installer/build_payload.sh first.")
@@ -658,16 +659,24 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
     dji_ver = adb.shell("getprop ro.dji.build.version").stdout.strip()
     inc = adb.shell("getprop ro.build.version.incremental").stdout.strip()
     ap_md5 = adb.shell("md5sum /vendor/modem_firmware/sparrow2/ap.img 2>/dev/null || true").stdout.strip().split()
+    lite_md5 = adb.shell("md5sum /vendor/modem_firmware/sparrow2/za530_lite/ap.img 2>/dev/null || true").stdout.strip().split()
     ew_md5 = adb.shell("md5sum /system/lib64/libew_gls.so 2>/dev/null || true").stdout.strip().split()
     ap_hash = ap_md5[0] if ap_md5 else ""
+    lite_hash = lite_md5[0] if lite_md5 else ""
     ew_hash = ew_md5[0] if ew_md5 else ""
+    # s2_rf_switch.sh always stages za530_lite/ on G3 so users paired to O4 Pro,
+    # Avata 2, O3, or Neo still use the verified Analog RX modem image.
+    eff_ap_hash = lite_hash or ap_hash
 
     vendor_mount = adb.shell("mount | grep ' /vendor ' || true").stdout.strip()
     vendor_avail_kb = adb.shell("df -k /vendor | tail -n 1").stdout.strip().split()
 
     print(f"    Device           : {prod}")
     print(f"    DJI Build        : {dji_ver} (incremental {inc})")
-    print(f"    Sparrow2 ap.img  : {ap_hash or 'unknown'}")
+    if lite_hash and ap_hash and lite_hash != ap_hash:
+        print(f"    Sparrow2 ap.img  : {lite_hash} (za530_lite; active aircraft={ap_hash[:12]}...)")
+    else:
+        print(f"    Sparrow2 ap.img  : {eff_ap_hash or 'unknown'}")
     print(f"    libew_gls.so     : {ew_hash or 'unknown'}")
     print(f"    /vendor Mount    : {vendor_mount}")
 
@@ -689,14 +698,16 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
     fw_exact = (
         dji_ver in VERIFIED_DJI_BUILDS
         and inc in VERIFIED_INCREMENTALS
-        and (not ap_hash or ap_hash == VERIFIED_AP_IMG_MD5)
+        and (not eff_ap_hash or eff_ap_hash == VERIFIED_AP_IMG_MD5)
         and (not ew_hash or ew_hash == VERIFIED_EW_GLS_MD5)
     )
     if fw_exact:
         ok("Verified DJI Goggles 3 firmware 01.00.1600 (10.00.67.17 / 38460) confirmed!")
     else:
         warn("Installed firmware differs from the verified 01.00.1600 (10.00.67.17 / 38460) build!")
-        warn("Please update Goggles 3 to 01.00.1600 via 'DJI Assistant 2 (Consumer Drones Series)' first.")
+        warn("Please update Goggles 3 to 01.00.1600 via 'DJI Assistant 2 (Consumer Drones Series)' first,")
+        warn("or collect an automated offset report to help add support for your build:")
+        warn("  python3 tools/fw_offset_finder.py collect --bundle fw_bundle.tar.gz")
         if not skip_fw_check:
             if assume_yes:
                 raise SystemExit("ABORT due to firmware mismatch (use --skip-fw-check to override).")

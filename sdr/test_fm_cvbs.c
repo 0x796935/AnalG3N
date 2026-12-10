@@ -877,6 +877,77 @@ int main(int argc, char **argv)
                 failures++;
             }
 
+            /* TEST 26: gap fill (ported from djAI). The hook keeps the timeline across the 6.000 ms DMA
+             * seize and the daemon blanks the run, so the strip loop must coast across hole strips (err 9),
+             * never pause-track (no time jump), decode strip 0 on the predicted origin when the hole hides
+             * its V-sync, and leave the hole's rows to the concealment (row_ok = 0). */
+            {
+                int8_t *bb_g = (int8_t *)malloc(tot_samps);
+                memcpy(bb_g, bb_i, tot_samps);
+                fm_cvbs_demod_t dg;
+                fm_cvbs_init(&dg, 15360000u, 1);
+                fm_cvbs_set_video_mode(&dg, CVBS_VMODE_QUALITY);
+                int okg_init = fm_cvbs_decode_field_tbc_i8(&dg, bb_g + 4000u, 262144u);
+                const int blank = (int)(dg.tbc_frame_blank + (dg.tbc_frame_blank >= 0.0f ? 0.5f : -0.5f));
+                /* hole 1 mid-field (field at line 787: rows ~78..174), hole 2 over the V-sync at line 1050 */
+                const uint32_t hs1 = (uint32_t)((787.0 + 100.0) * L_i), hs2 = (uint32_t)((1050.0 - 40.0) * L_i);
+                const uint32_t hlen = 92160u;
+                for (uint32_t i = 0u; i < hlen; i++) {
+                    bb_g[hs1 + i] = (int8_t)blank;
+                    bb_g[hs2 + i] = (int8_t)blank;
+                }
+                int g_ok = 0, g_coast = 0, g_bad = 0, g_pred = 0, g_rows_leak = -1;
+                if (okg_init && dg.tbc_has_vsync) {
+                    double vg = 4000.0 + dg.tbc_vsync_off + 262.0 * dg.tbc_L_exact;
+                    int fodd = 1, k = 0;
+                    for (int step = 0; step < 24; step++) {
+                        double Lg = dg.tbc_L_exact;
+                        int y0 = k * 60, y1 = (k + 1) * 60;
+                        uint32_t qs = (k == 0) ? (uint32_t)(vg - 10.0 * Lg)
+                                               : (uint32_t)(vg + (20.0 + (double)(y0 - 3)) * Lg);
+                        uint32_t qe = (k == 3) ? (uint32_t)(vg + (20.0 + 240.0 + 2.5) * Lg)
+                                               : (uint32_t)(vg + (20.0 + (double)(y1 + 3.5)) * Lg);
+                        if (qe >= tot_samps) break;
+                        dg.hole_s = dg.hole_e = 0;
+                        const uint32_t hss[2] = { hs1, hs2 };
+                        for (int h = 0; h < 2; h++) {
+                            if (hss[h] + hlen > qs && hss[h] < qe) {
+                                dg.hole_s = (hss[h] > qs) ? (int)(hss[h] - qs) : 0;
+                                dg.hole_e = (hss[h] + hlen < qe) ? (int)(hss[h] + hlen - qs) : (int)(qe - qs);
+                            }
+                        }
+                        const int vs_in_hole = (k == 0 && dg.hole_e > dg.hole_s &&
+                                                (double)(hs2 + hlen) > vg && (double)hs2 < vg);
+                        double vr = vg - (double)qs;
+                        int rc = fm_cvbs_decode_strip_tbc_i8(&dg, bb_g + qs, qe - qs, k, 4, &vr);
+                        if (rc == 1) {
+                            g_ok++;
+                            vg = (double)qs + vr;
+                            if (vs_in_hole) {
+                                g_pred++;
+                                g_rows_leak = 0;
+                                for (int y = 0; y < 30; y++) g_rows_leak += dg.row_ok[y] ? 1 : 0;   /* rows inside hole 2 */
+                            }
+                        } else if (rc == 0 && dg.tbc_last_err == 9) {
+                            g_coast++;
+                        } else {
+                            g_bad++;   /* pause tracking (2/3) or a real failure: the timeline was intact */
+                            break;
+                        }
+                        if (k == 3) { vg += (double)(262 + (fodd & 1)) * dg.tbc_L_exact; fodd ^= 1; k = 0; }
+                        else k++;
+                    }
+                }
+                dg.hole_s = dg.hole_e = 0;
+                printf("TEST26 GAP-FILL HOLES (INTACT TIMELINE): init=%d ok=%d coast=%d bad=%d s0_pred=%d hole_rows_ok=%d\n",
+                       okg_init, g_ok, g_coast, g_bad, g_pred, g_rows_leak);
+                if (!okg_init || g_bad != 0 || g_coast < 1 || g_ok + g_coast < 16 || g_pred != 1 || g_rows_leak != 0) {
+                    fprintf(stderr, "FAIL TEST26 (gap-fill holes)\n");
+                    failures++;
+                }
+                free(bb_g);
+            }
+
             /* TEST 14: Realistic G3 10.000 ms ON / 6.0000 ms OFF rapid-pause stress test!
              * Synthesizes 15 continuous interlaced NTSC fields (with 2.35 us equalizing pulses)
              * and slices out 6.0000 ms pauses every 10.000 ms (so ~36% of fields have V-sync

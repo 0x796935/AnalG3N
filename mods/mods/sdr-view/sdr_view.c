@@ -820,23 +820,38 @@ static void            *g_par_ctx = NULL;
 #ifndef SCHED_RESET_ON_FORK
 #define SCHED_RESET_ON_FORK 0x40000000
 #endif
-/* SCHED_FIFO for the blit threads (calling thread only), same priority as the daemon's demod.
- * Under CFS, busy dji_glasses threads at the same nice level can delay a blit past VSync,
- * which shows the frame one refresh later. Reset-on-fork keeps anything spawned from here
- * a normal task. If the call fails, the nice value set before it still applies. */
-static void sv_set_rt_fifo(void)
+static volatile int g_sv_rt_want = 0;
+
+/* Dynamic SCHED_FIFO for the blit threads (calling thread only), same priority as demod.
+ * Active ONLY during the fast menu-closed live video path (~3.4 ms/field). When the menu
+ * is open (or video is idle), all 3 presenter threads step down to SCHED_OTHER so they
+ * never saturate all 4 Cortex-A55 cores at RT priority and starve dji_sys's 1 Hz fan PWM
+ * controller (TID 1678) or s2_sdr_daemon's strip demodulator. */
+static void sv_apply_rt_mode(int want_rt, int *cur_rt)
 {
+    if (cur_rt && *cur_rt == want_rt) return;
     struct sched_param sp;
     memset(&sp, 0, sizeof(sp));
-    sp.sched_priority = 2;
-    sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp);
+    if (want_rt) {
+        setpriority(PRIO_PROCESS, 0, -10);
+        sp.sched_priority = 2;
+        if (sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp) == 0) {
+            if (cur_rt) *cur_rt = 1;
+            return;
+        }
+    } else {
+        sp.sched_priority = 0;
+        sched_setscheduler(0, SCHED_OTHER, &sp);
+        setpriority(PRIO_PROCESS, 0, -5);
+    }
+    if (cur_rt) *cur_rt = want_rt;
 }
 
 static void *sv_par_helper(void *arg)
 {
     int id = (int)(intptr_t)arg;
-    setpriority(PRIO_PROCESS, 0, -10); /* match demod priority (-10), stay below USB3 (-16) */
-    sv_set_rt_fifo();
+    int my_rt = -1;
+    sv_apply_rt_mode(__atomic_load_n(&g_sv_rt_want, __ATOMIC_ACQUIRE), &my_rt);
     uint32_t seen = 0u;
     for (;;) {
         uint32_t g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
@@ -861,6 +876,7 @@ static void *sv_par_helper(void *arg)
         }
         seen = g;
         if (__atomic_load_n(&g_par_stop, __ATOMIC_ACQUIRE)) break;
+        sv_apply_rt_mode(__atomic_load_n(&g_sv_rt_want, __ATOMIC_ACQUIRE), &my_rt);
         int base = g_par_y0;
         int span = g_par_y1 - base;
         uint32_t nhelp = g_par_active;
@@ -933,7 +949,7 @@ static void sv_par_dispatch(int y0, int y1, sv_par_fn_t fn, void *ctx)
         fn(y0, y1, ctx);
         return;
     }
-    uint32_t nhelp = (span >= 200) ? 2u : 1u;
+    uint32_t nhelp = (span >= 200 && __atomic_load_n(&g_sv_rt_want, __ATOMIC_ACQUIRE)) ? 2u : 1u;
     g_par_y0     = y0;
     g_par_y1     = y1;
     g_par_active = nhelp;
@@ -1915,8 +1931,9 @@ static void sv_poll_buttons(int *fds, int nfds,
 static void *sv_worker_main(void *arg)
 {
     (void)arg;
-    setpriority(PRIO_PROCESS, 0, -10); /* equal to s2_sdr_daemon demod (-10), below USB3 (-16) */
-    sv_set_rt_fifo();
+    int worker_rt = -1;
+    __atomic_store_n(&g_sv_rt_want, 0, __ATOMIC_RELEASE);
+    sv_apply_rt_mode(0, &worker_rt);
     sleep(3); /* allow dji_glasses + display-hook to settle */
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     g_push_sync = (int (*)(void (*)(void *), void *))dlsym(RTLD_DEFAULT, "odji_display_hook_push_sync");
@@ -2130,6 +2147,8 @@ static void *sv_worker_main(void *arg)
                 long t1 = t0, t2 = t0, t3 = t0;
                 int used_single = 0;
                 if (cur_menu_ver == 0UL && prev_my1 == 0 && seq_changed && !menu_just_toggled) {
+                    __atomic_store_n(&g_sv_rt_want, 1, __ATOMIC_RELEASE);
+                    sv_apply_rt_mode(1, &worker_rt);
                     __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_fb_direct_live, 1, __ATOMIC_RELEASE);
                     sv_direct_ctx_t dctx;
@@ -2188,6 +2207,8 @@ static void *sv_worker_main(void *arg)
                     prev_dy1 = dirty_y1;
                     t1 = t2 = t3 = (dctx.blit_end_us >= t0) ? dctx.blit_end_us : sv_now_us();
                 } else {
+                    __atomic_store_n(&g_sv_rt_want, 0, __ATOMIC_RELEASE);
+                    sv_apply_rt_mode(0, &worker_rt);
                     pillar_cleared = 0;
                     int front = __atomic_load_n(&g_fb_front, __ATOMIC_ACQUIRE) & 1;
                     int back = front ^ 1;
@@ -2364,6 +2385,8 @@ static void *sv_worker_main(void *arg)
             sv_restore_video_bg();
             sv_unmap_shm();
             video_active = 0;
+            __atomic_store_n(&g_sv_rt_want, 0, __ATOMIC_RELEASE);
+            sv_apply_rt_mode(0, &worker_rt);
             last_seq = 0;
             last_menu_ver = 0;
             prev_my0 = prev_my1 = 0;

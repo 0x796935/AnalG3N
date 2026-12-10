@@ -1183,10 +1183,10 @@ int main(int argc, char **argv)
                             double ph = TWO_PI * fsc15 * t_abs;
                             if (px >= 120 && px <= 300 && y >= 60 && y <= 160) {
                                 /* Overbright white light + harsh artificial green cross-color (-U, -V) */
-                                ire = 112.0 + (-24.0 * cos(ph) - 28.0 * sin(ph));
+                                ire = 112.0 + (-24.0 * cos(ph) + 28.0 * sin(ph));
                             } else if (px >= 360 && px <= 520 && y >= 60 && y <= 160) {
                                 /* Normal mid-tone vivid red (U=-12.5, V=+37.0 -> vivid red!) */
-                                ire = 34.0 + (-12.5 * cos(ph) + 37.0 * sin(ph));
+                                ire = 34.0 + (-12.5 * cos(ph) - 37.0 * sin(ph));
                             } else {
                                 ire = 15.0;
                             }

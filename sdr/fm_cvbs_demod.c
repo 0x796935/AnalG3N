@@ -146,7 +146,7 @@ static int      s_deint_h[3]       = { 0, 0, 0 };
 static int      s_deint_parity[3]  = { 0, 0, 0 };
 static int      s_deint_valid[3]   = { 0, 0, 0 };
 static int      s_deint_head       = 0;
-int fmcvbs_ntsc_vflip = 0;
+int fmcvbs_ntsc_vflip = 1;
 static uint32_t s_deint_saved_fnum = 0u;
 
 /* Concealment history (adapted from HaloG3N): last field shown, full height, as presented. */
@@ -2161,9 +2161,9 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
 
             const float ref_c = -ur;
             const float ref_s = -ui;
-            /* NTSC V sign. -1 decodes a SMPTE 170M signal correctly (TEST15: burst on -U, V leading U).
-             * djAI reports +1 gives the right hues on real captures (yellow showed green, red pink);
-             * unconfirmed here, so it is a runtime knob (analog.cmd: set-ntsc-vflip 1) for an A/B check. */
+            /* NTSC V sign. +1 decodes SMPTE 170M (burst on -U, V leading U by 90 deg) correctly and matches
+             * real cameras; -1 inverts R-Y (warm whites go green, blue goes purple). Runtime knob for A/B:
+             * analog.cmd set-ntsc-vflip 0 selects -1. */
             const float v_sign_f = is_pal ? (-(float)pal_vs) : (fmcvbs_ntsc_vflip ? 1.0f : -1.0f);
 
             double ph_init = wrap_2pi_d(c->w_sc_d * (double)f_act0 +

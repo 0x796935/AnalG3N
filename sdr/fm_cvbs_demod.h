@@ -176,7 +176,7 @@ typedef struct {
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
-/* 1 = decode NTSC chroma with V = +1 in the TBC/strip renderer (djAI's real-capture hue fix); 0 = -1 */
+/* 1 (default) = decode NTSC chroma with V = +1 in the TBC/strip renderer (SMPTE 170M, real cameras); 0 = -1 */
 extern int fmcvbs_ntsc_vflip;
 void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);

@@ -212,7 +212,7 @@ static __attribute__((noinline)) uint32_t dcf_update(
         if (nbad >= 4u || tail >= 2u) {
             /* probes off the circle: the DC stepped (or the level changed, or there is no carrier) */
             uint32_t c = (o_cut && n_samps >= 128u) ? (dcf_find_step(src, ws, n_samps, dci, dcq, r2) & ~7u) : 0u;
-            if (c >= 64u && c < n_samps) {
+            if (c >= 64u && c < (n_samps & ~7u)) {
                 cut = c;                                  /* old DC up to the step, restart behind it */
                 carry = 0u; have = 0u;
                 stepped = 1u;

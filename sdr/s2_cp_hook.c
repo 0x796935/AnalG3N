@@ -550,7 +550,7 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
         const uint32_t ma = seg->seg_ma;
         g_st.ma_a   = ma >> 16;
         g_st.ma_b   = dual_mrc ? (ma & 0xffffu) : 0u;
-        g_st.seeded = 1;
+        g_st.seeded = 0;   /* the mean tracker is stale: set-dcfit 0 must cold-seed it */
         uint32_t ma_m = (g_st.ma_a >= g_st.ma_b) ? g_st.ma_a : g_st.ma_b;
         if (ma_m > 2048u) ma_m = 2048u;
         g_st.click_thr = (do_click && ma_m >= 24u) ? ((ma_m * ma_m) >> 5) : 0u;

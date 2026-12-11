@@ -49,7 +49,6 @@
 
 #define DH_STATE        "/data/local/tmp/odji/display-hook.state"
 #define DH_LOG          "/data/local/tmp/odji/display-hook.log"
-#define DH_OLED_MODE    "/data/local/tmp/odji/oled-hz.mode"
 #define DH_FRAME_W      1920
 #define DH_FRAME_H      1080
 #define DH_FRAME_BYTES  ((size_t)DH_FRAME_W * DH_FRAME_H * 4u)
@@ -112,7 +111,9 @@ static uint64_t g_flip_us;      /* last push_flip(): live video is flipping */
 /* Video flips onto the other buffer less than one refresh after the last switch: that buffer may
  * still be on screen (the last push latches at the next vsync), so the blit can tear. */
 static volatile unsigned long g_fast_flips;
-static volatile int g_oled_mode; /* defined below; 0 = DH_OLED_60HZ_ECO */
+/* OLED refresh follows the detected standard: NTSC -> 60 Hz (59.94, 1:1), PAL -> 100 Hz (2:1).
+ * NTSC until a PAL field locks. Defined here (not with the other OLED globals) for g_fast_flips. */
+static volatile int g_analog_is_ntsc = 1;
 static volatile unsigned long g_ew_updates, g_ew_away, g_ew_waits, g_ew_late, g_ew_nomap;
 static uint64_t dh_now_us(void);
 
@@ -505,7 +506,7 @@ int odji_display_hook_push_flip(void (*blit_cb)(uint32_t *dst_surf, int is_backb
     uint32_t *dst_va = dh_pick_back_locked(now, &push_buf, &dst_idx, &is_back);
     if (blit_cb) blit_cb(dst_va, is_back, ctx);
     if (is_back) {
-        uint64_t refresh_us = (__atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED) == 0) ? 17000ULL : 10500ULL;
+        uint64_t refresh_us = __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED) ? 17000ULL : 10500ULL;
         if (g_switch_us && now - g_switch_us < refresh_us) g_fast_flips++;
         g_flip_on_screen = 1;
         g_switch_us = now;
@@ -824,17 +825,15 @@ int DeviceDisplayBackLightControlMode_set_func(void *user_data, int mode)
  * No genlock slewing: every timing_set_sync() is a full VOP/DSI/iris6 mode-set that
  * blanks the panel for 20-110 ms (dmesg "lcdc out_en = 0"). Slewing between 0x770,
  * 0x78d and 0x775 to chase the video phase switched 2-3 times a second, which showed
- * as whole-screen black flashes. GENLOCK mode now runs fixed 100 Hz: PAL fields land
- * on every second refresh and the phase drifts by only ~15 ppm. */
-
-enum {
-    DH_OLED_60HZ_ECO      = 0,
-    DH_OLED_100HZ_FIXED   = 1,
-    DH_OLED_100HZ_GENLOCK = 2
-};
+ * as whole-screen black flashes, so the timing is fixed per standard: one mode-set
+ * (one blank) once the standard locks, then stable.
+ *
+ * The timing follows the detected standard, no user mode:
+ *   NTSC (59.94 Hz) -> 0x780 (59.940 Hz): exact 1:1, lowest/most constant latency.
+ *   PAL  (50 Hz)    -> 0x78d (100 Hz):    clean 2:1 (50 has no 1:1 panel timing; 60 Hz
+ *                                         would beat 6:5). Phase drifts ~15 ppm. */
 
 #define DH_TIMING_100_NOM     0x78du
-#define DH_TIMING_60_ECO      0x796u
 #define DH_TIMING_5994_NOM    0x780u
 
 typedef int (*dh_timing_get_fn)(void *handle, uint32_t timing[3]);
@@ -847,40 +846,16 @@ static int dh_device_supports_100hz(const char *device_prop)
     return strcmp(device_prop, "e3t_zv902") == 0 ? 1 : 0;
 }
 
-/* Parse /data/local/tmp/odji/oled-hz.mode ("mode=2" or "2" or keyword). */
-static int dh_parse_oled_mode(const char *text)
+/* VOP timing for the detected standard (see the note above): NTSC 1:1, PAL 2:1. */
+static uint32_t dh_select_timing(int is_ntsc)
 {
-    if (!text || !text[0]) return DH_OLED_100HZ_GENLOCK;
-    const char *p = strstr(text, "mode=");
-    if (p) p += 5;
-    else p = text;
-    while (*p == ' ' || *p == '\t') p++;
-    if (strncmp(p, "eco", 3) == 0 || strncmp(p, "60", 2) == 0)
-        return DH_OLED_60HZ_ECO;
-    if (strncmp(p, "genlock", 7) == 0)
-        return DH_OLED_100HZ_GENLOCK;
-    if (strncmp(p, "100", 3) == 0)
-        return DH_OLED_100HZ_FIXED;
-    int v = atoi(p);
-    if (v <= 0) return DH_OLED_60HZ_ECO;
-    if (v == 1) return DH_OLED_100HZ_FIXED;
-    return DH_OLED_100HZ_GENLOCK;
-}
-
-/* VOP timing enum for (oled_mode, is_ntsc); fixed per mode, see the note above. */
-static uint32_t dh_select_timing(int oled_mode, int is_ntsc)
-{
-    if (oled_mode == DH_OLED_60HZ_ECO)
-        return is_ntsc ? DH_TIMING_5994_NOM : DH_TIMING_60_ECO;
-    return DH_TIMING_100_NOM;
+    return is_ntsc ? DH_TIMING_5994_NOM : DH_TIMING_100_NOM;
 }
 
 static dh_timing_get_fn g_timing_get;
 static dh_timing_set_fn g_timing_set_sync;
 static volatile int     g_oled_100hz_cap = -1; /* -1 unprobed, 0 unsupported (N3), 1 G3 */
-static volatile int     g_oled_mode      = DH_OLED_100HZ_GENLOCK;
 static volatile int     g_analog_active  = 0;
-static volatile int     g_analog_is_ntsc = 1; /* NTSC until locked PAL arrives (Eco: 59.94 vs 60 Hz) */
 static volatile int     g_analog_std_locked = 0;
 static volatile int     g_analog_std_votes  = 0;
 static volatile uint32_t g_applied_timing = 0u;
@@ -919,33 +894,10 @@ static int dh_probe_oled_100hz_cap(void)
     return cap;
 }
 
-static void dh_load_oled_mode_file(void)
-{
-    int fd = open(DH_OLED_MODE, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[64];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-    int m = dh_parse_oled_mode(buf);
-    __atomic_store_n(&g_oled_mode, m, __ATOMIC_RELEASE);
-}
-
 __attribute__((visibility("default")))
 int odji_display_hook_has_100hz(void)
 {
     return dh_probe_oled_100hz_cap();
-}
-
-__attribute__((visibility("default")))
-void odji_display_hook_reload_oled_mode(void)
-{
-    if (!dh_probe_oled_100hz_cap()) return;
-    dh_load_oled_mode_file();
-    pthread_mutex_lock(&g_gl_mtx);
-    pthread_cond_signal(&g_gl_cond);
-    pthread_mutex_unlock(&g_gl_mtx);
 }
 
 /* Non-blocking (< 1 us) notification from mod_sdr_view whenever Analog FPV starts,
@@ -1327,11 +1279,11 @@ static void dh_write_state(void)
 {
     char buf[384];
     int n = snprintf(buf, sizeof buf,
-                     "pushes=%lu stock=%lu stock_on_front=%lu real=%p surfs=%d mirror_port=%d oled_100hz=%d oled_mode=%d timing=0x%x"
+                     "pushes=%lu stock=%lu stock_on_front=%lu real=%p surfs=%d mirror_port=%d oled_100hz=%d ntsc=%d timing=0x%x"
                      " ew=%lu ew_away=%lu ew_wait=%lu ew_late=%lu ew_nomap=%lu fast_flips=%lu\n",
                      g_pushes, g_stock_pushes, g_stock_front_hits, (void *)g_real, g_nsurf, DH_MIRROR_PORT,
                      dh_probe_oled_100hz_cap(),
-                     __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED),
+                     __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED),
                      __atomic_load_n(&g_applied_timing, __ATOMIC_RELAXED),
                      g_ew_updates, g_ew_away, g_ew_waits, g_ew_late, g_ew_nomap, g_fast_flips);
     if (n <= 0) return;
@@ -1384,13 +1336,10 @@ static void *dh_vsync_worker(void *arg)
     uint32_t orig_timing[4] = {0, 0, 0, 0};
     int      have_orig      = 0;
     uint32_t cur_timing     = 0u;
-    uint64_t last_cfg_us    = 0ULL;
     uint64_t enter_us       = 0ULL;
     uint64_t switches       = 0ULL;
 
-    dh_load_oled_mode_file();
-    dh_log("oled-genlock: worker online (G3 100Hz capable, default mode=%d)",
-           __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED));
+    dh_log("oled-genlock: worker online (G3; timing follows standard, NTSC 60Hz / PAL 100Hz)");
 
     while (g_run) {
         if (!__atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {
@@ -1428,31 +1377,22 @@ static void *dh_vsync_worker(void *arg)
                 have_orig  = 1;
                 cur_timing = orig_timing[0];
                 __atomic_store_n(&g_applied_timing, cur_timing, __ATOMIC_RELEASE);
-                dh_load_oled_mode_file();
-                last_cfg_us = now;
                 enter_us = now;
-                dh_log("oled-genlock: analog enter -> saved stock timing=0x%x mode=%d",
-                       orig_timing[0], __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED));
+                dh_log("oled-genlock: analog enter -> saved stock timing=0x%x", orig_timing[0]);
             } else {
                 usleep(50000);
                 continue;
             }
         }
 
-        if (now >= last_cfg_us + 500000ULL) {
-            dh_load_oled_mode_file();
-            last_cfg_us = now;
-        }
-
-        int mode = __atomic_load_n(&g_oled_mode, __ATOMIC_ACQUIRE);
         int ntsc = __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED);
-        uint32_t want_tm = dh_select_timing(mode, ntsc);
-        /* Eco's rate follows the standard: wait (<= 0.5 s) for the first locked field instead of
-         * mode-setting for the default standard and blanking again once PAL locks. */
-        int std_wait = mode == DH_OLED_60HZ_ECO && now - enter_us < 500000ULL &&
+        uint32_t want_tm = dh_select_timing(ntsc);
+        /* Timing follows the standard: wait (<= 0.5 s) for the first locked field instead of
+         * mode-setting for the default standard and blanking again once the real standard locks. */
+        int std_wait = now - enter_us < 500000ULL &&
                        !__atomic_load_n(&g_analog_std_locked, __ATOMIC_ACQUIRE);
 
-        /* Sleep until analog exit, a mode/standard change, or the 100 ms config poll. */
+        /* Sleep until analog exit, a standard change, or the 100 ms poll. */
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 100L * 1000000L;
@@ -1462,7 +1402,6 @@ static void *dh_vsync_worker(void *arg)
         }
         pthread_mutex_lock(&g_gl_mtx);
         if (g_run && __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&g_oled_mode, __ATOMIC_RELAXED) == mode &&
             __atomic_load_n(&g_analog_is_ntsc, __ATOMIC_RELAXED) == ntsc &&
             (cur_timing == want_tm || std_wait)) {
             pthread_cond_timedwait(&g_gl_cond, &g_gl_mtx, &ts);
@@ -1477,8 +1416,8 @@ static void *dh_vsync_worker(void *arg)
                 switches++;
                 __atomic_store_n(&g_applied_timing, cur_timing, __ATOMIC_RELEASE);
                 if (switches <= 6ULL || (switches % 30ULL) == 0ULL) {
-                    dh_log("oled-genlock: timing=0x%x (mode=%d ntsc=%d sw=%llu)",
-                           cur_timing, mode, ntsc, (unsigned long long)switches);
+                    dh_log("oled-genlock: timing=0x%x (ntsc=%d sw=%llu)",
+                           cur_timing, ntsc, (unsigned long long)switches);
                 }
             } else {
                 dh_log("oled-genlock: timing_set_sync(0x%x) failed rc=%d", want_tm, rc);

@@ -53,10 +53,8 @@ typedef unsigned long      size_t;
 #define SYS_futex         98
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
-#define SYS_sched_yield   124
 #define SYS_setpriority   140
 #define SYS_sched_setscheduler 119
-#define FUTEX_WAIT         0u
 #define FUTEX_WAKE         1u
 #define FUTEX_WAIT_PRIVATE 128u
 #define FUTEX_WAKE_PRIVATE 129u
@@ -154,15 +152,10 @@ struct linux_dirent64 {
 #define CMD_W32          3u
 #define CMD_READ_MEM     4u
 #define CMD_IQ_CAPTURE   5u
-#define CMD_BENCH_TX     6u
-#define CMD_IQ_ARM_ONLY  7u
-#define CMD_W32_BATCH    8u
 #define CMD_TUNE_5G      9u
 #define CMD_SET_BW       10u
 #define CMD_SCAN_CH      11u
 #define CMD_IQ_STREAM_I8     12u
-#define CMD_IQ_STREAM_RAW    13u
-#define CMD_RESTORE_DIGITAL  14u
 #define CMD_IQ_FIELD_FM      15u
 #define CMD_SET_RX_GAIN      16u
 #define CP_CTRL_ADDR         0x611ff000u  /* Sparrow2 AP<->CP control block (s2_cp_offload.h) */
@@ -745,7 +738,6 @@ static inline s32 fast_fm_discrim(s32 i0, s32 q0, s32 i1, s32 q1)
 
 /* ---- Global daemon & DSP state (static BSS) ---- */
 #define ANALOG_IQ_BYTES  0x00140000u  /* 1,310,720 B (uncontested G3 SHARERAM max) */
-#define FM_FIELD_BYTES   327680u      /* 320 KiB = 21.33 ms @ 15.36 MSPS = full PAL/NTSC field */
 static u8  g_iq_buf[ANALOG_IQ_BYTES]; /* I/Q or int8 FM baseband receive buffer */
 static s16 g_demod_iq[245760 * 2];    /* DC-centered de-interleaved I/Q for legacy path */
 static fm_cvbs_demod_t g_demod;
@@ -1538,6 +1530,15 @@ static volatile s32 g_aux_dbm     = -110;
 static volatile u32 g_aux_frames  = 0u;
 static volatile u32 g_aux_uptime  = 0u;
 
+static volatile u32   g_bb_band           = 4u;
+static volatile u32   g_bb_ch             = 5u;
+/* O05: publish the committed channel so analog.status (tuned_band/tuned_ch, which the
+ * menu adopts on open) matches it even before the next stream epoch stores g_bb_*. */
+#define PUBLISH_TUNED_CH() do { \
+        __atomic_store_n(&g_bb_band, cur_band, __ATOMIC_RELAXED); \
+        __atomic_store_n(&g_bb_ch,   cur_ch,   __ATOMIC_RELAXED); \
+    } while (0)
+
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
     char buf[512], *p = buf;
@@ -1555,6 +1556,8 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "air_sw=");    p = buf_str(p, rf_hk ? "s2-volatile-rx\n" : "stock-o4\n");
     p = buf_str(p, "air_hw=Sparrow2-RXDFE\n");
     p = buf_str(p, "scan_mask="); p = buf_str(p, g_scan_mask_hex);     p = buf_str(p, "\n");
+    p = buf_str(p, "tuned_band="); p = buf_u64(p, __atomic_load_n(&g_bb_band, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+    p = buf_str(p, "tuned_ch=");   p = buf_u64(p, __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
     p = buf_str(p, "version=" ANALG3N_VERSION "\n");
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
@@ -1793,23 +1796,6 @@ static int quick_scan_raceband(int fd, u32 *io_band, u32 *io_ch, u32 *io_freq)
         return 1;
     }
     return 0;
-}
-
-/* ---- Unroll wrapped circular DMA snapshot in-place if needed ---- */
-static __attribute__((unused)) void unroll_iq_buf(u32 nbytes, u32 st_reg)
-{
-    if ((st_reg & 1u) == 0u || nbytes < 16u) return;
-    u32 base_dst = 0x731d8000u;
-    if (st_reg <= base_dst) return;
-    u32 off = (st_reg - base_dst) & ~7u;
-    if (off == 0u || off >= nbytes) return;
-    /* Shift via spare half of g_demod_iq or chunked temp swap in stack? Rotate cleanly in 4 KiB blocks */
-    static u8 rot_tmp[0x001e0000u];
-    u32 tail = nbytes - off;
-    const u8 *src = g_iq_buf;
-    for (u32 i = 0; i < tail; i++) rot_tmp[i] = src[off + i];
-    for (u32 i = 0; i < off; i++)  rot_tmp[tail + i] = src[i];
-    for (u32 i = 0; i < nbytes; i++) g_iq_buf[i] = rot_tmp[i];
 }
 
 /* ---- Process live I/Q buffer: FFT + Waterfall + FM Discriminator + FM-CVBS Video + RSSI ---- */
@@ -2190,6 +2176,10 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
     sys_close((int)fd);
     if (n <= 0) return;
     buf[n] = 0;
+    /* O09: band= / channel= are parsed into locals and committed only as a tunable
+     * pair, so a legacy conf holding an untunable channel keeps the prior tunable one. */
+    int cf_b = -1, cf_c = -1;
+    const u32 e_band = *band, e_ch = *ch;
     char *line = buf;
     while (*line) {
         char *nl = line;
@@ -2272,26 +2262,27 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
             if (v >= -3 && v <= 3) g_finetune_nf = v;
         } else if (starts_with(line, "band=")) {
             for (u32 bi = 0; bi < 11u; bi++)
-                if (BAND_NAMES[bi][0] == line[5]) *band = bi;
+                if (BAND_NAMES[bi][0] == line[5]) cf_b = (int)bi;
         } else if (starts_with(line, "channel=")) {
             int v = parse_dec(line + 8);
-            if (v >= 0 && v < 8) *ch = (u32)(v + 1);
+            if (v >= 0 && v < 8) cf_c = v + 1;
         } else if (starts_with(line, "freq_mhz=")) {
             int v = parse_dec(line + 9);
-            if (v >= 5470 && v <= 5970) *freq = (u32)v;
+            if (mhz_to_nf((u32)v)) *freq = (u32)v;
         }
         if (!saved) break;
         line = nl + 1;
         while (*line == '\n' || *line == '\r') line++;
     }
-}
-
-/* ---- Restore stock O4 digital scanning (<100 ms, no die reboot!) ---- */
-static void __attribute__((unused)) restore_digital_mode(int fd)
-{
-    struct odji_rsp rsp;
-    u32 rb = 0;
-    s2_cmd(fd, CMD_RESTORE_DIGITAL, 0, 0, 0, 0, &rsp, &rb, 4u, 3000);
+    if (cf_b >= 0 || cf_c >= 0) {
+        u32 vb = (cf_b >= 0) ? (u32)cf_b : e_band;
+        u32 vc = (cf_c >= 0) ? (u32)cf_c : e_ch;
+        if (vc >= 1u && vc <= 8u && mhz_to_nf(BAND_FREQ[vb][vc - 1u])) {
+            *band = vb; *ch = vc;
+        } else {   /* untunable pair (legacy conf): keep the prior tunable channel */
+            *band = e_band; *ch = e_ch;
+        }
+    }
 }
 
 /* ---- Load persisted scan-results.txt so Raceband R1-R8 bars show immediately ---- */
@@ -2356,7 +2347,7 @@ static void load_saved_scan_results(void)
 #define BB_RING_MASK        (BB_RING_SZ - 1u)
 
 static u8             g_bb_ring[BB_RING_SZ]       __attribute__((aligned(64)));
-static u8             g_slice_buf[FM_FIELD_PAL_B] __attribute__((aligned(64)));
+static u8             g_slice_buf[FM_FIELD_PAL_10M_B * 3u / 2u] __attribute__((aligned(64)));
 static volatile u64   g_bb_wr             = 0ULL;
 static volatile u64   g_bb_epoch_start_wr = 0ULL;
 static volatile u64   g_bb_wake_target    = ~0ULL;
@@ -2370,9 +2361,8 @@ static volatile u32   g_bb_usb_ms         = 0u;
 static volatile u32   g_bb_iq_pref        = 0u;
 static volatile u32   g_pipe_click_x1000  = 0u;
 static volatile u64   g_last_div_probe_us = 0ULL;
+static volatile u64   g_probe_gap_us      = 2500000ULL; /* AUTO re-probe cooldown: doubles to max 10 s while the same chain keeps winning; reset to 2.5 s on lock loss or retune */
 static volatile u32   g_bb_freq           = 5806u;
-static volatile u32   g_bb_band           = 4u;
-static volatile u32   g_bb_ch             = 5u;
 static volatile u32   g_bb_ant            = 0u;
 static volatile u32   g_bb_chain          = 3u;
 static volatile u32   g_bb_vmode          = 0u;
@@ -2389,14 +2379,6 @@ static volatile u32   g_pipe_hsync        = 0u;
 static volatile u64   g_pipe_t_start      = 0ULL;
 static volatile u32   g_last_pk_iq        = 0u;
 static u8             g_worker_stack[65536u] __attribute__((aligned(16)));
-
-static __attribute__((unused)) void sleep_us(u32 us)
-{
-    struct timespec ts;
-    ts.tv_sec  = (s64)(us / 1000000u);
-    ts.tv_nsec = (s64)((us % 1000000u) * 1000u);
-    sc6(SYS_nanosleep, (u64)&ts, 0, 0, 0, 0, 0);
-}
 
 static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void), void *stack_top, u64 flags)
 {
@@ -2426,6 +2408,9 @@ static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void)
  * Futex completion barrier eliminates spin-wait livelock completely if a helper is preempted. */
 static u8                       g_par_stack[2][65536u] __attribute__((aligned(16)));
 static volatile u32             g_par_kick[2] = { 0u, 0u };
+/* O08: helpers only spin-wait during a decode (back-to-back parfors). Cleared for the
+ * render/blit parfor so they sleep before sdr-view's equal-priority upscale threads wake. */
+static volatile u32             g_par_hot     = 0u;
 static volatile u32             g_par_done[2] = { 0u, 0u };
 static volatile u32             g_par_active  = 1u;
 static volatile u32             g_par_waiter  = 0u;
@@ -2543,6 +2528,7 @@ static void bb_ring_push(const u8 *src, u32 n)
     }
     u32 hpa[4], hpb[4];
     const u32 hnp = g_gapfill ? bb_hole_scan(src, n, wr, hpa, hpb) : 0u;
+    if (!g_gapfill) __atomic_store_n(&g_bb_hole_open, 0ULL, __ATOMIC_RELEASE);   /* set-gapfill 0 mid-hole */
     u32 off = (u32)(wr & (u64)BB_RING_MASK);
     u32 first = BB_RING_SZ - off;
     if (first > n) first = n;
@@ -2566,6 +2552,7 @@ static void bb_ring_push(const u8 *src, u32 n)
         if (hpb[h] > hpa[h]) bb_ring_fill(wr + hpa[h], hpb[h] - hpa[h], (u8)(g_fill_byte & 0xffu));
     u64 nwr = wr + (u64)n;
     __atomic_store_n(&g_bb_wr, nwr, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* store-load: pairs with the fence in bb_wait_for_wr */
     u64 tgt = __atomic_load_n(&g_bb_wake_target, __ATOMIC_RELAXED);
     if (nwr >= tgt) {
         __atomic_store_n(&g_bb_wake_ts_us, now_us(), __ATOMIC_RELAXED);
@@ -2853,11 +2840,13 @@ static void par_helper_loop(int id)
     for (;;) {
         u32 g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
         if (g == seen) {
-            u32 spin = 0u;
-            while (g == seen && ++spin < 250u) {
-                __asm__ volatile("yield" ::: "memory");
+            /* stay hot ~100 us: the next parfor of the strip follows within that, so no futex sleep/wake per dispatch */
+            u64 f, t0, t;
+            __asm__ volatile("mrs %0, cntfrq_el0\n\tmrs %1, cntvct_el0" : "=r"(f), "=r"(t0));
+            do {
+                __asm__ volatile("yield\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
                 g = __atomic_load_n(&g_par_kick[id], __ATOMIC_ACQUIRE);
-            }
+            } while (g == seen && __atomic_load_n(&g_par_hot, __ATOMIC_RELAXED) && t - t0 < f / 10000u);
             if (g == seen) {
                 futex_wait(&g_par_kick[id], seen);
                 continue;
@@ -2942,6 +2931,7 @@ static int bb_wait_for_wr(u64 target, u32 expected_epoch)
         }
         u32 seq = __atomic_load_n(&g_bb_wake_seq, __ATOMIC_ACQUIRE);
         __atomic_store_n(&g_bb_wake_target, target, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         /* Re-check after arming wake_target to eliminate lost-wakeup race */
         if (__atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE) >= target) {
             __atomic_store_n(&g_bb_wake_target, ~0ULL, __ATOMIC_RELAXED);
@@ -3236,6 +3226,7 @@ static void demod_worker_main(void)
             u32 c_before = g_demod.color_lines_count;
             {   /* gap-fill holes inside this window (sample index in g_slice_buf) */
                 u64 hs = ~0ULL, he = 0ULL;
+                const u64 op = __atomic_load_n(&g_bb_hole_open, __ATOMIC_ACQUIRE);   /* before hole_n: a close between the loads is then seen */
                 const u32 hn = __atomic_load_n(&g_bb_hole_n, __ATOMIC_ACQUIRE);
                 for (u32 k = 0u; k < BB_HOLES && k < hn; k++) {
                     const u32 h = (hn - 1u - k) % BB_HOLES;
@@ -3244,14 +3235,15 @@ static void demod_worker_main(void)
                     if (g_bb_holes[h].s < hs) hs = g_bb_holes[h].s;
                     if (g_bb_holes[h].e > he) he = g_bb_holes[h].e;
                 }
-                const u64 op = __atomic_load_n(&g_bb_hole_open, __ATOMIC_ACQUIRE);
                 if (op && op - 1ULL < win_end) { if (op - 1ULL < hs) hs = op - 1ULL; he = win_end; }
                 g_demod.hole_s = (he > hs && hs > win_start) ? (int)(hs - win_start) : 0;
                 g_demod.hole_e = (he > hs) ? ((he < win_end) ? (int)(he - win_start) : (int)win_len) : 0;
             }
             double v_rel = stream_vsync_abs - (double)win_start;
+            __atomic_store_n(&g_par_hot, 1u, __ATOMIC_RELAXED);
             int sl_ok = fm_cvbs_decode_strip_tbc_i8(&g_demod, (const s8 *)g_slice_buf, win_len,
                                                     next_slice, num_strips, &v_rel);
+            __atomic_store_n(&g_par_hot, 0u, __ATOMIC_RELAXED);
             g_demod.hole_s = 0; g_demod.hole_e = 0;   /* the full-field paths must not see a stale range */
             u64 t_dec1 = now_us();
 
@@ -3268,7 +3260,7 @@ static void demod_worker_main(void)
                     s_reanchor_cnt++;
                     stream_vsync_abs = (double)win_start + v_rel;
                     if (next_slice == 0)
-                        fm_cvbs_notify_discontinuity(&g_demod); /* re-measure field parity */
+                        g_demod.field_parity_valid = 0; /* re-measure parity; keep deint/conceal history */
                     continue;
                 }
             }
@@ -3282,7 +3274,7 @@ static void demod_worker_main(void)
                 strip_miss_streak = 0;
                 u64 cur_wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
                 u64 ep_st  = __atomic_load_n(&g_bb_epoch_start_wr, __ATOMIC_ACQUIRE);
-                double post_floor = (double)win_end - 2.0 * L;
+                double post_floor = (double)win_start + fm_cvbs_last_post_lo();
                 if (post_floor < (double)ep_st) post_floor = (double)ep_st;
                 double new_v = (double)win_start + v_rel;
                 int adv = 0;
@@ -3350,11 +3342,20 @@ static void demod_worker_main(void)
                     continue;
                 }
                 /* Genuine unmapped phase jump, vertical loss, or sustained fade -> fast 4 ms TBC re-lock! */
+                int pr = (g_conceal && next_slice) ? strip_field_present(field_strip_mask, &skipped_fields_consec) : 0;
+                if (pr) {   /* keep the decoded rows (>= 24), conceal the rest; the next TBC field is N+1 */
+                    g_pipe_frames++;
+                    render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch,
+                                             g_pipe_dbm, cur_ant, g_pipe_hsync,
+                                             ++g_shm_seq_counter, 1, NULL, 0u);
+                    s_flip_cnt++;
+                    last_full_end = (u64)(stream_vsync_abs + (double)(first_act + active_h + 2.5) * L);
+                }
                 strip_miss_streak = 0;
                 field_strip_mask = 0u;
                 skipped_fields_consec = 0;
                 slice_locked = 0;
-                strip_field_close(0);
+                strip_field_close(pr);
                 s_resync_cnt++;
                 s_decfail_cnt++;
                 continue;
@@ -3398,7 +3399,7 @@ static void demod_worker_main(void)
                 if ((qscore < 600 || cr_milli >= 35u) && cur_pk >= 15u && cur_pk < 850u) {
                     if (++g_poor_streak >= 40u) {
                         u64 last_p = __atomic_load_n(&g_last_div_probe_us, __ATOMIC_RELAXED);
-                        if (last_p == 0ULL || (t_dec1 - last_p) >= 2500000ULL) {
+                        if (last_p == 0ULL || (t_dec1 - last_p) >= __atomic_load_n(&g_probe_gap_us, __ATOMIC_RELAXED)) {
                             g_poor_streak = 0u;
                             __atomic_store_n(&g_last_div_probe_us, t_dec1, __ATOMIC_RELAXED);
                             g_ant_probe_rem = 1u; /* triggers single 4 ms 4-chain blitz probe! */
@@ -3425,7 +3426,7 @@ static void demod_worker_main(void)
                 s_pause_trk_cnt++;
                 u64 cur_wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
                 u64 ep_st  = __atomic_load_n(&g_bb_epoch_start_wr, __ATOMIC_ACQUIRE);
-                double post_floor = (double)win_end - 2.0 * L;
+                double post_floor = (double)win_start + fm_cvbs_last_post_lo();
                 if (post_floor < (double)ep_st) post_floor = (double)ep_st;
                 double new_v = (double)win_start + v_rel;
                 int adv = 0;
@@ -3531,10 +3532,10 @@ static void demod_worker_main(void)
 
         /* ---- FULL-FIELD TBC PATH: Initial Acquisition, Snow, or 6 ms DMA Pause Recovery ---- */
         u32 cp_on = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-        u32 field_b = (cur_vmode == 1u)
-                          ? ((g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B) >> 1)
-                          : (cp_on ? (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B)
-                                   : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B));
+        /* 325 / 275 lines (PAL / NTSC) at every rate: rows reach line 311 / 260 after the pre-roll */
+        u32 field_b = g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B;
+        if (cur_vmode == 1u) field_b = field_b * 3u / 4u;
+        else if (cp_on)      field_b = field_b * 3u / 2u;
         u64 ep_start = __atomic_load_n(&g_bb_epoch_start_wr, __ATOMIC_ACQUIRE);
         u64 need_wr  = ep_start + (u64)field_b;
         u64 next_min = last_full_end + (u64)(field_b >> 2);
@@ -3581,7 +3582,9 @@ static void demod_worker_main(void)
         u32 h_before = g_demod.hsync_count;
         u32 v_before = g_demod.vsync_count;
         u32 c_before = g_demod.color_lines_count;
+        __atomic_store_n(&g_par_hot, 1u, __ATOMIC_RELAXED);
         int tbc_ok   = fm_cvbs_decode_field_tbc_i8(&g_demod, (const s8 *)g_slice_buf, field_b);
+        __atomic_store_n(&g_par_hot, 0u, __ATOMIC_RELAXED);
         u64 t_dec1   = now_us();
         u64 dec_us   = t_dec1 - t_dec0;
         u64 ren_us   = 0ULL;
@@ -3654,9 +3657,11 @@ static void demod_worker_main(void)
             }
         } else if (cur_pk >= 15u && cur_pk < 850u) {
             g_nolock_streak++;
+            /* Lock just lost: clear any same-chain backoff so a fade re-probes in 2.5 s, not up to 10 s. */
+            if (g_nolock_streak == 8u) __atomic_store_n(&g_probe_gap_us, 2500000ULL, __ATOMIC_RELAXED);
             if (cur_ant == 0u && g_ant_probe_rem == 0u && g_nolock_streak >= 8u) {
                 u64 last_p = __atomic_load_n(&g_last_div_probe_us, __ATOMIC_RELAXED);
-                if (last_p == 0ULL || (t_dec1 - last_p) >= 2500000ULL) {
+                if (last_p == 0ULL || (t_dec1 - last_p) >= __atomic_load_n(&g_probe_gap_us, __ATOMIC_RELAXED)) {
                     __atomic_store_n(&g_last_div_probe_us, t_dec1, __ATOMIC_RELAXED);
                     g_ant_probe_rem = 1u; /* single 4 ms 4-chain blitz probe even at extreme range! */
                 }
@@ -3896,8 +3901,8 @@ static void dvr_worker_main(void)
             if ((nframes % 60u) == 0u) {
                 dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 0);
             }
-            if (nframes >= DVR_MAX_FRAMES) {
-                /* Auto-rotate cleanly to next clip at ~15 min */
+            if (nframes >= DVR_MAX_FRAMES || movi_bytes >= (1u << 30)) {
+                /* Auto-rotate to the next clip at ~15 min or 1 GB (u32 AVI offsets, FAT32) */
                 dvr_flush_clip(dfd, nframes, movi_bytes, clip_start, 1);
                 sys_close(dfd);
                 dfd = -1;
@@ -4072,6 +4077,7 @@ int c_main(int argc, char **argv)
     u32 frames   = 0u;
     u32 hsync    = 0u;
     load_analog_conf(&cur_band, &cur_ch, &cur_freq, &cur_ant);
+    PUBLISH_TUNED_CH();
     write_analog_status(0, cur_dbm, 0u, 0u);
     g_pipe_t_start = t_start;
     int pipe_pending_reset = 0;
@@ -4149,6 +4155,7 @@ int c_main(int argc, char **argv)
                         if (starts_with(line, "set-mode analog")) {
                             /* Parse "set-mode analog [band X ch N freq FFFF] [nf 0xXXXX]" */
                             int had_freq = 0;
+                            const u32 old_band = cur_band, old_ch = cur_ch, old_freq = cur_freq;
                             const char *fp = line;
                             while (*fp && !starts_with(fp, "freq ")) fp++;
                             if (starts_with(fp, "freq ")) { cur_freq = (u32)parse_dec(fp + 5); had_freq = 1; }
@@ -4169,9 +4176,14 @@ int c_main(int argc, char **argv)
                                 load_analog_conf(&cur_band, &cur_ch, &cur_freq, &cur_ant);
                             }
 
+                            /* Untunable channel (mhz_to_nf == 0): keep the previous one */
+                            if (!g_nf_override && !mhz_to_nf(cur_freq)) { cur_band = old_band; cur_ch = old_ch; cur_freq = old_freq; }
+                            PUBLISH_TUNED_CH();  /* status/menu reflect the requested channel even during recovery */
                             int was_analog = (cur_mode == 1);
                             int fresh = !was_analog || fd < 0; /* radio not yet set up for this mode */
-                            if (ensure_analog_rf(&fd) == 0) {
+                            /* Already analog with a live fd (menu Apply): skip the probe, its 100 ms drain
+                             * laps the warm ring. The stream loop detects a dead link. */
+                            if (!fresh || ensure_analog_rf(&fd) == 0) {
                                 u32 rb = 0, tres[2] = {0};
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
@@ -4188,6 +4200,7 @@ int c_main(int argc, char **argv)
                                     }
                                     if (cur_rms < 1000u) {
                                         quick_scan_raceband(fd, &cur_band, &cur_ch, &cur_freq);
+                                        PUBLISH_TUNED_CH();
                                     }
                                 }
                                 u32 nf = g_nf_override ? g_nf_override : mhz_to_nf(cur_freq);
@@ -4222,6 +4235,7 @@ int c_main(int argc, char **argv)
                                         pipe_pending_reset = 1;
                                         g_ant_probe_idx = 0u;
                                         g_ant_probe_rem = (cur_ant == 0u) ? 1u : 0u;
+                                        g_probe_gap_us = 2500000ULL;
                                         mset(g_psd_peak, 0, sizeof(g_psd_peak));
                                     }
                                     cur_mode = 1;
@@ -4308,6 +4322,7 @@ int c_main(int argc, char **argv)
                                     break;
                                 }
                                 cur_band = bb; cur_ch = bc + 1u; cur_freq = BAND_FREQ[bb][bc];
+                                PUBLISH_TUNED_CH();
                                 g_nf_override = 0u;
                                 g_finetune_nf = 0;
                                 u32 nf = mhz_to_nf(cur_freq);
@@ -4323,6 +4338,7 @@ int c_main(int argc, char **argv)
                                     pipe_pending_reset = 1;
                                     g_ant_probe_idx = 0u;
                                     g_ant_probe_rem = (cur_ant == 0u) ? 1u : 0u;
+                                    g_probe_gap_us = 2500000ULL;
                                 }
                                 cur_mode = 1;
                                 break;
@@ -4359,7 +4375,8 @@ int c_main(int argc, char **argv)
                                     g_agc_low_streak = 0u;
                                 } else {
                                     g_rf_gain_mode = 100 + gidx;
-                                    apply_rf_gain_idx(fd, gidx);
+                                    /* Menu Apply re-sends this: an unchanged gain must not reseed DC/envelope. */
+                                    if (g_rf_gain_idx != gidx) apply_rf_gain_idx(fd, gidx);
                                 }
                             }
                         } else if (starts_with(line, "set-finetune ")) {
@@ -4372,9 +4389,14 @@ int c_main(int argc, char **argv)
                                 u32 fnf = (u32)((s32)nf + g_finetune_nf);
                                 if (fnf >= 0x08ecu && fnf <= 0x0adfu && fnf != last_tuned_nf) {
                                     u32 tres[2] = {0};
-                                    s2_cmd(fd, CMD_TUNE_5G, fnf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                    int trc = s2_cmd(fd, CMD_TUNE_5G, fnf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
                                     last_tuned_nf = fnf;
                                     pipe_pending_reset = 1;
+                                    if (trc != 0) { /* link state unknown: recovery re-tunes to last_tuned_nf */
+                                        close_sparrow2_bulk10(fd);
+                                        fd = -1;
+                                        g_usb_2k_framing = 0;
+                                    }
                                 }
                             }
                         } else if (starts_with(line, "set-aspect ")) {
@@ -4658,6 +4680,8 @@ int c_main(int argc, char **argv)
                         g_ant_scores[i] = sc;
                         if (hsc > best_s) { best_s = hsc; best_i = i; }
                     }
+                    u64 gap = __atomic_load_n(&g_probe_gap_us, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_probe_gap_us, best_i != (g_auto_ant_idx & 3u) ? 2500000ULL : (gap < 10000000ULL ? gap * 2u : 10000000ULL), __ATOMIC_RELAXED);
                     g_auto_ant_idx = best_i;
                     g_ant_probe_rem = 0u;
                     g_poor_streak = 0u;
@@ -4852,7 +4876,7 @@ int c_main(int argc, char **argv)
                     /* The fast path re-opens a radio that still answers, so a radio whose RX DMA
                      * no longer arms (site 5, 0xe0000005) looped here for 25 min (2026-12-10).
                      * The third failure without a good epoch in between forces the full setup. */
-                    recov_fast_tries = (++dead_streak >= 3u) ? 2u : 0u;
+                    recov_fast_tries = (++dead_streak >= 3u || g_stream_err_site == 13u) ? 2u : 0u; /* 13 = POLLHUP: die gone, fast probes can't succeed */
                     last_recov_us = 0ULL;
                 }
             } else if (s2_cmd(fd, CMD_IQ_FIELD_FM, probe_bytes, asel, 0u,
@@ -4864,7 +4888,9 @@ int c_main(int argc, char **argv)
                     g_demod_inited = 1;
                 }
                 u32 h0 = g_demod.hsync_count;
+                __atomic_store_n(&g_par_hot, 1u, __ATOMIC_RELAXED);
                 int tbc_ok = fm_cvbs_decode_field_tbc_i8(&g_demod, (const s8 *)g_iq_buf, rsp.len);
+                __atomic_store_n(&g_par_hot, 0u, __ATOMIC_RELAXED);
                 u32 h_gain = g_demod.hsync_count - h0;
                 int cvbs_ok = (tbc_ok && h_gain >= 45u);
                 u32 pk_iq = (rsp.status >> 16) & 0xffffu;

@@ -1183,10 +1183,10 @@ int main(int argc, char **argv)
                             double ph = TWO_PI * fsc15 * t_abs;
                             if (px >= 120 && px <= 300 && y >= 60 && y <= 160) {
                                 /* Overbright white light + harsh artificial green cross-color (-U, -V) */
-                                ire = 112.0 + (-24.0 * cos(ph) - 28.0 * sin(ph));
+                                ire = 112.0 + (-24.0 * cos(ph) + 28.0 * sin(ph));
                             } else if (px >= 360 && px <= 520 && y >= 60 && y <= 160) {
                                 /* Normal mid-tone vivid red (U=-12.5, V=+37.0 -> vivid red!) */
-                                ire = 34.0 + (-12.5 * cos(ph) + 37.0 * sin(ph));
+                                ire = 34.0 + (-12.5 * cos(ph) - 37.0 * sin(ph));
                             } else {
                                 ire = 15.0;
                             }
@@ -2849,6 +2849,7 @@ int main(int argc, char **argv)
                         double ws_d = (st == 0) ? (v_abs - 10.0 * L) : (v_abs + (double)(20 + st * 60 - 3) * L);
                         double we_d = (st == 3) ? (v_abs + (double)(20 + 240 + 2.5) * L)
                                                 : (v_abs + (double)(20 + (st + 1) * 60 + 3.5) * L);
+                        if (lost && st == 0) fm_cvbs_notify_skipped_strip0(d); /* as the daemon does */
                         if (lost || ws_d < 0.0 || we_d >= (double)n10) continue;
                         uint32_t ws = (uint32_t)ws_d, wl = (uint32_t)(we_d - ws_d);
                         int8_t *buf = (int8_t *)malloc(wl);
@@ -2917,6 +2918,15 @@ int main(int argc, char **argv)
         if (!t25_ok) {
             fprintf(stderr, "FAIL TEST25 (gap strip loop)\n");
             failures++;
+        }
+        if (d) { /* F02: a skipped strip 0 advances parity exactly once per field */
+            d->field_parity = 1; d->field_parity_valid = 1; d->interlaced_score = 4; d->strip0_seen = 0;
+            fm_cvbs_notify_skipped_strip0(d);
+            fm_cvbs_field_finish(d);
+            if (d->field_parity != 0) {
+                fprintf(stderr, "FAIL TEST25 (skipped strip 0 double parity flip)\n");
+                failures++;
+            }
         }
         free(d);
         free(iq);

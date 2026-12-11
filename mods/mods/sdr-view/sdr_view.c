@@ -942,14 +942,14 @@ static void sv_par_shutdown(void)
     g_par_alive = 0;
 }
 
-static void sv_par_dispatch(int y0, int y1, sv_par_fn_t fn, void *ctx)
+static void sv_par_dispatch(int y0, int y1, sv_par_fn_t fn, void *ctx, int all3)
 {
     int span = y1 - y0;
     if (!g_par_alive || span < 24 || pthread_mutex_trylock(&g_par_mtx) != 0) {
         fn(y0, y1, ctx);
         return;
     }
-    uint32_t nhelp = (span >= 200 && __atomic_load_n(&g_sv_rt_want, __ATOMIC_ACQUIRE)) ? 2u : 1u;
+    uint32_t nhelp = ((all3 || span >= 200) && __atomic_load_n(&g_sv_rt_want, __ATOMIC_ACQUIRE)) ? 2u : 1u;
     g_par_y0     = y0;
     g_par_y1     = y1;
     g_par_active = nhelp;
@@ -1025,7 +1025,7 @@ static void sv_blit_3x_direct_surfs_band(uint32_t **surfs, int nsurf, const uint
         y1 = (int)SV_CANVAS_H;
     }
     sv_direct_par_t ctx = { surfs, nsurf, src_px, bar_mask, full_clear_bars, hud, scl };
-    sv_par_dispatch(y0, y1, sv_direct_par_slice, &ctx);
+    sv_par_dispatch(y0, y1, sv_direct_par_slice, &ctx, 0);
     if (is_4_3 && y0 == 0 && y1 == (int)SV_CANVAS_H) *io_pillar_cleared = 1;
 }
 
@@ -1093,7 +1093,7 @@ static void sv_sync_copy_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg)
         c->used_single = 0;
         g_last_blit_surf = NULL;
     }
-    sv_par_dispatch(y0, y1, sv_copy_par_slice, (void *)c);
+    sv_par_dispatch(y0, y1, sv_copy_par_slice, (void *)c, 0);
 }
 
 static void sv_sync_copy_cb(void *arg)
@@ -1181,7 +1181,7 @@ static void sv_sync_direct_flip_cb(uint32_t *dst_surf, int is_backbuf, void *arg
         if (c->staged_used && is_backbuf) {
             int bm = (c->shm_flags & 1u) ? (1 | ((c->shm_flags & 16u) ? 2 : 0) | ((c->shm_flags & 32u) ? 4 : 0)) : 0;
             sv_direct_par_t pctx = { one, 1, c->src_px, bm, 1, hud, c->scl };
-            sv_par_dispatch(dy0, dy1, sv_direct_par_slice, &pctx);
+            sv_par_dispatch(dy0, dy1, sv_direct_par_slice, &pctx, 1); /* commit tail: daemon idle, use all 3 cores */
             if (locked) pthread_mutex_unlock(&g_hud_mtx);
             if (c->pillar_cleared && sbit) *c->pillar_cleared &= ~sbit;
             c->blit_end_us = sv_now_us();
@@ -1255,7 +1255,7 @@ static void sv_stage_back_cb(uint32_t *dst_surf, uint32_t fgen, void *arg)
     int locked = (pthread_mutex_lock(&g_hud_mtx) == 0);
     sv_direct_par_t pctx = { one, 1, NULL, sv_stage_bar_mask(c->flags), 1,
                              locked ? &g_hud_cache : NULL, c->scl };
-    sv_par_dispatch(c->y0, c->y1, sv_direct_par_slice, &pctx);
+    sv_par_dispatch(c->y0, c->y1, sv_direct_par_slice, &pctx, 0);
     if (locked) pthread_mutex_unlock(&g_hud_mtx);
     g_stc.surf = dst_surf;
     g_stc.fgen = fgen;
@@ -1506,6 +1506,13 @@ static void sv_scaler_prepare(sv_scaler_t *scl, const sdr_shm3_t *m, unsigned s,
     scl->epoch = e ? e : __atomic_add_fetch(&g_scl_epoch, 1u, __ATOMIC_RELAXED);
 }
 
+/* Flash append can stall: log off the RT worker (RESET_ON_FORK -> child is SCHED_OTHER). */
+static void *sv_log_thr(void *m)
+{
+    sv_log("%s", (const char *)m);
+    return NULL;
+}
+
 static long sv_now_ms(void);
 static int sv_file_exists(const char *p);
 static int sv_read_canvas(uint32_t last_seq, int *seq_changed);
@@ -1564,12 +1571,16 @@ static const uint32_t *sv_poll_video(uint32_t last_seq, uint32_t *out_seq,
     if (g_shm3) {
         const sdr_shm3_t *m = g_shm3;
         g_pub_seen = __atomic_load_n(&m->pub_seq, __ATOMIC_ACQUIRE);
-        uint32_t seq = __atomic_load_n(&m->commit_seq, __ATOMIC_ACQUIRE);
+        uint32_t seq;
+        unsigned s;
+        do {   /* the daemon stores active_slot then commit_seq: reread so slot and seq match */
+            seq = __atomic_load_n(&m->commit_seq, __ATOMIC_ACQUIRE);
+            s = __atomic_load_n(&m->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+        } while (seq != __atomic_load_n(&m->commit_seq, __ATOMIC_ACQUIRE));
         if (__atomic_load_n(&m->magic, __ATOMIC_ACQUIRE) != SDR_SHM3_MAGIC || (m->mode != 1u && m->mode != 2u)) {
             sv_unmap_shm();
             return NULL;
         }
-        unsigned s = __atomic_load_n(&m->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
         const sdr_shm3_slot_t *sl = &m->slot[s];
         uint32_t gen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
         if (gen == 0u) return NULL;
@@ -2102,8 +2113,12 @@ static void *sv_worker_main(void *arg)
                                                      &dirty_y0, &dirty_y1, &shm_flags,
                                                      &hud_params, &seq_changed)
                                      : NULL;
-        if (src_px) {
-            last_frame_ms = sv_now_ms();
+        /* Frozen daemon: poll still returns the last slot, so require a new commit_seq.
+         * Longer window + menu exemption so a brief commit pause never tears live video
+         * down (O03: that unmapped shm, hid the menu and double-blanked the panel). */
+        int stale = video_active && !seq_changed && !sv_file_exists(SV_ANALOG_ON) && sv_now_ms() - last_frame_ms >= 2000L;
+        if (src_px && (video_active ? !stale : seq_changed)) {
+            if (seq_changed || !g_cur_scl) last_frame_ms = sv_now_ms(); /* UI cards: commit-driven, exempt */
             /* +-1 dB hysteresis: RSSI jitter must not re-render HUD sprite every field */
             if (hud_params.sig_db - hud_sig_shown <= 1 && hud_sig_shown - hud_params.sig_db <= 1)
                 hud_params.sig_db = hud_sig_shown;
@@ -2223,7 +2238,7 @@ static void *sv_worker_main(void *arg)
                         mscl = &g_scl_menu;
                     }
                     sv_up_par_t upctx = { dst_fb, src_px, mscl };
-                    sv_par_dispatch(0, (int)SV_CANVAS_H, sv_up_par_slice, &upctx);
+                    sv_par_dispatch(0, (int)SV_CANVAS_H, sv_up_par_slice, &upctx, 0);
                     pthread_mutex_lock(&g_hud_mtx);
                     if (mscl) g3h_blend_band_inplace(&g_hud_cache, dst_fb, 0, (int)SV_FRAME_H);
                     else      g3h_composite_band(&g_hud_cache, &dst_fb, 1, src_px, 0, (int)SV_CANVAS_H);
@@ -2326,6 +2341,7 @@ static void *sv_worker_main(void *arg)
                 }
                 if (tot > perf_max_tot_us) perf_max_tot_us = tot;
                 if (++perf_frames >= 120UL) {
+                    static char perf_msg[512];
                     long win_us = t4 - perf_win_start_us;
                     long fps_x10 = (win_us > 0) ? (1200000000L / win_us) : 0L;
                     long avg_lat = perf_lat_cnt ? (perf_sum_lat_us / perf_lat_cnt) : 0L;
@@ -2342,7 +2358,7 @@ static void *sv_worker_main(void *arg)
                     unsigned long ppus_now = __atomic_load_n(&g_prepush_us_sum, __ATOMIC_RELAXED);
                     unsigned long pp_n = pp_now - perf_pp0;
                     long stock_x10 = (win_us > 0) ? (long)((st_now - perf_stock0) * 10000000UL / (unsigned long)win_us) : 0L;
-                    sv_log("perf (120f, %ld.%ldfps, shm->oled=%ldus p95<%dms, menu=%d, surfs=%d, 1surf=%d): up=%ldus menu=%ldus dma=%ldus repush=%ldus max=%ldus | wake=%ldus pre=%ldus gaps=%lu torn=%lu stock=%ld.%ld/s prepush=%lu(%ldus) staged=%lu shm=%d blk=%lu/%lu/%lu/%lu stk=%lu",
+                    snprintf(perf_msg, sizeof perf_msg, "perf (120f, %ld.%ldfps, shm->oled=%ldus p95<%dms, menu=%d, surfs=%d, 1surf=%d): up=%ldus menu=%ldus dma=%ldus repush=%ldus max=%ldus | wake=%ldus pre=%ldus gaps=%lu torn=%lu stock=%ld.%ld/s prepush=%lu(%ldus) staged=%lu shm=%d blk=%lu/%lu/%lu/%lu stk=%lu",
                            fps_x10 / 10L, fps_x10 % 10L, avg_lat, p95_ms,
                            cur_menu_ver != 0UL ? 1 : 0, g_nsurf, used_single,
                            perf_sum_up_us / 120L, perf_sum_menu_us / 120L,
@@ -2359,6 +2375,8 @@ static void *sv_worker_main(void *arg)
                            __atomic_exchange_n(&g_blk_ev[2], 0UL, __ATOMIC_RELAXED),
                            __atomic_exchange_n(&g_blk_ev[3], 0UL, __ATOMIC_RELAXED),
                            __atomic_exchange_n(&g_stock_through, 0UL, __ATOMIC_RELAXED));
+                    pthread_t lt;
+                    if (pthread_create(&lt, NULL, sv_log_thr, perf_msg) == 0) pthread_detach(lt);
                     perf_frames = 0;
                     perf_sum_up_us = perf_sum_menu_us = perf_sum_dma_us = perf_sum_repush_us = 0;
                     perf_sum_lat_us = perf_lat_cnt = 0;
@@ -2374,9 +2392,9 @@ static void *sv_worker_main(void *arg)
                 g3h_update_cache(&g_hud_cache, &hud_params);
                 pthread_mutex_unlock(&g_hud_mtx);
             }
-        } else if (video_active && (!sv_shm_mapped() || sv_now_ms() - last_frame_ms >= 500L)) {
-            /* Keep last frame on panel up to 500 ms during transient slot rebuilds instead of
-             * restoring the stock black background on a single empty poll. */
+        } else if (video_active && !sv_shm_mapped()) {
+            /* Daemon left analog (shm unmapped): full teardown, and tell display_hook
+             * analog ended so it restores stock panel timing. */
             __atomic_store_n(&g_fb_valid, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_fb_has_menu, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_fb_direct_live, 0, __ATOMIC_RELEASE);
@@ -2390,6 +2408,11 @@ static void *sv_worker_main(void *arg)
             last_seq = 0;
             last_menu_ver = 0;
             prev_my0 = prev_my1 = 0;
+        } else if (video_active && stale) {
+            /* Frozen daemon but still mapped: keep it mapped and video_active=1 so the menu
+             * and BACK/ENTER keep working and the panel stays at 100 Hz (no stock double
+             * blank). The last frame stays frozen on screen; just stop calling it live. */
+            __atomic_store_n(&g_video_live, 0, __ATOMIC_RELEASE);
         }
 
         if (video_active && sv_shm_mapped()) {

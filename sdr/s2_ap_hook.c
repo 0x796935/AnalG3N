@@ -186,6 +186,8 @@ static uint32_t g_warm_fm_state[5]; /* 1-ant: [0]=ps,[1]=praw,[2]=pb; 2-ant: [0]
 static int32_t  g_warm_dc_q10[4];   /* [0]=dcAi,[1]=dcAq,[2]=dcBi,[3]=dcBq */
 static uint32_t g_warm_ma_ab[2];    /* [0]=maA,[1]=maB */
 static uint32_t g_warm_mean_abs;
+/* gap filler across epochs, reader-relative: [0]=fill_pending [1]=gap offset [2]=off_env [3]=off_env_ok [4]=last_adv_c [5]=cyc0 */
+static uint32_t g_warm_gf[7];   /* [6] = rate_q20 the envelope was projected with (O07) */
 static uint8_t  g_warm_dup2;        /* 1 if 2-ant RXDFE DMA writes 16 B/sample half-updated beats */
 #ifdef TARGET_G3_1400
 static uint8_t  g_cp_need_reseed;   /* 1 = force CP cold DC/envelope seed on next chunk */
@@ -197,7 +199,7 @@ static __attribute__((noinline)) uint32_t cp_submit_job(
 {
     cp_ctrl_t *cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     if (cp->cp_ready != CP_READY_MAGIC) return 0u;
-    uint32_t seq = cp->done_seq + 1u;
+    uint32_t seq = cp->req_seq + 1u;   /* not done_seq: a timed-out job may still complete under its old seq */
     if (seq == 0u) seq = 1u;
     cp->op          = op;
     cp->flags       = flags;
@@ -1793,6 +1795,11 @@ static int cp_pipe_flush(uint32_t *io_inflight, uint32_t *io_pub, uint32_t *io_m
     const int ok = cp_wait_job(*io_inflight, &ma);
     *io_inflight = 0u;
     if (ok) *io_ma = ma;
+    else {   /* timed out: its slot bytes are stale, mark them as a hole (n_samps/dst_addr still describe this job) */
+        cp_ctrl_t *cp = (cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
+        uint32_t *w = (uint32_t *)(uintptr_t)cp->dst_addr;
+        for (uint32_t n = cp->n_samps >> (cp->op == CP_OP_DEMOD_7M_BW); n >= 4u; n -= 4u) *w++ = FM_FILL_WORD;
+    }
     if (*io_pub) {
         __asm__ volatile("dmb sy\n\t" ::: "memory");
         g_tx_wr = *io_pub;
@@ -1801,7 +1808,7 @@ static int cp_pipe_flush(uint32_t *io_inflight, uint32_t *io_pub, uint32_t *io_m
     return ok;
 }
 #endif
-static uint32_t g_rate_q20;          /* gap filler: ring bytes per 2^20 DWT cycles (EMA over streams) */
+static uint32_t g_rate_q20[2];       /* gap filler: ring bytes per 2^20 DWT cycles (EMA over streams), per stride (dup2) */
 static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_out_bytes, uint32_t ant_sel,
                             uint32_t bw_code, uint32_t flags)
 {
@@ -2034,15 +2041,25 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     const uint32_t unit_samps   = decim2_bw ? 8u : (use_cp ? 4u : 12u);  /* packer input granule */
     /* 15.36 MSPS x 8 B (x2 with dup2) at DWT 624 MHz (measured on G3 by djAI), self-calibrated below */
     const uint32_t rate_nom_q20 = 206488u << dup2;
-    const uint32_t rate_q20     = (g_rate_q20 > (rate_nom_q20 >> 1) && g_rate_q20 < (rate_nom_q20 << 1))
-                                  ? g_rate_q20 : rate_nom_q20;
+    const uint32_t rate_q20     = (g_rate_q20[dup2] > (rate_nom_q20 >> 1) && g_rate_q20[dup2] < (rate_nom_q20 << 1))
+                                  ? g_rate_q20[dup2] : rate_nom_q20;
     /* output bytes of the nominal 6.000 ms seize: 92160 input samples at the packer's ratio */
     const uint32_t fill_nom     = decim2_bw ? 46080u : (use_cp ? 92160u : 61440u);
     const uint32_t cyc0         = DWT_CYCCNT_REG;
     uint32_t last_adv_c = cyc0, flow_bytes = 0u, flow_cyc = 0u;
     uint32_t fill_pending = 0u, fill_at_total = 0u;
+    /* snap above 6 ms + 4096 samples (latency cap), never past the 2.1 ms lap margin */
+    uint32_t snap_at = 737280u + (4096u << samp_shift);
+    if (snap_at > ring_len - (32768u << samp_shift)) snap_at = ring_len - (32768u << samp_shift);
     int32_t  off_env = 0;
     int      off_env_ok = 0;
+    if (warm_ok && !overruns) {   /* a seize can span the epoch boundary: continue the filler where it stopped */
+        fill_pending  = g_warm_gf[0];
+        fill_at_total = g_warm_gf[1];
+        off_env       = (int32_t)g_warm_gf[2] + (int32_t)(((uint64_t)(cyc0 - g_warm_gf[5]) * g_warm_gf[6]) >> 20);
+        off_env_ok    = (int)g_warm_gf[3];
+        last_adv_c    = g_warm_gf[4];
+    }
     while (produced < total_out_bytes) {
 #ifdef TARGET_G3_1400
         /* publish a finished CP job's slot right away (also while waiting for samples) */
@@ -2124,9 +2141,13 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         if (avail > max_avail) max_avail = avail;
         /* Margin 2.1 ms of DMA (either stride): one chunk plus a <= 1 tick yield between two
          * polls must not lap the ring, or the modulo avail above silently loses 10.6 ms. */
-        if (!dma_frozen && avail > (ring_len - (32768u << samp_shift))) {
-            /* Exact 6.0000 ms (dup2=0) / 3.0000 ms (dup2=1) 737,280 B overrun snap! */
+        if (!dma_frozen && avail > snap_at) {
+            /* Exact 6.0000 ms (dup2=0) / 3.0000 ms (dup2=1) 737,280 B overrun snap, marked like a seize */
             overruns++;
+            if (gap_fill && fill_nom < (total_out_bytes >> 1)) {
+                if (!fill_pending) fill_at_total = dma_total - avail;
+                fill_pending += fill_nom >> dup2;
+            }
             rd_off += 737280u;
             if (rd_off >= ring_len) rd_off -= ring_len;
             avail -= 737280u;
@@ -2235,7 +2256,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                            (dup2 ? CP_FLG_DUP2 : 0u) |
                            (g_cp_need_reseed ? CP_FLG_SEED_DC : 0u);
             if (dc_fit) {
-                /* DC per <= 512-sample segment from the circle fit (1-ant cuts a segment at a DC step),
+                /* DC per <= 512-sample segment from the circle fit (lane A cuts a segment at a DC step),
                  * fitted while the CP still demodulates the previous chunk */
                 const uint32_t fit_c0 = DWT_CYCCNT_REG;
                 const uint32_t ws = dup2 ? 4u : 2u, b_off = dup2 ? 3u : 1u;
@@ -2247,10 +2268,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     uint32_t cut = 0u;
                     const uint32_t *s = chunk_src + off * ws;
                     const uint32_t da = dcf_update(s, ws, len, &dcf_a, &fm_dc_q10[0], &fm_dc_q10[1],
-                                                   &fm_ma_ab[0], dual_mrc ? NULL : &cut);
+                                                   &fm_ma_ab[0], &cut);
+                    if (cut) len = cut;
                     const uint32_t db = dual_mrc ? dcf_update(s + b_off, ws, len, &dcf_b, &fm_dc_q10[2],
                                                               &fm_dc_q10[3], &fm_ma_ab[1], NULL) : 0u;
-                    if (cut) len = cut;
                     stg[ns][0] = len;
                     stg[ns][1] = da;
                     stg[ns][2] = db;
@@ -2340,9 +2361,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             const uint32_t q1 = flow_bytes / c8, r1 = flow_bytes % c8;
             const uint32_t meas = (q1 << 12) + ((r1 << 12) / c8);
             if (meas > (rate_nom_q20 >> 1) && meas < (rate_nom_q20 << 1))
-                g_rate_q20 = (g_rate_q20 > (rate_nom_q20 >> 1) && g_rate_q20 < (rate_nom_q20 << 1))
-                             ? (g_rate_q20 - (g_rate_q20 >> 3) + (meas >> 3)) : meas;
-            g_diag[7] = g_rate_q20;
+                g_rate_q20[dup2] = (g_rate_q20[dup2] > (rate_nom_q20 >> 1) && g_rate_q20[dup2] < (rate_nom_q20 << 1))
+                                   ? (g_rate_q20[dup2] - (g_rate_q20[dup2] >> 3) + (meas >> 3)) : meas;
+            g_diag[7] = g_rate_q20[dup2];
         }
     }
     g_last_stream_overruns = overruns;
@@ -2384,6 +2405,17 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         for (uint32_t i = 0u; i < 4u; i++) g_warm_dc_q10[i]   = fm_dc_q10[i];
         g_warm_ma_ab[0]  = fm_ma_ab[0];
         g_warm_ma_ab[1]  = fm_ma_ab[1];
+        {   /* filler state, rebased to the reader: the next epoch's dma_total counts from it */
+            const uint32_t rdpos = dma_total - ((prev_wr >= rd_off) ? (prev_wr - rd_off)
+                                                                    : (ring_len - rd_off + prev_wr));
+            g_warm_gf[0] = fill_pending;
+            g_warm_gf[1] = fill_at_total - rdpos;
+            g_warm_gf[2] = (uint32_t)(off_env - (int32_t)rdpos);
+            g_warm_gf[3] = (uint32_t)off_env_ok;
+            g_warm_gf[4] = last_adv_c;
+            g_warm_gf[5] = cyc0;
+            g_warm_gf[6] = rate_q20;   /* rebase the next epoch's envelope with this epoch's rate (O07) */
+        }
         g_warm_mean_abs  = (live_mean_abs == 0u) ? 1u :
                            ((live_mean_abs > 0xffffu) ? 0xffffu : live_mean_abs);
     } else {

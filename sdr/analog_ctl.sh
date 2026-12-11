@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # analog_ctl.sh — small host-side toggle for the live analog daemon.
 #
-#   ./sdr/analog_ctl.sh route host16|host8|ap8|raw
-#   ./sdr/analog_ctl.sh antenna auto|ant2|ant3|rx0|rx1|mimo|div|mimo01
+#   ./sdr/analog_ctl.sh antenna auto|ant2|ant3|rx0|rx1|dual
 #   ./sdr/analog_ctl.sh scan
 #   ./sdr/analog_ctl.sh mode analog [MHz] | mode digital
 #   ./sdr/analog_ctl.sh status
@@ -15,7 +14,7 @@ ADB="${ADB:-adb}"
 DIR="/data/local/tmp/odji"
 
 usage() {
-    sed -n '2,12p' "$0"
+    sed -n '2,11p' "$0"
     exit 2
 }
 
@@ -28,13 +27,8 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
-    route)
-        [ $# -ge 1 ] || usage
-        send "set-route $1"
-        echo "route -> $1"
-        ;;
     antenna|ant)
-        [ $# -ge 1 ] || usage
+        case "${1:-}" in auto|ant2|ant3|rx0|rx1|dual|[0-9]*) ;; *) usage ;; esac
         send "set-antenna $1"
         echo "antenna -> $1"
         ;;

@@ -191,7 +191,7 @@ python3 tools/g3_mirror.py --debug  # Overlay live FPS, Push Hz, Encode ms & Bit
 <tr>
 <td width="50%" valign="top">
 <b>Option A: One-Click Permanent Install (DJI Goggles 3)</b><br>
-Boots natively with zero PC required. Checks firmware compatibility, enables session ADB root, backs up your stock <code>/vendor/lib64/gps.default.so</code>, verifies live before patching, and installs to <code>/vendor/odji/</code>. See <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt"><code>installer/README.txt</code></a> for prerequisites (<code>adb</code>, <code>libusb</code>, <code>toolya</code>).
+Boots natively with zero PC required. Checks firmware compatibility, enables session ADB root, backs up your stock <code>/vendor/lib64/gps.default.so</code>, verifies live before patching, and installs to <code>/vendor/odji/</code>. See <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt"><code>installer/README.txt</code></a> for prerequisites (<code>adb</code>, <code>libusb</code>; auto-installable on first run, no <code>toolya</code> needed).
 <pre><code># macOS / Linux (or Install_Analog_FPV.command / install.bat)
 ./installer/install.sh</code></pre>
 </td>

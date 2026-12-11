@@ -7,52 +7,47 @@
 
 BEFORE YOU START (Firmware Requirement):
   - Target device : DJI Goggles 3 (e3t_zv902), Firmware 01.00.1600 (10.00.67.17)
+  - Goggles N3 (e3t_zv300), Firmware 01.00.0900 (10.00.59.41) is RECOGNIZED but
+    UNTESTED: the installer will warn and require confirmation (or --skip-fw-check
+    for single-click). Installing on N3 is unproven and recovery may need restoring
+    your firmware backup (tools/safe-restore/safe_restore.py) or a DJI Assistant 2
+    factory reset. Back up first.
   - If your goggles are on an older firmware, update them FIRST via
     "DJI Assistant 2 (Consumer Drones Series)" to 01.00.1600. (This package
     intentionally includes ZERO proprietary DJI firmware images.)
   - The installer verifies firmware compatibility both before rooting (DUML)
-    and over ADB, and aborts safely on mismatch.
-  - Note on SELinux (how the /vendor write actually works): Android 9 Enforcing
-    lets u:r:su:s0 remount /vendor rw but a neverallow blocks su from writing
-    vendor_file, and the SELinux enforce node is policy-gated shut even to root su
-    (so `su` itself CANNOT flip to Permissive). The install writes /vendor the
-    simple way — su cp/mkdir/chcon/mv — which only succeeds when SELinux is
-    PERMISSIVE. Permissive is set by toolya (grom-labs) via a /dev/mem devmem write
-    over the goggles' ADB USB interface. Because toolya claims that USB interface
-    directly, the adb server must release it first, so the sequence is:
-        adb kill-server  ->  toolya selinux permissive --yes  ->  adb start-server
-    Permissive is a volatile kernel flag (resets on reboot) but persists for the
-    session, so once set, su can write vendor_file for the rest of that boot.
+    and over ADB, and aborts safely on mismatch. It then saves a firmware
+    report (firmware_report_*.tar.gz, next to the installer; no serials,
+    calibration data or DJI files). Please send it to yi5 on Discord (@yi5)
+    so your firmware can be supported.
+  - Note on SELinux (how the /vendor write works, zero external tools needed):
+    Android 9 Enforcing lets u:r:su:s0 remount /vendor rw but a neverallow
+    blocks su from writing vendor_file. On DJI Goggles 3 firmware 01.00.1600,
+    the installer includes a built-in guarded `busybox devmem` SELinux
+    Permissive bypass (verifies the exact 32-bit sentinel before clearing the
+    enforce byte, with zero external binaries needed). Permissive is temporary
+    in RAM and resets automatically on reboot.
 
-    The installer does this automatically in its /vendor pre-flight: it enables
-    ADB root, finds su cannot write (Enforcing), runs the kill-server/toolya/
-    start-server sequence above, re-checks, and then installs via su. Requirements:
-      * toolya must be findable: on PATH, or set ODJI_TOOLYA=/path/to/toolya
-        (auto-searched under ~/coding/*/toolya/target/release/toolya and ~/.cargo/bin).
-        Get it from grom-labs (https://toolya.dev) — AGPL-3.0, built separately; this
-        repo intentionally does not vendor its binary.
-      * Close DJI Assistant 2 and any other adb client, so toolya can claim USB.
-    Permissive resets on reboot, so re-run the installer (which re-applies it) after
-    any power cycle. If the goggles are stuck in acm,adb mode with no OTG menu entry
-    (after a prior adb-enable), run `--recover` and physically power-cycle them first.
+    Unless you pass `--selinux-bypass` (or `--no-selinux-bypass` / `--yes`),
+    the installer asks interactively before applying the SELinux bypass.
+    Close DJI Assistant 2 before running so the installer can claim USB.
     For session-only volatile Analog FPV without touching /vendor, use
     ../sdr/odji_analog_start.sh.
 
-PREREQUISITES (one-time on PC/Mac):
-  - macOS   : brew install android-platform-tools libusb
-  - Linux   : sudo apt install android-tools-adb libusb-1.0-0 python3-venv
-  - Windows : Python 3 + Android Platform-Tools (adb.exe) + libusb driver
-  - toolya  : REQUIRED to set SELinux Permissive (see the SELinux note above).
-              Third-party, built separately (grom-labs, https://toolya.dev, AGPL-3.0).
-              Put it on PATH or export ODJI_TOOLYA=/path/to/toolya before running.
-              (pyusb is auto-bootstrapped by install.sh into a local .venv.)
-  (The Python package 'pyusb' is auto-installed into .venv on first run.)
+PREREQUISITES (checked & auto-installable on first run):
+  - macOS   : Python 3 + adb + libusb (installer offers to auto-install missing tools)
+  - Linux   : Python 3 + adb + libusb (installer offers to auto-install missing tools)
+  - Windows : DJI Assistant 2 (provides DJI's .sys driver + libusb0.dll; no Zadig
+              needed). Python 3 and adb are installed automatically by install.bat.
+  (Missing Python packages such as 'pyusb' are offered for auto-install into .venv.)
 
 ONE-CLICK INSTALLATION:
   - macOS   : Double-click "Install_Analog_FPV.command"
               (or in Terminal: ./install.sh)
   - Linux   : ./install.sh
-  - Windows : Double-click "install.bat"
+  - Windows : Double-click "install.bat" - that's it, no questions asked. To pick an
+              action yourself, run it with an option instead, e.g.
+              install.bat --menu   or   install.bat --uninstall
 
 WHAT HAPPENS AUTOMATICALLY:
   1. Waits for USB-C / OTG connection to DJI Goggles 3.

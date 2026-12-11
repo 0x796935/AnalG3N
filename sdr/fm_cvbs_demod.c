@@ -146,7 +146,7 @@ static int      s_deint_h[3]       = { 0, 0, 0 };
 static int      s_deint_parity[3]  = { 0, 0, 0 };
 static int      s_deint_valid[3]   = { 0, 0, 0 };
 static int      s_deint_head       = 0;
-int fmcvbs_ntsc_vflip = 0;
+int fmcvbs_ntsc_vflip = 1;
 static uint32_t s_deint_saved_fnum = 0u;
 
 /* Concealment history (adapted from HaloG3N): last field shown, full height, as presented. */
@@ -167,11 +167,11 @@ static void deint_reset_history(const fm_cvbs_demod_t *d)
     if (d == s_cc_owner) s_cc_valid = 0;
 }
 
-static int s_last_pause_kind = CVBS_PAUSE_NONE;
+static double s_last_post_lo;
 
-int fm_cvbs_last_pause_kind(void)
+double fm_cvbs_last_post_lo(void)
 {
-    return s_last_pause_kind;
+    return s_last_post_lo;
 }
 
 void fm_cvbs_notify_discontinuity(fm_cvbs_demod_t *d)
@@ -203,15 +203,12 @@ static void deint_snapshot_before_write(const fm_cvbs_demod_t *d)
     s_deint_saved_fnum           = d->frames_completed;
 }
 
-/* Advance field parity cleanly when strip 0 is skipped/coasted under concealment,
- * so strips 1..3 of an interlaced field never inherit the previous field's parity. */
+/* Strip 0 skipped/coasted under concealment: take the history snapshot it would have taken.
+ * Parity advances once per field (tbc_update_field_parity or fm_cvbs_field_finish). */
 void fm_cvbs_notify_skipped_strip0(fm_cvbs_demod_t *d)
 {
     if (!d) return;
     deint_snapshot_before_write(d);
-    if (d->field_parity_valid && d->interlaced_score >= 2) {
-        d->field_parity ^= 1;
-    }
 }
 
 /* Field-end snapshot (strip path): the field exactly as shown becomes the deinterlace
@@ -813,7 +810,7 @@ static void decode_scanline(fm_cvbs_demod_t *d)
                                     (double)(w_sc_eff - w_sc) * (double)(act_start - cb_mid));
         float c0 = (float)fs_cos_d(ph_init);
         float s0 = (float)fs_sin_d(ph_init);
-        const float v_sign_f = is_pal_now ? (-(float)pal_v_sign) : 1.0f;
+        const float v_sign_f = is_pal_now ? (-(float)pal_v_sign) : (fmcvbs_ntsc_vflip ? 1.0f : -1.0f);
         const float c_scale  = 0.5f * c_gain * inv_video_span;
         float lo_re =  (c0 * ref_c - s0 * ref_s) * c_scale;
         float lo_im = -(s0 * ref_c + c0 * ref_s) * c_scale;
@@ -1246,17 +1243,6 @@ int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count)
     return fields;
 }
 
-int fm_cvbs_process_bb_f32(fm_cvbs_demod_t *d, const float *bb, uint32_t count)
-{
-    int fields = 0;
-    const float sign = d->invert_fm ? -1.0f : 1.0f;
-
-    for (uint32_t n = 0; n < count; n++) {
-        fields += process_baseband_sample(d, sign * bb[n]);
-    }
-    return fields;
-}
-
 
 void fm_cvbs_begin_disjoint_field(fm_cvbs_demod_t *d, int start_line)
 {
@@ -1276,83 +1262,7 @@ void fm_cvbs_begin_disjoint_field(fm_cvbs_demod_t *d, int start_line)
     d->cur_line        = start_line >= 0 ? start_line : 0;
 }
 
-int fm_cvbs_find_vsync_end_i8(const int8_t *bb, uint32_t count, int invert_fm)
-{
-    if (!bb || count < 4096u) return -1;
-    const int sign = invert_fm ? -1 : 1;
-    int32_t mn = 32767, mx = -32768;
-    int32_t lp = ((int32_t)bb[0] * sign) << 4;
-    for (uint32_t i = 0; i < count; i += 8u) {
-        int32_t v = ((int32_t)bb[i] * sign) << 4;
-        lp += (v - lp) >> 1;
-        if (i >= 32u) {
-            if (lp < mn) mn = lp;
-            if (lp > mx) mx = lp;
-        }
-    }
-    int32_t span = mx - mn;
-    if (span < 192) return -1;
-    int32_t thr = mn + ((span * 46) >> 8); /* ~18% above min */
-
-    lp = ((int32_t)bb[0] * sign) << 4;
-    int run = 0;
-    int last_broad_end = -1;
-    int broad_count = 0;
-    for (uint32_t i = 0; i < count; i += 8u) {
-        int32_t v = ((int32_t)bb[i] * sign) << 4;
-        lp += (v - lp) >> 1;
-        if (lp < thr) {
-            run++;
-        } else {
-            if (run >= 22) { /* >= 11.5 us broad V-sync pulse @ 15.36 MSPS / 8 */
-                last_broad_end = (int)i;
-                broad_count++;
-            }
-            run = 0;
-        }
-    }
-    return (broad_count >= 2) ? last_broad_end : -1;
-}
-
 int fm_cvbs_find_vsync_end_iq8(const int8_t *iq, uint32_t count, int invert_fm)
-{
-    if (!iq || count < 4096u) return -1;
-    const float sign = invert_fm ? -1.0f : 1.0f;
-    float mn = 1e9f, mx = -1e9f, lp = 0.0f;
-    for (uint32_t i = 1u; i < count; i += 8u) {
-        float pi = (float)iq[2u * (i - 1u)], pq = (float)iq[2u * (i - 1u) + 1u];
-        float ci = (float)iq[2u * i],        cq = (float)iq[2u * i + 1u];
-        float v = sign * fast_atan2f(pi * cq - pq * ci, pi * ci + pq * cq);
-        lp += 0.5f * (v - lp);
-        if (i >= 128u) {
-            if (lp < mn) mn = lp;
-            if (lp > mx) mx = lp;
-        }
-    }
-    float span = mx - mn;
-    if (span < 0.15f) return -1;
-    float thr = mn + 0.18f * span;
-    lp = 0.0f;
-    int run = 0, last_broad_end = -1, broad_count = 0;
-    for (uint32_t i = 1u; i < count; i += 8u) {
-        float pi = (float)iq[2u * (i - 1u)], pq = (float)iq[2u * (i - 1u) + 1u];
-        float ci = (float)iq[2u * i],        cq = (float)iq[2u * i + 1u];
-        float v = sign * fast_atan2f(pi * cq - pq * ci, pi * ci + pq * cq);
-        lp += 0.5f * (v - lp);
-        if (lp < thr) {
-            run++;
-        } else {
-            if (run >= 24) {
-                last_broad_end = (int)i;
-                broad_count++;
-            }
-            run = 0;
-        }
-    }
-    return (broad_count >= 2) ? last_broad_end : -1;
-}
-
-int fm_cvbs_find_vsync_end_iq16(const int16_t *iq, uint32_t count, int invert_fm)
 {
     if (!iq || count < 4096u) return -1;
     const float sign = invert_fm ? -1.0f : 1.0f;
@@ -2161,9 +2071,9 @@ static void tbc_render_slice(int rel_y_start, int rel_y_end, int slice_id, void 
 
             const float ref_c = -ur;
             const float ref_s = -ui;
-            /* NTSC V sign. -1 decodes a SMPTE 170M signal correctly (TEST15: burst on -U, V leading U).
-             * djAI reports +1 gives the right hues on real captures (yellow showed green, red pink);
-             * unconfirmed here, so it is a runtime knob (analog.cmd: set-ntsc-vflip 1) for an A/B check. */
+            /* NTSC V sign. +1 decodes SMPTE 170M (burst on -U, V leading U by 90 deg) correctly and matches
+             * real cameras; -1 inverts R-Y (warm whites go green, blue goes purple). Runtime knob for A/B:
+             * analog.cmd set-ntsc-vflip 0 selects -1. */
             const float v_sign_f = is_pal ? (-(float)pal_vs) : (fmcvbs_ntsc_vflip ? 1.0f : -1.0f);
 
             double ph_init = wrap_2pi_d(c->w_sc_d * (double)f_act0 +
@@ -4652,6 +4562,7 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
     }
 
     double t_post0 = t_base + (err_sum / (double)locked);
+    s_last_post_lo = t_base;
 
     /* Anchor A: Direct broad V-sync pulse inside post-pause segment (strict LM1881 criteria:
      * >= 2..6 lines, peak duty >= 0.58, vsum >= 1.35 at deep sync-tip threshold + parity-centered
@@ -4711,7 +4622,6 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
             float orig_f = best_vcent - vs_nom_cent;
             int vs_m = (orig_f >= 0.0f) ? (int)(orig_f + 0.5f) : (int)(orig_f - 0.5f);
             if (out_v_rel) *out_v_rel = t_post0 + (double)vs_m * L_exact;
-            s_last_pause_kind = CVBS_PAUSE_VSYNC;
             return 4; /* direct V-sync locked! */
         }
     }
@@ -4740,7 +4650,6 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
         if (err < 0.0) err = -err;
         if (err < 0.025) {
             if (out_v_rel) *out_v_rel = t_post0 - (double)dl_i * L_exact;
-            s_last_pause_kind = CVBS_PAUSE_6MS;
             return 1;
         }
         double dr_f = (t_post0 - v_rel_in + pause_ring) / L_exact;
@@ -4749,7 +4658,6 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
         if (err_r < 0.0) err_r = -err_r;
         if (err_r < 0.020) {
             if (out_v_rel) *out_v_rel = t_post0 - (double)dr_i * L_exact;
-            s_last_pause_kind = CVBS_PAUSE_RING;
             return 1;
         }
         double d3_f = (t_post0 - v_rel_in + pause_3ms) / L_exact;
@@ -4758,7 +4666,6 @@ static int tbc_track_pause_exact(const int8_t *bb, uint32_t count, int sign, flo
         if (err_3 < 0.0) err_3 = -err_3;
         if (err_3 < 0.020) {
             if (out_v_rel) *out_v_rel = t_post0 - (double)d3_i * L_exact;
-            s_last_pause_kind = CVBS_PAUSE_3MS;
             return 1;
         }
         if (out_diag_err) *out_diag_err = (int)(err * L_exact + 0.5);
@@ -5026,6 +4933,7 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
         /* Snapshot previous completed field BEFORE strip 0 overwrites d->fb & updates parity */
         deint_snapshot_before_write(d);
         tbc_update_field_parity(d, meas_par);
+        d->strip0_seen = 1;
 
         seg_start_y = 0;
         seg.t0      = seg_t0;
@@ -5281,7 +5189,6 @@ int fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t c
     {
         if (strip_idx == 0) {
             for (int y = 0; y < CVBS_OUT_H_MAX; y++) d->row_ok[y] = 0u;
-            d->strip0_seen = 1;
         }
         int m0 = (strip_idx == 0) ? 0 : strip_y0;
         int m1 = is_last ? active_h : strip_y1;

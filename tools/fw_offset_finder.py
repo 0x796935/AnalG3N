@@ -153,6 +153,20 @@ BASELINE_G3_1600: dict[str, Any] = {
 # Verified Goggles N3 (e3t_zv300, fw 01.00.0900) reference subset
 BASELINE_N3_0900: dict[str, Any] = {
     "name": "Goggles N3 (e3t_zv300, fw 01.00.0900)",
+    "libew_gls": {
+        "vmt_uav_switch": 0x61F6500,
+        "vmt_slot_size": 0xB,
+        "vmt_slot_at": 0xC,
+        "got_get_uav": 0x6318B08,
+        "got_set_uav": 0x6318B10,
+        "got_get_delta": 0x122608,
+        "got_set_delta": 0x122610,
+        "ds_off_cur_idx": 0x230,
+        "ds_off_lut_count": 0x26C,
+        "ds_off_syncing": 0x271,
+        "item_size": 0x98,
+        "battery_pct_off": 0x2C,
+    },
     "ap": {
         "OMC_CHECK_ADDR": 0x0000088C,
         "OMC_SLOT": 0x00000890,
@@ -1134,7 +1148,16 @@ def analyze_l1c2(data: bytes, base: int = 0x73018000) -> dict[str, Any]:
 
 # ---- Comparison & code emitter ----
 
-def compare_against_baseline(report: dict[str, Any], baseline: dict[str, Any] = BASELINE_G3_1600) -> dict[str, Any]:
+def pick_baseline(report: dict[str, Any]) -> dict[str, Any]:
+    """Compare N3 dumps against the N3 baseline, everything else against G3 1600."""
+    if report.get("device", {}).get("ro.product.device") == "e3t_zv300":
+        return BASELINE_N3_0900
+    return BASELINE_G3_1600
+
+
+def compare_against_baseline(report: dict[str, Any], baseline: dict[str, Any] | None = None) -> dict[str, Any]:
+    if baseline is None:
+        baseline = pick_baseline(report)
     diff: dict[str, Any] = {"baseline": baseline["name"], "sections": {}, "all_match_baseline": True}
     for sec in ("libew_gls", "lk_bllk", "ap", "cp", "l1c_bllk", "l1c2"):
         if sec not in report.get("components", {}):
@@ -1748,6 +1771,7 @@ def format_human_summary(report: dict[str, Any]) -> str:
 
     comps = report.get("components", {})
     comp_diff = report.get("comparison", {}).get("sections", {})
+    base_tag = "N3 0900" if report.get("device", {}).get("ro.product.device") == "e3t_zv300" else "1600"
 
     if "gps_default" in comps:
         g = comps["gps_default"]
@@ -1780,9 +1804,9 @@ def format_human_summary(report: dict[str, Any]) -> str:
                 lines.append(f"  [MATCH]   {k:<22s} = {info['value']}")
             elif st == "SHIFTED":
                 d_str = f" ({info['delta']})" if "delta" in info else ""
-                lines.append(f"  [SHIFTED] {k:<22s} = {info['value']}  (1600 baseline: {info['expected']}{d_str})")
+                lines.append(f"  [SHIFTED] {k:<22s} = {info['value']}  ({base_tag} baseline: {info['expected']}{d_str})")
             else:
-                lines.append(f"  [MISSING] {k:<22s}   (1600 baseline: {info['expected']})")
+                lines.append(f"  [MISSING] {k:<22s}   ({base_tag} baseline: {info['expected']})")
         for w in c.get("warnings", []):
             lines.append(f"  [WARN]    {w}")
 

@@ -167,7 +167,7 @@ typedef struct {
      * the current field was rendered from THIS field's samples; 0: filled from the last
      * shown field shifted by measured global motion before presentation. */
     uint8_t  row_ok[CVBS_OUT_H_MAX];
-    int      strip0_seen;   /* strip 0 of the current field decoded (it measures parity) */
+    int      strip0_seen;   /* parity already advanced this field (strip 0 reached tbc_update_field_parity) */
     uint32_t cc_fields;     /* fields that needed concealment (cumulative) */
     uint32_t cc_rows;       /* rows concealed (cumulative) */
     uint32_t cc_black;      /* decoded rows rejected as misplaced blanking (black band) */
@@ -176,7 +176,7 @@ typedef struct {
 } fm_cvbs_demod_t;
 
 void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
-/* 1 = decode NTSC chroma with V = +1 in the TBC/strip renderer (djAI's real-capture hue fix); 0 = -1 */
+/* 1 (default) = decode NTSC chroma with V = +1 in the TBC/strip renderer (SMPTE 170M, real cameras); 0 = -1 */
 extern int fmcvbs_ntsc_vflip;
 void fm_cvbs_set_standard(fm_cvbs_demod_t *d, cvbs_std_t std);
 void fm_cvbs_set_video_mode(fm_cvbs_demod_t *d, cvbs_vmode_t mode);
@@ -193,19 +193,11 @@ int  fm_cvbs_conceal_field(fm_cvbs_demod_t *d);
 void fm_cvbs_field_end(fm_cvbs_demod_t *d, int presented);
 void fm_cvbs_conceal_note_shown(fm_cvbs_demod_t *d);
 
-/* Anchor kind of the most recent tracked stream pause (diagnostics only). */
-enum {
-    CVBS_PAUSE_NONE  = 0,
-    CVBS_PAUSE_VSYNC = 1,
-    CVBS_PAUSE_6MS   = 2,
-    CVBS_PAUSE_RING  = 3,
-    CVBS_PAUSE_3MS   = 4
-};
-int fm_cvbs_last_pause_kind(void);
+/* Window-relative sample where the last tracked pause's post-gap H-sync grid starts. */
+double fm_cvbs_last_post_lo(void);
 void fm_cvbs_set_parfor(fm_cvbs_demod_t *d, fm_cvbs_parfor_fn parfor);
 int  fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
 int  fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
-int  fm_cvbs_process_bb_f32(fm_cvbs_demod_t *d, const float *bb, uint32_t count);
 int  fm_cvbs_process_bb_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
 int  fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count);
 /* Textbook ADV7180/LM1881/ld-decode Global Full-Field Time-Base-Corrected (TBC) decoder
@@ -232,9 +224,7 @@ int  fm_cvbs_decode_strip_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t 
 int  fm_cvbs_decode_slice_tbc_i8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count,
                                  int slice_idx, double *io_vsync_rel);
 void fm_cvbs_begin_disjoint_field(fm_cvbs_demod_t *d, int start_line);
-int  fm_cvbs_find_vsync_end_i8(const int8_t *bb, uint32_t count, int invert_fm);
 int  fm_cvbs_find_vsync_end_iq8(const int8_t *iq, uint32_t count, int invert_fm);
-int  fm_cvbs_find_vsync_end_iq16(const int16_t *iq, uint32_t count, int invert_fm);
 
 /* Blit active field (640 x out_h) or a vertical band [dst_y0..dst_y1) into a 640x360 ARGB canvas.
  * aspect_16_9 = 1 -> 16:9 widescreen (full 640x360)

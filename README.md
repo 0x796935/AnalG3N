@@ -35,10 +35,10 @@ No analog bay, no AV-in dongle, no soldering, and no permanent radio flash. **An
 
 > [!IMPORTANT]
 > **Latest Analog FPV Upgrade (`v10` preview, branch `v10-rebuild`):**
-> - **Rebuilt CVBS decoder (`sdr/cvbs/`):** pixels are laid on a fixed 640-px grid locked to each line's sync edge, using windowed-sinc resampling. Colour comes from a 3-line adaptive comb with burst-referenced saturation and soft chroma coring. Still areas get temporal noise reduction, and concealment knows about scene cuts. Compared with v9.2 on the same recorded signal: no black line glitches, a sharper picture, half the noise on static walls and about a third of the weave combing.
-> - **Twice as fast on the goggles:** the renderer and the line resampler now run in half precision (fp16) on the G3's Cortex-A55, so each NEON instruction handles 8 pixels instead of 4. The work per field is split across 3 threads, and finished frames rotate through buffers instead of being copied. Live decode time per field fell from **16.2 ms to 8.0 ms**. The old decoder used almost the whole 16.7 ms field budget, so the video queued up about one field behind the radio.
-> - **Lower glass-to-glass latency: about 70 ms (v9.2) down to 52 ms (v10)**, measured with a 240 fps phone camera filming a flashing PC screen and the goggle eyepiece ([method below](#before--after-v92--v10)).
-> - **24 KiB USB transfers from the radio:** larger USB requests let `DUAL` antenna mode keep up in real time, taking it from 23 % concealed rows and 2-3 overruns per second to zero.
+> - **Rebuilt CVBS decoder (`sdr/cvbs/`):** line timing comes from a least-squares fit through the recent sync edges (outliers rejected), and every line is resampled onto a 640-px grid at the same offset from its sync, using a windowed-sinc filter. Colour comes from a 3-line adaptive comb with burst-referenced saturation and soft chroma coring. Still areas get temporal noise reduction, and concealment knows about scene cuts. Compared with v9.2 on the same recorded signal (one NTSC capture): no black line glitches, a sharper picture, half the noise on static walls and about a third of the weave combing.
+> - **Faster on the goggles:** the renderer and the line resampler now run in half precision (fp16) on the G3's Cortex-A55, so each NEON instruction handles 8 pixels instead of 4. The work per field is split across 3 threads, and finished frames rotate through buffers instead of being copied. Live decode time is now **8.0 ms per field**, against about 11.4 ms for v9.2. The first v10 build took 16.2 ms, almost the whole 16.7 ms field budget, so its video queued up about one field behind the radio.
+> - **Lower glass-to-glass latency: about 70 ms (v9.2) down to 52 ms (v10)**, measured with a phone camera filming a flashing PC screen and the goggle eyepiece ([method below](#before--after-v92--v10)). v10 was filmed at 240 fps on a single antenna; v9.2 was filmed at 120 fps with a faster-flashing test page, so treat the comparison as approximate.
+> - **24 KiB USB transfers from the radio:** on a radio boot where `DUAL` (coherent ANT2+ANT3 combining) comes up cleanly, larger USB requests let it keep up in real time: concealed rows went from 23 % to 0, and overruns from 2-3 per second to 0. On roughly 2 of 3 radio boots DUAL still comes up in a slower sample layout (`dup=1`); after one re-clock attempt the daemon then falls back to the best single antenna.
 > - **OLED refresh follows the video standard:** 59.94 Hz 1:1 for NTSC (lowest, steadiest latency) and 100 Hz only on a locked PAL signal. The user-selectable 100 Hz modes are gone.
 >
 > `v9.2.0` brought the 624 MHz CP DSP offload, native-resolution SHM3 scaler, colour/concealment hardening and the 4-mode deinterlacer; see the [changelog](CHANGELOG.md).
@@ -75,13 +75,13 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
   <em>Live v10 frame read straight from the goggles' display buffer (fp16 decoder, R5, strong signal).</em>
 </p>
 
-| Live on Goggles 3 (R5, strong signal) | v9.2 / early v10 | v10 now |
-|---|---|---|
-| Decoder time per field (`dec_us`) | 16.2 ms of 16.7 ms | **8.0 ms** |
-| Video waiting for the decoder (`q_us`) | 13-19 ms | **0.5 ms** |
-| Last sample of a field → frame ready (`arr2buf_us`) | 20-26 ms | **2.6 ms** |
-| Frame ready → OLED flip (`buf2flip_us`) | ~2.5 ms | ~2.0 ms |
-| **Glass-to-glass** (PC screen → goggle eyepiece) | ~70 ms (v9.2) | **~52 ms** (45-60 ms, 18 switches) |
+| Live on Goggles 3 (R5, strong signal) | v9.2 | first v10 build | v10 now |
+|---|---|---|---|
+| Decoder time per field (`dec_us`) | ~11.4 ms (4 strips × ~2.85 ms) | 16.2 ms of 16.7 ms | **8.0 ms** |
+| Video waiting for the decoder (`q_us`) | not measured | 13-19 ms | **0.5 ms** |
+| Last sample of a field → frame ready (`arr2buf_us`) | not measured | 20-26 ms | **2.6 ms** |
+| Frame ready → OLED flip (`buf2flip_us`) | not measured | ~2.5 ms | ~2.0 ms |
+| **Glass-to-glass** (PC screen → goggle eyepiece) | ~70 ms (120 fps clip) | ~79 ms (120 fps clip) | **~52 ms** (240 fps, 18 switches, 45-60 ms) |
 
 <p align="center">
   <video src="https://codeberg.org/yi5/AnalG3N/raw/branch/main/docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
@@ -95,7 +95,7 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
 - **Half-precision NEON (fp16):** the G3's Cortex-A55 has FP16 vector arithmetic. The row renderer (`sdr/cvbs/cvbs_render.inc`) is written once and compiled twice, once for float and once for `_Float16`. The daemon picks the fp16 version when the kernel reports `HWCAP_ASIMDHP`, so an A53 without it falls back to float. Each vector instruction then handles 8 pixels instead of 4. On one A55 core the renderer went from 15.0 to 9.1 ms per field and the resampler from 4.3 to 3.0 ms. Output stays within about 55 dB PSNR of the float path, with no brightness or colour shift.
 - **3 threads per field:** the daemon thread plus 2 helpers split line measurement, resampling and rendering into independent slices. Only the colour-burst phase tracking stays sequential.
 - **No frame copies:** finished fields rotate through a pool of buffers instead of being copied into the history.
-- **The result:** the decoder now finishes in about half the 16.7 ms field time, so the video no longer queues up behind it. That backlog was about 15 ms of the old latency.
+- **The result:** the decoder now finishes in about half the 16.7 ms field time, so the video no longer queues up behind it. In the first v10 build that backlog was about 15 ms of the latency.
 - A/B on a live stream: append `set-fp16 0` or `set-fp16 1` to `analog.cmd`; the `[perf]` log line shows `fp16=` and the timings.
 
 </details>

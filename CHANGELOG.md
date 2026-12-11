@@ -7,12 +7,12 @@
   <em>Before / after on the same recorded signal: <strong>v9.2 (left)</strong> vs <strong>v10 (right)</strong>.</em>
 </p>
 
-| Live on Goggles 3 (R5, strong signal) | before | after |
-|---|---|---|
-| Decoder time per field | 16.2 ms | **8.0 ms** |
-| Video waiting for the decoder | 13-19 ms | **0.5 ms** |
-| Field received → frame ready | 20-26 ms | **2.6 ms** |
-| Glass-to-glass (240 fps phone test) | ~70 ms (v9.2) | **~52 ms** |
+| Live on Goggles 3 (R5, strong signal) | v9.2 | first v10 build | v10 now |
+|---|---|---|---|
+| Decoder time per field | ~11.4 ms | 16.2 ms | **8.0 ms** |
+| Video waiting for the decoder | not measured | 13-19 ms | **0.5 ms** |
+| Field received → frame ready | not measured | 20-26 ms | **2.6 ms** |
+| Glass-to-glass (phone test) | ~70 ms | ~79 ms | **~52 ms** (single antenna) |
 
 <p align="center">
   <video src="https://codeberg.org/yi5/AnalG3N/raw/branch/main/docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
@@ -35,7 +35,7 @@
   - On one core: render 15.0 → 9.1 ms and resample 4.3 → 3.0 ms per field. Output is about 55 dB PSNR against float, with no brightness or colour shift.
   - Line measurement, resampling and rendering run in parallel slices across the daemon thread and 2 helpers. Field buffers rotate instead of being copied.
 - **Radio / USB (`sdr/s2_ap_hook.c`, `sdr/s2_sdr_daemon.c`):**
-  - 24 KiB USB TX requests (flag bit 12) let `DUAL` antenna mode keep up in real time: concealed rows 23 % → 0, overruns 2-3/s → 0.
+  - 24 KiB USB TX requests (flag bit 12) let `DUAL` antenna mode keep up in real time on radio boots where it comes up cleanly: concealed rows 23 % → 0, overruns 2-3/s → 0. On about 2 of 3 radio boots DUAL still comes up in the slower `dup=1` layout and falls back to the best single antenna.
   - 6 ms RX-gap fill (`set-gapfill`, adapted from djAI) and a corrected NTSC V sign (default `+1`).
 - **Display (`mods/mods/display-hook`, `mods/mods/analog-menu`):** the G3 OLED refresh follows the standard (59.94 Hz 1:1 NTSC, 100 Hz on locked PAL). The `OLED REFRESH` menu row and the 100 Hz user modes are removed.
 - **Latency instrumentation & tools:**

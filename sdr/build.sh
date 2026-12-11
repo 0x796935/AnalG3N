@@ -52,13 +52,8 @@ if [ -n "$AARCH64_CC" ]; then
         echo "Built s2_usb3_ctl ($(fsize s2_usb3_ctl) bytes)"
     fi
     if [ -f s2_sdr_daemon.c ]; then
-        $AARCH64_CC -mcpu=cortex-a53 -mno-outline-atomics -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c
+        $AARCH64_CC -mcpu=cortex-a53 -mno-outline-atomics -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c
         echo "Built s2_sdr_daemon ($(fsize s2_sdr_daemon) bytes)"
-    fi
-    if [ -f fm_cvbs_demod.c ]; then
-        $AARCH64_CC -mcpu=cortex-a53 -O3 -Wall -Wextra -ffreestanding -fno-builtin -c fm_cvbs_demod.c -o /tmp/fm_cvbs_demod_aarch64.o
-        echo "Verified aarch64 cross-compile of fm_cvbs_demod.c ($(fsize /tmp/fm_cvbs_demod_aarch64.o) bytes)"
-        rm -f /tmp/fm_cvbs_demod_aarch64.o
     fi
 fi
 
@@ -68,10 +63,11 @@ if [ -f dvr_mjpeg.h ] && [ -f test_dvr_mjpeg.c ] && command -v gcc >/dev/null 2>
     rm -f /tmp/test_dvr_mjpeg_build
 fi
 
-if [ -f fm_cvbs_demod.c ] && [ -f test_fm_cvbs.c ] && command -v gcc >/dev/null 2>&1; then
-    gcc -O3 -Wall -Wextra fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/test_fm_cvbs_build
-    /tmp/test_fm_cvbs_build
-    rm -f /tmp/test_fm_cvbs_build
+# composite decoder: synthetic ground truth (levels, chroma gain/hue, position, parity, holes, motion)
+if command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra cvbs/test_cvbs.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c -lm -o /tmp/test_cvbs_build
+    /tmp/test_cvbs_build
+    rm -f /tmp/test_cvbs_build
 fi
 
 if [ -f analog_routes.c ] && [ -f test_analog_routes.c ] && command -v gcc >/dev/null 2>&1; then
@@ -110,21 +106,6 @@ if [ -f s2_dcf.h ] && [ -f test_dcf.c ] && command -v gcc >/dev/null 2>&1; then
     rm -f /tmp/test_dcf_build
 fi
 
-if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then
-    gcc -O2 -Wall -Wextra analog_offline.c fm_cvbs_demod.c analog_routes.c -lm -o /tmp/analog_offline_build
-    gcc -O3 -Wall -Wextra fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/test_fm_cvbs_dump
-    ODJI_DUMP_PHASE=/tmp/odji_phase.bin /tmp/test_fm_cvbs_dump >/dev/null
-    /tmp/analog_offline_build ap8 /tmp/odji_phase.bin /tmp/odji_phase.ppm >/dev/null
-    ODJI_DUMP_IQ16=/tmp/odji_iq16.bin /tmp/test_fm_cvbs_dump >/dev/null
-    /tmp/analog_offline_build host16 /tmp/odji_iq16.bin /tmp/odji_iq16.ppm 15360000 0 >/dev/null
-    if [ -s /tmp/odji_phase.ppm ] && [ -s /tmp/odji_iq16.ppm ]; then
-        echo "analog_offline ap8/host16 smoke: OK ($(fsize /tmp/odji_phase.ppm) / $(fsize /tmp/odji_iq16.ppm) B PPM)"
-    else
-        echo "analog_offline smoke: FAIL" >&2
-        exit 1
-    fi
-    rm -f /tmp/test_fm_cvbs_dump /tmp/odji_phase.bin /tmp/odji_phase.ppm /tmp/odji_iq16.bin /tmp/odji_iq16.ppm
-fi
 
 if [ -f die-usb/build.sh ] && [ -n "$AARCH64_CC" ]; then
     AARCH64_CC="$AARCH64_CC" sh die-usb/build.sh

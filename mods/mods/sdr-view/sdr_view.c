@@ -2208,7 +2208,22 @@ static void *sv_worker_main(void *arg)
                     }
                     memset(&g_stc, 0, sizeof g_stc);
                     if (g_push_flip) {
+                        const long fts = g_shm3 ? (long)g_shm3->frame_ts_us : 0L;   /* the commit shown now */
                         g_push_flip(sv_sync_direct_flip_cb, &dctx);
+                        if (fts) {   /* [lat] every 256 flips: daemon commit -> flip returned, and DJI's push_frame */
+                            static long s_c2f, s_push, s_max;
+                            static int s_n;
+                            const long tf = sv_now_us(), c2f = tf - fts;
+                            s_c2f += c2f;
+                            s_push += tf - dctx.blit_end_us;
+                            if (c2f > s_max) s_max = c2f;
+                            if (++s_n == 256) {
+                                sv_log("[lat] buf2flip_us=%ld (max %ld) push_us=%ld over %d flips",
+                                       s_c2f / s_n, s_max, s_push / s_n, s_n);
+                                s_c2f = s_push = s_max = 0;
+                                s_n = 0;
+                            }
+                        }
                     } else if (g_push_sync) {
                         g_push_sync(sv_sync_direct_cb, &dctx);
                     } else {

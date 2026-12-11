@@ -313,6 +313,46 @@ static int usb_send_all(void *dev, const uint8_t *src, uint32_t len);
 static int send_rsp(void *dev, uint32_t cmd, uint32_t status,
                     const void *payload, uint32_t len);
 
+#ifdef TARGET_G3_1400
+/* usb0bulk10 TX request pool upgrade (ported from djAI, MIT; same G3 AP firmware: DEV_READ / DEV_WRITE match).
+ * The stock bulk write memcpys into pooled 2 KiB requests and queues each one separately (~20 M7 cycles/byte).
+ * Re-pointing the pooled requests to 24 KiB buffers cuts the request count 12x.
+ *   pool = *(dev + 0x98) + 4;  pool_get(pool, tmo_ms) @0x21bd8 -> req (NULL if empty)
+ *   req[0] = buf, req[2] = capacity (stock 0x800), req[3] = len;  pool_put(req) @0x21ca8 */
+typedef void *(*usb_pool_get_fn)(void *pool, uint32_t tmo_ms);
+typedef void  (*usb_pool_put_fn)(void *req);
+#define USB_POOL_GET     ((usb_pool_get_fn)0x00021bd9u)
+#define USB_POOL_PUT     ((usb_pool_put_fn)0x00021ca9u)
+#define USB_REQ_STOCK_SZ 0x800u
+#define USB_REQ_BIG_N    4u            /* 96 KiB: what the hook's 512 KiB .bss has left */
+#define USB_REQ_BIG_SZ   24576u        /* 3 x 8 KiB TX slots, a multiple of the 1024 B SS packet */
+static uint8_t  g_usb_req_big[USB_REQ_BIG_N][USB_REQ_BIG_SZ] __attribute__((aligned(32)));
+static uint32_t g_usb_req_big_used;    /* big buffers handed out (0..USB_REQ_BIG_N), once per radio boot */
+
+static void usb_tx_pool_upgrade(void *dev)
+{
+    if (dev == NULL || g_usb_req_big_used >= USB_REQ_BIG_N) return;
+    uint32_t pbase = REG32((uintptr_t)dev + 0x98u);
+    if (pbase < 0x20000000u || pbase >= 0x62000000u || (pbase & 3u) != 0u) return;
+    void *pool = (void *)(uintptr_t)(pbase + 4u);
+    uint32_t *got[8];
+    uint32_t n = 0u;
+    while (n < 8u) {
+        uint32_t *r = (uint32_t *)USB_POOL_GET(pool, 0u);
+        if (r == NULL) break;
+        got[n++] = r;
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t *r = got[i];
+        if (g_usb_req_big_used < USB_REQ_BIG_N && r[2] == USB_REQ_STOCK_SZ) {
+            r[0] = (uint32_t)(uintptr_t)g_usb_req_big[g_usb_req_big_used++];
+            r[2] = USB_REQ_BIG_SZ;
+        }
+        USB_POOL_PUT(r);
+    }
+}
+#endif
+
 static void odji_usb_tx_task(void *arg)
 {
     (void)arg;
@@ -337,7 +377,11 @@ static void odji_usb_tx_task(void *arg)
         if (len == TX_SLOT_BYTES) {
             uint32_t max_b = TX_RING_SLOTS - slot;
             if (avail < max_b) max_b = avail;
-            if (max_b > 8u) max_b = 8u;
+            uint32_t cap = 8u;
+#ifdef TARGET_G3_1400
+            if (g_usb_req_big_used != 0u) cap = USB_REQ_BIG_SZ / TX_SLOT_BYTES;   /* one big request per DEV_WRITE */
+#endif
+            if (max_b > cap) max_b = cap;
             while (batch_slots < max_b && g_tx_len[slot + batch_slots] == TX_SLOT_BYTES) {
                 len += TX_SLOT_BYTES;
                 batch_slots++;
@@ -1956,6 +2000,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t stalls     = 0u;
     int      dma_frozen = 0;
 
+#ifdef TARGET_G3_1400
+    if (flags & 4096u) usb_tx_pool_upgrade(dev);   /* bit 12: 24 KiB USB TX requests (see usb_tx_pool_upgrade) */
+#endif
     /* Always stream via overlapped 8 KiB USB3 TX ring (odji_usb_tx_task) for both streaming & one-shot! */
     const uint32_t tx_chunk_max = TX_SLOT_BYTES;
     uint32_t tx_slot_seq = 0u;

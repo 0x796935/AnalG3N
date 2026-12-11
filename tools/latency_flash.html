@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<!-- Glass-to-glass test screen for tools/video_latency.py (full-screen flash test).
+     State A: white with a green border, state B: black with a magenta border; switches at random
+     intervals so a switch can't be predicted. Open full screen (F11), point the FPV camera at it, and film
+     this screen and the goggle eyepiece together with a phone in slow motion. -->
+<html><head><meta charset="utf-8"><title>latency flash</title>
+<style>html,body{margin:0;height:100%;cursor:none}body{box-sizing:border-box;border:12vh solid #0f0;background:#fff}</style>
+</head><body><script>
+let a = true;
+function flip() {
+  a = !a;
+  document.body.style.background = a ? '#fff' : '#000';
+  document.body.style.borderColor = a ? '#0f0' : '#f0f';
+  setTimeout(flip, 350 + Math.random() * 500);
+}
+setTimeout(flip, 500);
+</script></body></html>

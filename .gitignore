@@ -38,3 +38,4 @@ bootarea_goggles_*
 installer/backups/*
 !installer/backups/.gitkeep
 sdr/dumps/
+sdr/cvbs/captures/

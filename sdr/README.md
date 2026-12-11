@@ -12,11 +12,10 @@ See [`../findings/sdr/sparrow2-architecture.md`](../findings/sdr/sparrow2-archit
 |---|---|---|
 | `s2_ap_hook.c` / `s2_ap_hook.ld` | Sparrow2 AP (Cortex-M7) | Volatile ITCM hook (`0x00051000`, builds `s2_ap_hook.bin` for N3 `0900` and `s2_ap_hook_g3.bin` via `-DTARGET_G3_1400` for G3 `1400`): opens `usb0bulk10` (`iface 10`), maps SHARERAM RW (`R12`), hard-blocks `TXDFE`, enforces `bw` in `{4, 5}` with a 35 ms post-lock RFIC settle delay, provides `CMD_TUNE_5G`, `CMD_SCAN_CH`, `CMD_IQ_CAPTURE`, `CMD_IQ_STREAM_I8`, `CMD_IQ_STREAM_RAW` (`25.52 MB/s` live on G3), `CMD_IQ_DEMOD_S8` (on-AP FM-S8), and target-agnostic `CMD_RESTORE_DIGITAL` (`cmd=14`). |
 | `s2_sdr_agent.c` / `s2_sdr.ld` | Sparrow2 AP (bare-metal) | Standalone LK-chainable probe agent for raw register & `RXDFE` inspection. |
-| `s2_sdr_daemon.c` | E3T Linux (ARM64) | Freestanding `-nostdlib` daemon (`131 KB`, links `fm_cvbs_demod.c`): drives `usb0bulk10`, runs the selected `host16`/`host8`/`ap8`/`raw` route and `auto`/`ant2`/`ant3`/`rx0`/`rx1`/`mimo`/`div` antenna mode, renders live decoded NTSC/PAL video into `sdr-canvas.bin` when H-sync locks (or FFT/waterfall/Raceband fallback), runs the 47/67-ch scanner, handles `<100 ms` `DIGITAL ↔ ANALOG` switches, and bridges IPC with `analog-menu` & `sdr-view`. |
-| `fm_cvbs_demod.c` / `.h`, `test_fm_cvbs.c` | E3T Linux / Host | Freestanding NTSC/PAL FM-CVBS demodulator + synthetic 5.8 GHz FPV VTX host test suite (live-verified on real `5805 MHz` NTSC VTX); also hosts the `host8` int8 and `ap8` phase front-ends. |
+| `s2_sdr_daemon.c` | E3T Linux (ARM64) | Freestanding `-nostdlib` daemon (links `cvbs/`). It drives `usb0bulk10` and receives the radio's int8 FM baseband (24 KiB USB transfers) into a lock-free ring, filling the radio's 6 ms RX gaps (`set-gapfill`). It runs the v10 decoder over 3 threads (fp16 NEON on the G3's A55) and publishes native-resolution frames to SHM3 for `sdr-view`. It also runs the channel scanner and antenna diversity, handles `DIGITAL ↔ ANALOG` switches, records the DVR, and reports `[perf]` timing (`dec_us`, `arr2buf_us`, `q_us`, `fp16=`). |
+| `cvbs/` | E3T Linux / Host | **v10 CVBS decoder** (replaces v9's `fm_cvbs_demod`). The files: `cvbs.c` (strip/field state machine over the ring), `cvbs_sync.c` (levels, sub-sample H edges, grid fit, V sync/parity), `cvbs_line.c` (click removal, Lanczos-4 resampler, burst; fp16 load path), `cvbs_render.inc` (comb, chroma, TNR, YUV→ARGB, built for float and `_Float16`), `cvbs_field.c` (concealment, deinterlace, rotating field buffers), `test_cvbs.c` (signal generator + tests), `cvbs_replay.c` (offline decode of `.bbd` captures). |
 | `fm_s8_ap.h` / `tools/gen_atan_lut.py` | Sparrow2 AP / Host | Clean-room fixed-point FM-S8 discriminator: 256-entry `atan` LUT, `127` codes ≈ π rad; generated table, host accuracy/antisymmetry test. |
 | `analog_routes.c` / `.h`, `test_analog_routes.c` | E3T Linux / Host | Antenna/route mapping (AUTO/ANT2/ANT3/RX0/RX1/MIMO/DIV/MIMO01/COMBINE; HOST16/HOST16RAW/HOST8/AP8/RAW), N3/G3 chain scan masks, per-frame diversity selector, sign-aligned combiner. |
-| `analog_offline.c` | Host PC | Offline decoder for `host16`/`host8`/`ap8` captures → PPM (companion to the RAW route and `s2_usb3_ctl`). |
 | `analog_matrix.sh` | Host PC | Live route × antenna matrix runner: writes `analog.cmd`, reads `analog.status`, and emits a CSV for N3/G3. |
 | `analog_ctl.sh` | Host PC | One-line toggle helper: `route`, `antenna`, `scan`, `mode`, `status`, `matrix`. |
 | `s2_usb3_ctl.c` | E3T Linux (ARM64) | Static `usbfs` CLI (`ping`, `tune`, `bw`, `scan`, `iq <outfile> [len] [cfg] [ant] [sfc]`, `stream`, `streamraw`, `demods8`, `ant`, `restore`, `bench`, `r32`, `w32`). |
@@ -31,65 +30,37 @@ See [`../findings/sdr/sparrow2-architecture.md`](../findings/sdr/sparrow2-archit
 
 ---
 
-## Analog routes & antenna toggles
+## Live path & runtime commands
 
-Every live path is selectable at runtime. The same choices are exposed by the
-daemon CLI, `analog.cmd`, `analog.status`, the analog-menu rows, and the
-launcher environment.
+v10 has a single live path. The Sparrow2 hook (G3: the 624 MHz CP core at 15.36 MSPS; N3: the AP at 10.24 MSPS) turns each antenna chain's I/Q into int8 FM baseband. That baseband streams over USB 3.0 in 24 KiB transfers into the daemon's ring. `cvbs/` decodes it in 4 strips per field, and `sdr-view` presents each finished field on the OLED. The v9 `host16`/`host8`/`ap8`/`raw` routes and their decoder entry points are gone.
 
-| Toggle | Values | Effect |
+Runtime commands are lines appended to `/data/local/tmp/odji/analog.cmd`; the menu writes the same ones.
+
+| Command | Values | Effect |
 |---|---|---|
-| `--route` / `set-route` | `host16`, `host16raw`, `host8`, `ap8`, `raw` | where the FM discriminator runs |
-| `--ant` / `set-antenna` | `auto`, `ant2`, `ant3`, `rx0`, `rx1`, `mimo`, `div`, `mimo01`, `combine` | which RXDFE chain(s) feed the dump engine |
-| `--target` | `n3`, `g3` | 2-chain (N3) or 4-chain (G3) AUTO scan |
-| `ant-scan` | action | probe the chains and update the AUTO choice |
+| `set-mode analog band B ch N freq MHz` / `set-mode digital` | | enter analog on a channel / return to stock O4 |
+| `set-antenna` | `auto`, `ant2`, `ant3`, `rx0`, `rx1`, `dual` | antenna chain(s); `dual` = coherent ANT2+ANT3 combining |
+| `set-vmode` | `quality`, `fast` | colour at 15.36 / 10.24 MSPS, or B/W at 7.68 MSPS |
+| `set-standard` | `0` auto, `1` NTSC, `2` PAL | force the standard |
+| `set-deinterlace` | `bob`, `ela`, `weave`, `adaptive` | deinterlacer |
+| `set-sat` | `0..200` (% of the standard level, default 60) | colour saturation |
+| `set-fp16` | `0`, `1` | half-precision decode on CPUs that have it (A/B testing) |
+| `set-gapfill` | `0`, `1` | fill the radio's 6 ms RX pauses |
+| `bbdump` | `1..64` (MiB) | record raw FM baseband to `bbdump.bin` for offline replay |
 
-| Route | Path | Host test |
-|---|---|---|
-| **HOST16** | raw int16 I/Q snapshot → E3T `fm_cvbs_process_i16` | `25.02 dB` PSNR |
-| **HOST16RAW** | continuous zero-copy int16 I/Q (`CMD_IQ_STREAM_RAW`) → E3T | same demod, no DMA freeze |
-| **HOST8** | int8 I/Q (`CMD_IQ_STREAM_I8`, decim=2) → E3T `fm_cvbs_process_i8` | `23.83 dB` PSNR |
-| **AP8** | on-AP FM-S8 phase (`CMD_IQ_DEMOD_S8`) → E3T `fm_cvbs_process_phase_i8` | `24.94 dB` PSNR, 4 KiB split-block identical |
-| **RAW** | capture int16 I/Q to `/data/local/tmp/odji/capture_<MHz>MHz.iq` | decode offline with `analog_offline host16` |
+The daemon's `[perf]` line in `sdr-daemon.log` reports, once per 64 fields:
+- `fps`
+- `dec_us`: decode time per field
+- `arr2buf_us`: last sample of a field → frame ready
+- `q_us`: video waiting for the decoder
+- `conc%`, `holes`, `ovr`: concealment, radio gaps, overruns
+- `fp16`
 
-AP8 is the lowest-USB route but is CPU/AXI-bandwidth sensitive on the AP: if the
-DMA ring laps, the discriminator restarts and the E3T re-locks. Use `host16`
-as the safe default and `ap8` when you want to offload the E3T or test the
-on-die path. AP8 `signal_db` is derived from phase activity, not a calibrated
-RF power measurement; use `ant`/`scan` for RF RMS. Repeated AP8 runs can leave
-the volatile hook endpoint unresponsive; re-run `s2_ap_bringup.py` if a fresh
-daemon reports `ping failed` after AP8.
+`sdr-view.log` adds `[lat] buf2flip_us` (frame ready → OLED flip).
 
-### Choosing a route
+### Route × antenna matrix (v9 scripts)
 
-| Situation | Route | Antenna |
-|---|---|---|
-| Default, best picture quality | `host16` | `auto` |
-| Continuous raw I/Q, no DMA freeze | `host16raw` | `auto` |
-| Weak/fading VTX, two good chains | `host16` | `div` |
-| Two phase-coherent chains, +SNR | `host16`/`host16raw` | `combine` |
-| Lowest E3T CPU / lowest USB | `ap8` | `div` |
-| Lowest USB with E3T discriminator | `host8` | `div` |
-| Record now, decode later | `raw` | fixed or `mimo` |
-| 2×2 capture for analysis | `raw` | `mimo` |
-| G3 RX0+1 pair for analysis | `raw` | `mimo01` |
-| G3 extra chains (`RXDFE0/1`) | any | `rx0`/`rx1` |
-| Cross-polarized VTX | fix the VTX antenna first | — |
-
-### Live verification checklist
-
-1. Bring up the hook: `./sdr/s2_ap_bringup.py` (or the full `./sdr/odji_analog_start.sh`).
-2. Probe the chains: `adb shell '/data/local/tmp/s2_usb3_ctl ant 0a3b g3'` → prints per-chain RMS and `BEST mask`.
-3. Capture the on-die route: `adb shell '/data/local/tmp/s2_usb3_ctl demods8 0x1e0000 0x04 0 /data/local/tmp/odji/phase.s8'`.
-4. Pull and decode: `adb pull /data/local/tmp/odji/phase.s8` then
-   `./sdr/analog_offline ap8 phase.s8 out.ppm`.
-5. Toggle the daemon: `ODJI_ROUTE=ap8 ODJI_ANT=div ./sdr/odji_analog_start.sh`
-   (or live: `./sdr/analog_ctl.sh route ap8; ./sdr/analog_ctl.sh antenna div`)
-   and check `analog.status` for `route=`, `ant_mode=`, `ant_mask=`, `ant_rms=`.
-6. Compare routes on the same VTX (`host16`, `host8`, `ap8`) and record
-   `hsync`, `vsync` and `cvbs` for each.
-
-### Route × antenna matrix
+`analog_matrix.sh` and `analog_ctl.sh` predate v10. They still send `set-route`, which the v10 daemon ignores; their antenna toggles still work.
 
 `analog_matrix.sh` automates the live comparison. It assumes the daemon is
 already running and writes one CSV row per route/antenna pair:
@@ -145,28 +116,27 @@ handle multipath and fading.
 Host verification is part of `./build.sh`:
 
 ```
+cvbs: ALL PASS
 analog_routes host test: ALL PASS
-FM-S8 phase LUT: max error 1.070 codes
-TEST1 15.36M 25dB ... psnr=25.02dB
-TEST4 15.36M AP8 LUT PHASE ... psnr=24.94dB
-TEST5  7.68M HOST8 INT8 I/Q ... psnr=23.83dB
-TEST6 AP8 SPLIT 4K BLOCKS ... same_fb=1
-analog_offline ap8/host16 smoke: OK
+FM-S8 phase LUT: max error 1.070 codes (got -68, ref -69)
+FM-S8 AP host test: ALL PASS
+1920x1080 canvas: 640-column NTSC/PAL, aspect, bounds, parity and staged updates PASS
+SDR GUI gain contract: PASS
 ```
 
-Offline decode of any capture:
+Offline decode of a recorded baseband capture (`bbdump`, stored in `sdr/cvbs/captures/*.bbd`, gitignored):
 
 ```sh
-./sdr/analog_offline host16 capture_5805MHz.iq out.ppm
-./sdr/analog_offline host8  capture.iq8 out.ppm 7680000
-./sdr/analog_offline ap8    capture.s8  out.ppm 15360000
+cd sdr/cvbs
+cc -O3 -o cvbs_replay cvbs_replay.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c -lm
+mkdir -p out && ./cvbs_replay captures/r5_pan_1.bbd out -D   # -H: fp16 render (AArch64 with FP16 only)
 ```
 
 ---
 
 ## Build
 
-Requires `arm-none-eabi-gcc` (for Cortex-M7 hooks), `clang` (with `--target=aarch64-linux-gnu` for static E3T binaries), and optionally `gcc` (to run the offline `fm_cvbs_demod` host test):
+Requires `arm-none-eabi-gcc` (for Cortex-M7 hooks), `clang` (with `--target=aarch64-linux-gnu` for static E3T binaries), and a host C compiler (to run the `cvbs` and other host tests):
 
 ```sh
 ./sdr/build.sh

@@ -11,6 +11,7 @@ Region knobs are in 270x480 (portrait, downscaled) pixels and fit the 2026-12-11
 them if the phone is held differently (--lens x0,x1,y0,y1  --pc-rows N).
 """
 import argparse, json, os, subprocess, sys
+from fractions import Fraction
 import numpy as np
 
 W, H = 270, 480
@@ -22,10 +23,19 @@ def decode(path):
     pts = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pts_time',
                           '-of', 'csv=p=0', path], capture_output=True, text=True, check=True).stdout
     t = np.array([float(l.strip(',')) for l in pts.split()])
+    # slow-motion clips play back slower than they were shot (Samsung: com.android.capture.fps=240 in a 30 fps
+    # stream): scale the timestamps back to real time
+    tags = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format_tags=com.android.capture.fps:stream=r_frame_rate',
+                           '-select_streams', 'v:0', '-of', 'default=nw=1:nk=1', path], capture_output=True, text=True).stdout.split()
+    play = float(Fraction(next((x for x in tags if '/' in x), '0')))   # r_frame_rate, e.g. "30/1"
+    cap = next((float(x) for x in tags if '/' not in x), 0.0)
+    if cap > play > 0:
+        print(f"slow motion: shot at {cap:.0f} fps, plays at {play:.0f} fps -> timestamps x{play / cap:.4f}", file=sys.stderr)
+        t = t * (play / cap)
     return v, t[:len(v)]
 
 def norm(s, w=40):
-    # rolling 3/97 percentile over +-w frames (~0.33 s, several switches): camera auto-exposure drifts a lot
+    # rolling 3/97 percentile over +-w frames (~0.33 s at 120 fps, several switches): camera auto-exposure drifts a lot
     from numpy.lib.stride_tricks import sliding_window_view as sw
     win = sw(np.pad(s, w, mode='edge'), 2 * w + 1)
     lo, hi = np.percentile(win, 3, axis=1), np.percentile(win, 97, axis=1)
@@ -57,9 +67,10 @@ def crossing(s, t, tc, new, f, reach=15):
     a, b = y[k - 1], y[k]
     return t[k - 1] + ((f - a) / (b - a) if b != a else 0) * (t[k] - t[k - 1])
 
-def measure(path, mode, lens_box, pc_rows):
+def measure(path, mode, lens_box, pc_rows, pc_box=None):
     v, t = decode(os.path.expanduser(path))
-    top = v[:, :pc_rows].astype(np.float32)
+    if pc_box: px0, px1, py0, py1 = pc_box; top = v[:, py0:py1, px0:px1].astype(np.float32)
+    else: top = v[:, :pc_rows].astype(np.float32)
     pc = (top[..., 1] - (top[..., 0] + top[..., 2]) / 2).mean((1, 2))          # green(+) vs magenta(-)
     x0, x1, y0, y1 = lens_box
     roi = v[:, y0:y1, x0:x1].astype(np.float32).mean(3).reshape(len(v), -1)
@@ -69,8 +80,11 @@ def measure(path, mode, lens_box, pc_rows):
         X = roi.astype(np.float64); X -= X.mean(0)
         with np.errstate(all="ignore"):  # macOS Accelerate matmul raises spurious FP warnings
             lens = X @ np.linalg.svd(X, full_matrices=False)[2][0]
-    pce, ls = edges(norm(pc), t), norm(lens)
+    w = int(round(0.33 / np.median(np.diff(t))))                              # +-0.33 s at any frame rate
+    pce, ls = edges(norm(pc, w), t), norm(lens, w)
     le = edges(ls, t)
+    print(f"{mode:4} cross-correlation: lag {'%.0f ms, corr %+.2f' % xcorr_lag(pce, ls, t, mode)}"
+          f" (PC toggles every {np.median(np.diff([e for e, _ in pce])) * 1e3:.0f} ms)", file=sys.stderr)
     if mode == 'full':
         return pair(pce, le, ls, t, False), len(pce), None
     # bars: which lens pattern is which PC state is unknown (PCA sign is arbitrary): try both, keep the
@@ -78,6 +92,22 @@ def measure(path, mode, lens_box, pc_rows):
     a, b = pair(pce, le, ls, t, False), pair(pce, le, ls, t, True)
     ma, mb = (stats(r['mid'] for r in x)['med'] for x in (a, b))
     return (a, len(pce), mb) if ma < mb else (b, len(pce), ma)
+
+def xcorr_lag(pce, ls, t, mode):
+    """Lag (ms) at which the eyepiece best matches the PC state, and that correlation. Robust when the
+    PC toggles faster than the latency (pairing each edge with the next lens edge then picks the wrong
+    switch); the random toggle intervals make the peak unique. Bars: the lens sign is unknown, so the
+    best |corr| below one toggle period wins (the other sign sits one period later)."""
+    st = np.zeros_like(t)
+    for te, s in pce: st[t >= te] = s
+    ok = (t > pce[0][0] + 0.01) & (t < t[-1] - 0.3)
+    a = st[ok] - st[ok].mean()
+    lags = np.arange(0.0, 0.3, 0.001)
+    r = np.array([np.dot(a, y - y.mean()) / np.sqrt(np.dot(a, a) * np.dot(y - y.mean(), y - y.mean()))
+                  for y in (np.interp(t[ok] + L, t, ls) for L in lags)])
+    period = np.median(np.diff([e for e, _ in pce]))
+    i = int(r.argmax()) if mode == 'full' else int(np.abs(r[:int(period * 1e3)]).argmax())
+    return lags[i] * 1e3, float(r[i])
 
 def pair(pce, le, ls, t, flip):
     rows = []
@@ -142,8 +172,8 @@ table{{border-collapse:collapse;margin-top:6px;font-variant-numeric:tabular-nums
 th{{color:var(--mut);font-weight:500}} .sw{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}}
 </style></head><body><h1>PC screen switch → goggle display latency</h1>
 <p class="note">Each mark is one switch on the PC: the dot is when the eyepiece is 50% of the way to the new image, the bar runs from
-the first visible change (20%) to settled (80%). Dashed lines are the 50% medians. Timing comes from the phone's 120 fps frame
-timestamps (8.3 ms per frame, interpolated between frames). The PC reference is the coloured header border at the top of the screen;
+the first visible change (20%) to settled (80%). Dashed lines are the 50% medians. Timing comes from the phone's frame
+timestamps (slow-motion clips scaled back to real time; interpolated between frames). The PC reference is the coloured header border at the top of the screen;
 the rest of the PC screen can lag it by up to one PC refresh, and the phone's rolling shutter adds a few ms of skew between the
 screen and the eyepiece. The phone clips the white eyepiece (it reads 253/255), so a fade to white crosses the thresholds early and a fade to black late: the true 50% figure lies between the two colours. Lower the phone's exposure to remove that bias.</p>{"".join(out)}</body></html>'''
 
@@ -153,12 +183,13 @@ if __name__ == '__main__':
     ap.add_argument('clips', nargs='+', help='mode:path, mode = full or bars')
     ap.add_argument('--lens', default=None, help='x0,x1,y0,y1 in 270x480 px')
     ap.add_argument('--pc-rows', type=int, default=110)
+    ap.add_argument('--pc-box', default=None, help='x0,x1,y0,y1 in 270x480 px: the header border, instead of --pc-rows')
     a = ap.parse_args()
     clips = []
     for spec in a.clips:
         mode, path = spec.split(':', 1)
         box = tuple(map(int, a.lens.split(','))) if a.lens else ((0, 130, 220, 370) if mode == 'full' else (72, 120, 261, 309))
-        rows, npc, alt = measure(path, mode, box, a.pc_rows)
+        rows, npc, alt = measure(path, mode, box, a.pc_rows, tuple(map(int, a.pc_box.split(','))) if a.pc_box else None)
         names = ('BLACK', 'WHITE') if mode == 'full' else ('bars B', 'bars A')
         clips.append(dict(rows=rows, npc=npc, alt=alt, names=names, file=os.path.basename(path),
                           title='Full-screen white/black switch' if mode == 'full' else 'Black/white bars swap'))

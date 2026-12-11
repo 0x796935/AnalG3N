@@ -15,7 +15,7 @@
 | Glass-to-glass (240 fps phone test) | ~70 ms (v9.2) | **~52 ms** |
 
 <p align="center">
-  <video src="docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
+  <video src="https://codeberg.org/yi5/AnalG3N/raw/branch/main/docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
   <a href="docs/media/latency-240fps-slowmo.mp4"><strong>▶ 240 fps slow-motion latency test (full clip, 88 s at 8x slow, muted)</strong></a><br>
   <em>Uncut 240 fps clip: a counter runs from each PC screen flip until the goggle eyepiece follows (11-14 frames, 46-58 ms, over 18 flips).</em>
 </p>

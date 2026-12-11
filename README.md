@@ -84,7 +84,7 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
 | **Glass-to-glass** (PC screen → goggle eyepiece) | ~70 ms (v9.2) | **~52 ms** (45-60 ms, 18 switches) |
 
 <p align="center">
-  <video src="docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
+  <video src="https://codeberg.org/yi5/AnalG3N/raw/branch/main/docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
   <a href="docs/media/latency-240fps-slowmo.mp4"><strong>▶ 240 fps slow-motion latency test (full clip, 88 s at 8x slow, muted)</strong></a><br>
   <em>Uncut 240 fps phone recording (1 frame = 4.17 ms). Each time the PC screen flips between white and black, a counter starts (yellow) and stops when the goggle eyepiece shows the new colour (green). The result stays on screen until the next flip. Across all 18 flips it takes 11-14 frames, 46-58 ms, with a median of about 50 ms. Step through the frames to count them yourself. Measured with <code>tools/latency_flash.html</code> and <code>tools/video_latency.py</code>, which cross-correlates the PC screen against the eyepiece brightness and scales slow-motion clips back to real time.</em>
 </p>

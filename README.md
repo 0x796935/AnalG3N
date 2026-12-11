@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/media/hero-banner.jpg" alt="AnalG3N: Native 5.8 GHz Dual-Antenna Analog FPV, Cascade UI, SD DVR &amp; USB-C Mirror for DJI Goggles 3 &amp; N3" width="100%">
+<img src="docs/media/banner-v10.png" alt="AnalG3N v10: analog 5.8 GHz FPV on DJI Goggles 3, about 52 ms glass-to-glass, 8 ms decode per field" width="100%">
 
 <br><br>
 
@@ -301,7 +301,7 @@ Instead of queuing whole fields in a blocking FIFO, **AnalG3N** demodulates dual
 | [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI / QoL / Display mods |
 | [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (1080p USB Screen Mirror & OBS Preview), latency test (`latency_flash.html` + `video_latency.py`), DUML, ADB root, and 9-gate `safe-restore` |
 | [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR DMA layouts, bootchain/SELinux, display compositor, and firmware matrices |
-| [`docs/media/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/docs/media) | Hero banner, live Goggles 3 captures, Cascade UI renders, SVG diagrams, icons, and muted bench showcase MP4 |
+| [`docs/media/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/docs/media) | v10 banner, live Goggles 3 captures, Cascade UI renders, SVG diagrams, icons, and muted bench showcase MP4 |
 
 Rebuild every open-source binary in `installer/payload/` from source and run the host test suites + payload verification (requires `arm-none-eabi-gcc` + Android NDK or Docker):
 

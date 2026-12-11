@@ -120,7 +120,8 @@ typedef struct {
     int freq_mhz;        /* 4900..6000 */
     int fine_tune;       /* 99 = AUTO, else -3..3 */
     int standard;        /* 0 AUTO, 1 NTSC, 2 PAL */
-    int video_mode;      /* 0 QUALITY, 1 FAST B/W, 2 RAW CLR */
+    int video_mode;      /* 0 COLOR, 1 B/W LONG RANGE (v9 RAW CLR = 2 migrates to 0) */
+    int color_sat;       /* colour saturation, % of the standard level (daemon set-sat), default 60 */
     int deinterlace;     /* 0 BOB, 1 ELA, 2 WEAVE, 3 ADAPTIVE */
     int scan_bands;      /* 0 ALL 88, 1 COMMON 48 */
     int aspect;          /* 0 4:3, 1 16:9, 2 ZOOM */
@@ -171,6 +172,8 @@ typedef struct {
     char scan_mask[32]; /* hex, 88 bits: 11 bands x 8 channels */
     char version[16];   /* s2_sdr_daemon build (version=), empty from older daemons */
     int  tuned_band, tuned_ch; /* channel the daemon streams (ch 1-based, 0 = unknown) */
+    int  has_perf, fps, dec_us, conc_pct, fp16, dual_fallback;   /* v10 decoder numbers (has_perf: present) */
+    char ant_active[16];       /* antenna chain actually streaming (DUAL can fall back to one) */
     unsigned long log_files;
     uint64_t      log_bytes;
     int           log_scanned;
@@ -761,7 +764,8 @@ void am_settings_defaults(am_settings_t *s)
     s->freq_mhz = AM_BAND_FREQ[4][0];
     s->fine_tune = 99;         /* AUTO */
     s->standard = 0;           /* AUTO */
-    s->video_mode = 0;         /* QUALITY */
+    s->video_mode = 0;         /* COLOR */
+    s->color_sat = 60;
     s->deinterlace = 0;        /* BOB (FAST) */
     s->scan_bands = 1;         /* COMMON 48 */
     s->aspect = 0;             /* 4:3 */
@@ -857,9 +861,9 @@ void am_settings_parse(const char *text, am_settings_t *s)
     }
     if (am_get_str(text, "video_mode", v, sizeof v) == 0) {
         if (!strcmp(v, "fast") || !strcmp(v, "bw")) s->video_mode = 1;
-        else if (!strcmp(v, "raw")) s->video_mode = 2;
+        else if (!strcmp(v, "raw")) s->video_mode = 0;
         else if (!strcmp(v, "quality")) s->video_mode = 0;
-        else s->video_mode = atoi(v);
+        else s->video_mode = atoi(v) == 1 ? 1 : 0;
     }
     if (am_get_str(text, "deinterlace", v, sizeof v) == 0) {
         if (!strcmp(v, "bob")) s->deinterlace = 0;
@@ -871,6 +875,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     am_get_int(text, "scan_bands", &s->scan_bands);
     am_get_int(text, "aspect", &s->aspect);
     am_get_int(text, "scale_mode", &s->scale_native);
+    am_get_int(text, "color_sat", &s->color_sat);
     am_get_int(text, "antenna", &s->antenna);
     am_get_int(text, "gain", &s->gain);
     am_get_int(text, "startup", &s->startup);
@@ -931,7 +936,8 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->freq_mhz = am_clampi(s->freq_mhz, 4900, 6000);
     s->fine_tune = (s->fine_tune == 99) ? 99 : am_clampi(s->fine_tune, -3, 3);
     s->standard = am_clampi(s->standard, 0, 2);
-    s->video_mode = am_clampi(s->video_mode, 0, 2);
+    s->video_mode = am_clampi(s->video_mode, 0, 1);
+    s->color_sat = am_clampi(s->color_sat, 0, 200);
     s->deinterlace = am_clampi(s->deinterlace, 0, 3);
     s->scan_bands = am_clampi(s->scan_bands, 0, 1);
     s->aspect = am_clampi(s->aspect, 0, 2);
@@ -965,7 +971,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
     else snprintf(fine, sizeof fine, "%d", s->fine_tune);
     return snprintf(out, n,
         "mode=%d\nband=%s\nchannel=%d\nfreq_mhz=%d\nfine_tune=%s\n"
-        "standard=%d\nvideo_mode=%d\ndeinterlace=%d\nscan_bands=%d\naspect=%d\nscale_mode=%d\nantenna=%d\n"
+        "standard=%d\nvideo_mode=%d\ncolor_sat=%d\ndeinterlace=%d\nscan_bands=%d\naspect=%d\nscale_mode=%d\nantenna=%d\n"
         "gain=%d\nstartup=%d\nmenu_side=%d\ntheme=%s\ntheme_idx=%d\n"
         "night_stock_ui=%d\nbrightness=%d\nhome_bg=%s\nidle_bg=%s\nbg_rev=%d\n"
         "dji_menu_beeps=%d\ndji_warnings=%d\nodji_menu_beeps=%d\n"
@@ -975,7 +981,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "dvr_log=%d\ndvr_quality=%d\ndebug=%d\ncontrast=%d\nsaturation=%d\n"
         "mirror=%d\nflip=%d\npreset_slot=%d\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
-        s->standard, s->video_mode, s->deinterlace, s->scan_bands, s->aspect, s->scale_native, s->antenna,
+        s->standard, s->video_mode, s->color_sat, s->deinterlace, s->scan_bands, s->aspect, s->scale_native, s->antenna,
         s->gain, s->startup, s->menu_side, s->theme, s->theme_idx,
         s->night_stock_ui, s->brightness, s->home_bg, s->idle_bg, s->bg_rev,
         s->dji_menu_beeps, s->dji_warnings, s->odji_menu_beeps,
@@ -1004,6 +1010,12 @@ void am_status_parse(const char *text, am_status_t *st)
     if (am_get_int(text, "link", &n.link) == 0) any = 1;
     if (am_get_int(text, "armed", &n.armed) == 0) any = 1;
     if (am_get_int(text, "signal_db", &n.signal_db) == 0) any = 1;
+    n.has_perf = am_get_int(text, "dec_us", &n.dec_us) == 0;
+    am_get_int(text, "fps", &n.fps);
+    am_get_int(text, "conc_pct", &n.conc_pct);
+    am_get_int(text, "fp16", &n.fp16);
+    am_get_int(text, "dual_fallback", &n.dual_fallback);
+    am_get_str(text, "ant_active", n.ant_active, sizeof n.ant_active);
     if (am_get_int(text, "temp_c", &n.temp_c) == 0) any = 1;
     if (am_get_int(text, "frames", &n.frames) == 0) any = 1;
     if (am_get_int(text, "uptime_s", &n.uptime_s) == 0) any = 1;
@@ -1036,7 +1048,7 @@ static int am_scan_found(const am_status_t *st, int band, int ch)
 
 enum {
     /* Analog FPV */
-    R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT,
+    R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_SAT, R_DEINTERLACE, R_ASPECT,
     R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, R_SCALE,
     /* Analog HUD Customization */
     R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR,
@@ -1045,9 +1057,9 @@ enum {
     /* Display & UI */
     R_THEME, R_NIGHT_STOCK, R_MENU_SIDE, R_HOME_BG, R_IDLE_BG, R_BRIGHT,
     /* Warnings & QoL */
-    R_HIDE_CAL, R_CAL_CRIT_INFO, R_CAL_STAT_INFO, R_STARTUP,
+    R_HIDE_CAL, R_STARTUP,
     /* System & Logs */
-    R_CLEAN_LOGS, R_RESCAN_LOGS, R_STATS, R_DIAG, R_SD_SAFE_INFO, R_ABOUT
+    R_CLEAN_LOGS, R_STATS, R_DIAG, R_SD_SAFE_INFO, R_ABOUT
 };
 
 /* Row kinds:
@@ -1078,13 +1090,13 @@ static const char *const AM_CAT_NAMES[AM_CAT_COUNT] = {
 };
 
 static const int AM_CAT_ROWS[AM_CAT_COUNT][20] = {
-    { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_DEINTERLACE, R_ASPECT, R_SCALE, R_ANTENNA,
+    { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_SAT, R_DEINTERLACE, R_ASPECT, R_SCALE, R_ANTENNA,
       R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
     { R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR, -1 },
     { R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET, -1 },
     { R_THEME, R_NIGHT_STOCK, R_MENU_SIDE, R_HOME_BG, R_IDLE_BG, R_BRIGHT, -1 },
-    { R_HIDE_CAL, R_CAL_CRIT_INFO, R_CAL_STAT_INFO, R_STARTUP, -1 },
-    { R_CLEAN_LOGS, R_RESCAN_LOGS, R_STATS, R_DIAG, R_SD_SAFE_INFO, R_ABOUT, -1 }
+    { R_HIDE_CAL, R_STARTUP, -1 },
+    { R_CLEAN_LOGS, R_STATS, R_DIAG, R_SD_SAFE_INFO, R_ABOUT, -1 }
 };
 
 static const char *const AM_HUD_FONT_SHORT[G3H_FONT_COUNT] = {
@@ -1124,6 +1136,7 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
     case R_BAND:          return (am_row_meta_t){ "BAND", AM_RK_CHOICE, 0 };
     case R_CHANNEL:       return (am_row_meta_t){ "CHANNEL", AM_RK_CHOICE, 0 };
     case R_VIDEO_MODE:    return (am_row_meta_t){ "VIDEO MODE", AM_RK_CHOICE, 0 };
+    case R_SAT:           return (am_row_meta_t){ "COLOR SATURATION", AM_RK_CHOICE, 0 };
     case R_DEINTERLACE:   return (am_row_meta_t){ "DEINTERLACE", AM_RK_CHOICE, 0 };
     case R_ASPECT:        return (am_row_meta_t){ "ASPECT RATIO", AM_RK_CHOICE, 0 };
     case R_SCALE:         return (am_row_meta_t){ "SCALE", AM_RK_CHOICE, 0 };
@@ -1156,14 +1169,11 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
     case R_BRIGHT:        return (am_row_meta_t){ "GLASS OPACITY", AM_RK_CHOICE, 0 };
 
     case R_HIDE_CAL:      return (am_row_meta_t){ "O4 CAM CAL BANNER", AM_RK_CHOICE, 0 };
-    case R_CAL_CRIT_INFO: return (am_row_meta_t){ "CRITICAL WARNINGS", AM_RK_INFO, 0 };
-    case R_CAL_STAT_INFO: return (am_row_meta_t){ "STATUS PAGE NOTICE", AM_RK_INFO, 0 };
     case R_STARTUP:       return (am_row_meta_t){ "STARTUP MODE", AM_RK_TOGGLE, 0 };
 
     case R_CLEAN_LOGS:    return (am_row_meta_t){ "CLEAN INTERNAL LOGS", AM_RK_ACTION, 0 };
-    case R_RESCAN_LOGS:   return (am_row_meta_t){ "RESCAN LOG SIZE", AM_RK_ACTION, 0 };
     case R_STATS:         return (am_row_meta_t){ "LIVE STATS", AM_RK_ACTION, 0 };
-    case R_DIAG:          return (am_row_meta_t){ "DIAGNOSTIC CAPTURE", AM_RK_ACTION, 0 };
+    case R_DIAG:          return (am_row_meta_t){ "RECORD SIGNAL", AM_RK_ACTION, 0 };
     case R_SD_SAFE_INFO:  return (am_row_meta_t){ "SD CARD FOOTAGE", AM_RK_INFO, 0 };
     case R_ABOUT:         return (am_row_meta_t){ "VERSION", AM_RK_INFO, 0 };
     }
@@ -1241,7 +1251,7 @@ static int am_row_toggle_state(int id, const am_settings_t *s)
 static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
                          const am_ui_t *ui, char *buf, size_t n)
 {
-    static const char *const vmode[3] = { "QUALITY CLR", "FAST B/W", "RAW CLR" };
+    static const char *const vmode[2] = { "COLOR", "B/W LONG RANGE" };
     static const char *const deint[4] = { "BOB (FAST)", "ELA (SHARP)", "WEAVE", "ADAPTIVE" };
     static const char *const asp[3]   = { "4:3", "16:9", "ZOOM" };
     static const char *const ant[6]   = {
@@ -1254,12 +1264,15 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_DVR_REC:       snprintf(buf, n, "%s", (st && st->recording) ? "STOP REC" : "RECORD"); return;
     case R_BAND:          snprintf(buf, n, "%s (%s)", AM_BANDS[s->band], AM_BAND_FULL[s->band]); return;
     case R_CHANNEL:       snprintf(buf, n, "CH %d (%dM)", s->channel + 1, s->freq_mhz); return;
-    case R_VIDEO_MODE:    snprintf(buf, n, "%s", vmode[am_clampi(s->video_mode, 0, 2)]); return;
+    case R_VIDEO_MODE:    snprintf(buf, n, "%s", vmode[am_clampi(s->video_mode, 0, 1)]); return;
+    case R_SAT:           snprintf(buf, n, "%d%%", s->color_sat); return;
     case R_DEINTERLACE:   snprintf(buf, n, "%s", deint[am_clampi(s->deinterlace, 0, 3)]); return;
     case R_ASPECT:        snprintf(buf, n, "%s", asp[am_clampi(s->aspect, 0, 2)]); return;
     case R_SCALE:         snprintf(buf, n, "%s", s->scale_native ? "NATIVE 2X" : "FULL 1080"); return;
     case R_ANTENNA:
         if (s->antenna == 0 && !g_has_oled_100hz) snprintf(buf, n, "AUTO 2CH");
+        else if (s->antenna == 5 && s->mode && st && st->dual_fallback && st->ant_active[0])
+            snprintf(buf, n, "DUAL > %s", st->ant_active);   /* DUAL came up slow: daemon fell back to one chain */
         else snprintf(buf, n, "%s", ant[am_clampi(s->antenna, 0, 5)]);
         return;
     case R_HUD_SIDE:
@@ -1312,8 +1325,6 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_BRIGHT:        snprintf(buf, n, "%+d", s->brightness); return;
 
     case R_HIDE_CAL:      snprintf(buf, n, "%s", AM_CAL_MODE_NAMES[am_clampi(s->hide_cam_cal, 0, 2)]); return;
-    case R_CAL_CRIT_INFO: snprintf(buf, n, "ALWAYS ON"); return;
-    case R_CAL_STAT_INFO: snprintf(buf, n, "PRESERVED"); return;
     case R_STARTUP:       snprintf(buf, n, "%s", s->startup ? "REMEMBER" : "DIGITAL"); return;
 
     case R_CLEAN_LOGS:
@@ -1325,9 +1336,8 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
             snprintf(buf, n, "FREE %s", sz);
         }
         return;
-    case R_RESCAN_LOGS:   snprintf(buf, n, "SCAN"); return;
     case R_STATS:         snprintf(buf, n, "SHOW"); return;
-    case R_DIAG:          snprintf(buf, n, "CAPTURE"); return;
+    case R_DIAG:          snprintf(buf, n, "SAVE 16 MB"); return;
     case R_SD_SAFE_INFO:  snprintf(buf, n, "NEVER TOUCHED"); return;
     case R_ABOUT:
         /* Flag a partial deploy: the SDR daemon reports its own build in analog.status. */
@@ -1368,12 +1378,15 @@ static int am_ant_val_to_pick(int val)
     return 0;
 }
 
+static const int AM_SAT_OPTS[8] = { 30, 40, 50, 60, 70, 80, 100, 120 };
+
 static int am_pick_count(int row_id, int theme_count)
 {
     switch (row_id) {
     case R_BAND:       return 11;
     case R_CHANNEL:    return 8;
-    case R_VIDEO_MODE:  return 3;
+    case R_VIDEO_MODE:  return 2;
+    case R_SAT:         return 8;
     case R_DEINTERLACE: return 4;
     case R_ASPECT:      return 3;
     case R_SCALE:      return 2;
@@ -1402,7 +1415,11 @@ static int am_pick_current(int row_id, const am_settings_t *s)
     switch (row_id) {
     case R_BAND:       return am_clampi(s->band, 0, 10);
     case R_CHANNEL:    return am_clampi(s->channel, 0, 7);
-    case R_VIDEO_MODE:  return am_clampi(s->video_mode, 0, 2);
+    case R_VIDEO_MODE:  return am_clampi(s->video_mode, 0, 1);
+    case R_SAT:
+        for (int i = 0; i < 8; i++)
+            if (AM_SAT_OPTS[i] >= s->color_sat) return i;
+        return 7;
     case R_DEINTERLACE: return am_clampi(s->deinterlace, 0, 3);
     case R_ASPECT:      return am_clampi(s->aspect, 0, 2);
     case R_SCALE:      return am_clampi(s->scale_native, 0, 1);
@@ -1452,8 +1469,13 @@ static void am_pick_label(int row_id, int idx, const am_settings_t *s,
         return;
     }
     case R_VIDEO_MODE: {
-        static const char *const v[3] = { "QUALITY CLR (50/60F)", "FAST B/W (50/60F)", "RAW CLR (UNFILTERED)" };
-        snprintf(buf, n, "%s", v[am_clampi(idx, 0, 2)]);
+        static const char *const v[2] = { "COLOR", "B/W LONG RANGE (NARROWER BAND)" };
+        snprintf(buf, n, "%s", v[am_clampi(idx, 0, 1)]);
+        return;
+    }
+    case R_SAT: {
+        int pct = AM_SAT_OPTS[am_clampi(idx, 0, 7)];
+        snprintf(buf, n, "%d%%%s", pct, pct == 60 ? "  (DEFAULT)" : (pct == 100 ? "  (BROADCAST LEVEL)" : ""));
         return;
     }
     case R_DEINTERLACE: {
@@ -1750,25 +1772,42 @@ static void am_draw_stats_card(uint32_t *fb, int stride, const am_theme_t *t,
     const char *hint = "BACK RETURN";
     am_text(fb, stride, r.x + r.w - 24 - am_text_w(hint, 1), r.y + 26, hint, 1, t->quiet);
 
+    /* v10 decoder numbers come from analog.status (written about once a second while analog video runs) */
+    const int live = s->mode && st->link && st->has_perf;
     const char *labels[] = {
-        "RF MODE", "LINK", "SIGNAL", "SPARROW2 DIE",
-        "TEMP", "FRAMES", "UPTIME", "INTERNAL LOGS"
+        "RF MODE", "SIGNAL", "FRAME RATE", "DECODE TIME", "CONCEALED ROWS",
+        "ANTENNA IN USE", "TEMP", "UPTIME", "INTERNAL LOGS"
     };
     char buf[96];
     int ry = r.y + 84;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
         switch (i) {
         case 0: snprintf(buf, sizeof buf, "%s (%s%d %dM)", s->mode ? "ANALOG FPV" : "DJI O4 DIGITAL",
                          AM_BANDS[s->band], s->channel + 1, s->freq_mhz); break;
-        case 1: snprintf(buf, sizeof buf, "%s", st->link ? "LOCKED" : "STANDBY"); break;
-        case 2:
-            if (st->link) snprintf(buf, sizeof buf, "%d DBM", st->signal_db);
+        case 1:
+            if (st->link) snprintf(buf, sizeof buf, "LOCKED  %d DBM", st->signal_db);
             else snprintf(buf, sizeof buf, "NO LINK");
             break;
-        case 3: snprintf(buf, sizeof buf, "%s", st->die); break;
-        case 4: snprintf(buf, sizeof buf, "%d C", st->temp_c); break;
-        case 5: snprintf(buf, sizeof buf, "%d", st->frames); break;
-        case 6: snprintf(buf, sizeof buf, "%d S", st->uptime_s); break;
+        case 2:
+            if (live) snprintf(buf, sizeof buf, "%d FPS", st->fps);
+            else snprintf(buf, sizeof buf, "-");
+            break;
+        case 3:
+            if (live) snprintf(buf, sizeof buf, "%d.%d MS / FIELD%s", st->dec_us / 1000, (st->dec_us % 1000) / 100,
+                               st->fp16 ? "  (FP16)" : "");
+            else snprintf(buf, sizeof buf, "-");
+            break;
+        case 4:
+            if (live) snprintf(buf, sizeof buf, "%d %%", st->conc_pct);
+            else snprintf(buf, sizeof buf, "-");
+            break;
+        case 5:
+            if (live && st->ant_active[0])
+                snprintf(buf, sizeof buf, "%s%s", st->ant_active, st->dual_fallback ? "  (DUAL FALLBACK)" : "");
+            else snprintf(buf, sizeof buf, "-");
+            break;
+        case 6: snprintf(buf, sizeof buf, "%d C", st->temp_c); break;
+        case 7: snprintf(buf, sizeof buf, "%d S", st->uptime_s); break;
         default:
             if (st->log_scanned) am_fmt_bytes(st->log_bytes, buf, sizeof buf);
             else snprintf(buf, sizeof buf, "UNSCANNED");
@@ -1779,23 +1818,6 @@ static void am_draw_stats_card(uint32_t *fb, int stride, const am_theme_t *t,
         am_text(fb, stride, r.x + 42, ry + 6, labels[i], 2, t->quiet);
         am_text(fb, stride, r.x + r.w - 42 - am_text_w(buf, 2), ry + 6, buf, 2, t->data);
         ry += 48;
-    }
-
-    am_blend_rect(fb, stride, r.x + 24, ry + 14, r.w - 48, 1, t->line, 180);
-    am_text(fb, stride, r.x + 42, ry + 30, "PIPELINE STAGES", 2, t->quiet);
-    const char *stages[5] = { "RF", "DFE", "DEMOD", "DECODE", "DISPLAY" };
-    const char *state[5];
-    state[0] = st->link ? "RX" : "-";
-    state[1] = st->signal_db > -90 ? "OK" : "-";
-    state[2] = st->frames > 0 ? "OK" : "-";
-    state[3] = st->frames > 0 ? "OK" : "-";
-    state[4] = "OK";
-    for (int i = 0; i < 5; i++) {
-        int sx = r.x + 42 + i * 204;
-        am_round_blend_rect(fb, stride, sx, ry + 64, 184, 72, 8, t->line, 90);
-        am_text(fb, stride, sx + 18, ry + 78, stages[i], 2, t->data);
-        am_text(fb, stride, sx + 18, ry + 108, state[i], 2,
-                state[i][0] == '-' ? t->quiet : t->accent);
     }
 }
 
@@ -2294,10 +2316,18 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
         }
         return AM_RES_APPLY;
     case R_VIDEO_MODE:
-        s->video_mode = idx;
+        s->video_mode = am_clampi(idx, 0, 1);
         ui->dirty = 1; ui->backend_dirty = 1;
-        am_toast(ui, idx == 1 ? "FAST B/W" : (idx == 2 ? "RAW COLOR" : "QUALITY COLOR"));
+        am_toast(ui, s->video_mode ? "VIDEO: B/W LONG RANGE" : "VIDEO: COLOR");
         return AM_RES_APPLY;
+    case R_SAT: {
+        char msg[40];
+        s->color_sat = AM_SAT_OPTS[am_clampi(idx, 0, 7)];
+        ui->dirty = 1; ui->backend_dirty = 1;
+        snprintf(msg, sizeof msg, "COLOR SATURATION %d%%", s->color_sat);
+        am_toast(ui, msg);
+        return AM_RES_APPLY;
+    }
     case R_DEINTERLACE: {
         static const char *const dt[4] = {
             "DEINTERLACE: BOB",
@@ -2406,8 +2436,9 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
     case R_HIDE_CAL:
         s->hide_cam_cal = am_clampi(idx, 0, 2);
         ui->dirty = 1; ui->qol_dirty = 1;
-        am_toast(ui, s->hide_cam_cal == 1 ? "O4 CAM CAL: AUTO HIDE (15S)"
-                   : (s->hide_cam_cal == 2 ? "O4 CAM CAL: ALWAYS HIDDEN"
+        /* critical warnings and the status-page notice are never hidden: say so here */
+        am_toast(ui, s->hide_cam_cal == 1 ? "CAM CAL: AUTO HIDE 15S - CRITICAL WARNINGS STILL SHOW"
+                   : (s->hide_cam_cal == 2 ? "CAM CAL: HIDDEN - CRITICAL WARNINGS STILL SHOW"
                                            : "O4 CAM CAL: STOCK SHOW"));
         return AM_RES_APPLY;
     case R_THEME:
@@ -2678,15 +2709,16 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
             case R_CLEAN_LOGS:
                 am_toast(ui, "CLEANING INTERNAL LOGS...");
                 return AM_RES_CLEAN_LOGS;
-            case R_RESCAN_LOGS:
-                am_toast(ui, "SCANNING INTERNAL LOGS...");
-                return AM_RES_SCAN_LOGS;
             case R_STATS:
                 ui->stats = 1;
                 return AM_RES_NONE;
             case R_DIAG:
-                snprintf(ui->action, sizeof ui->action, "capture");
-                am_toast(ui, "DIAGNOSTIC CAPTURE QUEUED");
+                if (!s->mode) {                                         /* only analog streams baseband */
+                    am_toast(ui, "START ANALOG FPV FIRST");
+                    return AM_RES_NONE;
+                }
+                snprintf(ui->action, sizeof ui->action, "bbdump 16");   /* ~1 s of baseband for cvbs_replay */
+                am_toast(ui, "RECORDING 1 S OF SIGNAL > BBDUMP.BIN");
                 return AM_RES_APPLY;
             }
         }
@@ -3031,6 +3063,7 @@ static void am_apply_actions(void)
         am_append_cmd("set-mode digital");
     am_append_cmd("set-standard %d", g_set.standard);
     am_append_cmd("set-vmode %d", g_set.video_mode);
+    am_append_cmd("set-sat %d", g_set.color_sat);
     am_append_cmd("set-deinterlace %d", g_set.deinterlace);
     am_append_cmd("set-scale %d", g_set.scale_native ? 1 : 0);
     am_append_cmd("set-aspect %d", g_set.aspect);

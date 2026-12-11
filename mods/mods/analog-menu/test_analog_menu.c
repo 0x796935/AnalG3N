@@ -485,11 +485,8 @@ int main(int argc, char **argv)
     rc = am_input(&ui, &s, &st, 28, 1400, g_theme_count);
     CHECK(rc == AM_RES_APPLY && s.hide_cam_cal == 2 && ui.qol_dirty == 1,
           "O4 CAM CAL BANNER switches to ALWAYS HIDE");
-    /* Info row stays read-only */
-    am_input(&ui, &s, &st, 103, 1400, g_theme_count); /* R_CAL_CRIT_INFO */
-    rc = am_input(&ui, &s, &st, 28, 1400, g_theme_count);
-    CHECK(rc == AM_RES_NONE && strstr(ui.toast, "INFO") != NULL,
-          "info row shows INFO ONLY toast");
+    CHECK(strstr(ui.toast, "CRITICAL WARNINGS STILL SHOW") != NULL,
+          "hiding the cal banner says critical warnings still show");
 
     /* ---- System-wide Stock DJI UI Night Tint: toggle + exact idempotence ---- */
     init_ui(&ui);
@@ -538,6 +535,19 @@ int main(int argc, char **argv)
     CHECK(rc == AM_RES_APPLY && !strcmp(ui.action, "record-toggle"), "DVR queues record-toggle");
     s.mode = 0;
 
+    /* ---- v10: RAW CLR migrates to COLOR, saturation persists ---- */
+    {
+        am_settings_t m;
+        char out[4096];
+        am_settings_defaults(&m);
+        CHECK(m.color_sat == 60, "color saturation defaults to 60%");
+        am_settings_parse("video_mode=raw\ncolor_sat=250\n", &m);
+        CHECK(m.video_mode == 0 && m.color_sat == 200, "RAW CLR -> COLOR, saturation clamps to 200");
+        m.color_sat = 80;
+        am_settings_format(out, sizeof out, &m);
+        CHECK(strstr(out, "color_sat=80\n") != NULL, "color_sat persists in analog.conf");
+    }
+
     /* ---- System & Logs: auto-scan on enter + clean action ---- */
     init_ui(&ui);
     ui.cat = AM_CAT_SYSTEM;
@@ -558,7 +568,7 @@ int main(int argc, char **argv)
         int scale_pos_n3 = -1;
         for (int i = 0; i < cnt_n3; i++)
             if (rows_n3[i] == R_SCALE) scale_pos_n3 = i;
-        CHECK(cnt_n3 == 14 && scale_pos_n3 == 7, "N3 analog rows: 14, SCALE at 7");
+        CHECK(cnt_n3 == 15 && scale_pos_n3 == 8, "N3 analog rows: 15, SCALE at 8");
 
         g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
         const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
@@ -567,8 +577,8 @@ int main(int argc, char **argv)
             if (rows_g3[i] == R_DEINTERLACE) deint_pos = i;
             if (rows_g3[i] == R_SCALE) scale_pos = i;
         }
-        CHECK(deint_pos == 5, "DEINTERLACE row exposed at index 5");
-        CHECK(scale_pos == 7 && cnt_g3 == 14, "G3 analog rows: 14, SCALE at 7 (no OLED row)");
+        CHECK(deint_pos == 6, "DEINTERLACE row exposed at index 6");
+        CHECK(scale_pos == 8 && cnt_g3 == 15, "G3 analog rows: 15, SCALE at 8 (no OLED row)");
 
         /* Test dedicated ANALOG HUD customization menu (side, layout, font, size, color, top bar + L/R quick cycle) */
         {

@@ -756,7 +756,7 @@ static volatile int g_hud_size    = 1; /* 0 = SMALL, 1 = MEDIUM (default), 2 = L
 static volatile int g_hud_color   = 0; /* 0 = AUTO SIGNAL, 1..7 = fixed color palette */
 static int g_invert_fm    = 0;        /* 0 = standard FPV FM polarity, 1 = inverted */
 static int g_std_override = 0;        /* 0 = AUTO, 1 = NTSC, 2 = PAL */
-static volatile int g_video_mode  = 0; /* 0 = QUALITY (Color ~31FPS), 1 = FAST B/W (7.68M ~40FPS), 2 = RAW CLR */
+static volatile int g_video_mode  = 0; /* 0 = COLOR, 1 = B/W long range (7.68 MSPS); v9 RAW CLR (2) maps to 0 */
 static volatile int g_deinterlace = 0; /* 0 = BOB (Fast), 1 = ELA (Sharp), 2 = WEAVE (Detail), 3 = ADAPTIVE (Auto) */
 static int g_rf_hooked    = 0;        /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
 static u32 g_nf_override  = 0;        /* optional explicit NF hex override */
@@ -1519,6 +1519,10 @@ static volatile u32   g_bb_ch             = 5u;
         __atomic_store_n(&g_bb_ch,   cur_ch,   __ATOMIC_RELAXED); \
     } while (0)
 
+/* Live decoder numbers for analog.status (the menu's LIVE STATS and ANTENNA rows), set once per perf window. */
+static volatile u32 g_st_dec_us = 0u, g_st_conc_pct = 0u, g_st_fp16 = 0u, g_st_chain = 0u, g_st_dual_fb = 0u;
+static volatile u32 g_st_valid = 0u;
+
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
     char buf[512], *p = buf;
@@ -1539,6 +1543,14 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "tuned_band="); p = buf_u64(p, __atomic_load_n(&g_bb_band, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
     p = buf_str(p, "tuned_ch=");   p = buf_u64(p, __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
     p = buf_str(p, "version=" ANALG3N_VERSION "\n");
+    if (__atomic_load_n(&g_st_valid, __ATOMIC_RELAXED)) {
+        p = buf_str(p, "fps=");        p = buf_u64(p, (u64)g_live_fps);                                        p = buf_str(p, "\n");
+        p = buf_str(p, "dec_us=");     p = buf_u64(p, (u64)__atomic_load_n(&g_st_dec_us, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
+        p = buf_str(p, "conc_pct=");   p = buf_u64(p, (u64)__atomic_load_n(&g_st_conc_pct, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "fp16=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_fp16, __ATOMIC_RELAXED));    p = buf_str(p, "\n");
+        p = buf_str(p, "ant_active="); p = buf_str(p, ant_chain_name(__atomic_load_n(&g_st_chain, __ATOMIC_RELAXED))); p = buf_str(p, "\n");
+        p = buf_str(p, "dual_fallback="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_dual_fb, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+    }
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
 
@@ -2054,11 +2066,11 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
         } else if (starts_with(line, "video_mode=")) {
             const char *vv = line + 11;
             if (starts_with(vv, "fast") || starts_with(vv, "bw")) g_video_mode = 1;
-            else if (starts_with(vv, "raw")) g_video_mode = 2;
+            else if (starts_with(vv, "raw")) g_video_mode = 0;       /* v9 RAW CLR: v10 decodes it as QUALITY */
             else if (starts_with(vv, "quality")) g_video_mode = 0;
             else {
                 int v = parse_dec(vv);
-                if (v >= 0 && v <= 2) g_video_mode = v;
+                if (v >= 0 && v <= 2) g_video_mode = (v == 1) ? 1 : 0;
             }
         } else if (starts_with(line, "deinterlace=")) {
             const char *dv = line + 12;
@@ -2070,6 +2082,9 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
                 int v = parse_dec(dv);
                 if (v >= 0 && v <= 3) __atomic_store_n(&g_deinterlace, v, __ATOMIC_RELAXED);
             }
+        } else if (starts_with(line, "color_sat=")) {
+            s32 sp = parse_dec(line + 10);
+            g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
         } else if (starts_with(line, "scale_mode=")) {
             __atomic_store_n(&g_scale_native, parse_dec(line + 11) ? 1 : 0, __ATOMIC_RELAXED);
         } else if (starts_with(line, "gain=")) {
@@ -3047,6 +3062,12 @@ static void demod_worker_main(void)
 
             if (++p_fields >= 128u) {
                 char pb[512], *pp = pb;
+                __atomic_store_n(&g_st_dec_us, (u32)(p_dec_us / p_fields), __ATOMIC_RELAXED);
+                __atomic_store_n(&g_st_conc_pct, (u32)((u64)p_conc * 100u / ((u64)p_fields * (u64)(rows > 0 ? rows : 1))), __ATOMIC_RELAXED);
+                __atomic_store_n(&g_st_fp16, (u32)(g_fp16_on && cpu_has_fp16()), __ATOMIC_RELAXED);
+                __atomic_store_n(&g_st_chain, cur_chain, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_st_dual_fb, (u32)(g_dual_fallback ? 1 : 0), __ATOMIC_RELAXED);
+                __atomic_store_n(&g_st_valid, 1u, __ATOMIC_RELAXED);
                 pp = buf_str(pp, "[perf] mode=V10 vm="); pp = buf_u64(pp, (u64)cur_vmode); pp = buf_str(pp, " fp16="); pp = buf_u64(pp, (u64)(g_fp16_on && cpu_has_fp16()));
                 pp = buf_str(pp, " std="); pp = buf_str(pp, st->std == CVBS_PAL ? "PAL" : "NTSC");
                 pp = buf_str(pp, " il="); pp = buf_u64(pp, (u64)st->interlaced);
@@ -3789,11 +3810,11 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "set-vmode ")) {
                             const char *vv = line + 10;
                             if (starts_with(vv, "fast") || starts_with(vv, "bw")) g_video_mode = 1;
-                            else if (starts_with(vv, "raw")) g_video_mode = 2;
+                            else if (starts_with(vv, "raw")) g_video_mode = 0;   /* v9 RAW CLR = QUALITY in v10 */
                             else if (starts_with(vv, "quality")) g_video_mode = 0;
                             else {
                                 s32 vm = parse_dec(vv);
-                                if (vm >= 0 && vm <= 2) g_video_mode = vm;
+                                if (vm >= 0 && vm <= 2) g_video_mode = (vm == 1) ? 1 : 0;   /* 2 = v9 RAW CLR */
                             }
                         } else if (starts_with(line, "set-deinterlace ")) {
                             const char *dv = line + 16;

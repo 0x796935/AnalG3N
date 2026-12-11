@@ -28,8 +28,8 @@ typedef enum {
 
 /* Demod routes. */
 typedef enum {
-    ODJI_ROUTE_HOST_I16 = 0, /* raw int16 I/Q -> E3T fm_cvbs_demod (default) */
-    ODJI_ROUTE_HOST_I8  = 1, /* int8 I/Q -> E3T fm_cvbs_process_i8          */
+    ODJI_ROUTE_HOST_I16 = 0, /* raw int16 I/Q -> E3T FM demod (default)    */
+    ODJI_ROUTE_HOST_I8  = 1, /* int8 I/Q -> E3T FM demod                   */
     ODJI_ROUTE_AP_S8    = 2, /* AP FM-S8 phase bytes -> E3T baseband stage  */
     ODJI_ROUTE_RAW      = 3, /* capture raw I/Q to file, no live demod      */
     ODJI_ROUTE_HOST_I16_RAW = 4, /* continuous zero-copy int16 I/Q stream   */

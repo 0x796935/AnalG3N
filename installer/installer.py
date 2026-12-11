@@ -31,15 +31,20 @@ License: GPL-3.0-or-later. Strictly RX-only. Own hardware only.
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import os
 import platform
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -77,6 +82,17 @@ VERIFIED_DJI_BUILDS = {"10.00.67.17"}       # 01.00.1600 (live-verified)
 VERIFIED_INCREMENTALS = {"38460", "32055"}  # 01.00.1600 / 01.00.1400
 VERIFIED_AP_IMG_MD5 = "249906dccd4c0ed89625fafa3d93d1a0"
 VERIFIED_EW_GLS_MD5 = "6f9dbbb92ca4dc56c1e877283b8c3190"
+
+# Recognized but UNTESTED Goggles N3 (e3t_zv300) target, firmware 01.00.0900
+# (10.00.59.41 / 29024). AnalG3N is a first-class device on N3 everywhere except
+# here (s2_rf_switch.sh, odji_analog_start.sh, s2_ap_bringup.py all branch on
+# e3t_zv300, and the payload ships the N3 hook s2_ap_hook.bin), but no end-to-end
+# install has been validated on N3, so this still requires an explicit opt-in.
+N3_DEVICE = "e3t_zv300"
+N3_DJI_BUILDS = {"10.00.59.41"}
+N3_INCREMENTALS = {"29024"}
+N3_AP_IMG_MD5 = "90e8a2fbdc59ce95a6c4c76f1f221ade"  # za530_lite/ap.img, 01.00.0900
+N3_EW_GLS_MD5 = "7d3cbbefcdeddc8863127bf3b2bfac67"
 
 # DUML constants (byte-identical to OpenDJI tools/root/adb_enable.py)
 VENDOR_ID = 0x2CA3
@@ -186,6 +202,10 @@ def duml_selftest() -> None:
 # ---- Host tools discovery (ADB + PyUSB/libusb) ----
 
 def find_adb() -> str | None:
+    adb_name = "adb.exe" if platform.system() == "Windows" else "adb"
+    local_adb = ROOT / "platform-tools" / adb_name
+    if local_adb.is_file():
+        return str(local_adb)
     adb = shutil.which("adb")
     if adb:
         return adb
@@ -200,21 +220,90 @@ def find_adb() -> str | None:
         la = os.environ.get("LOCALAPPDATA", "")
         if la:
             candidates.insert(0, Path(la) / "Android/Sdk/platform-tools/adb.exe")
-        candidates.insert(0, ROOT / "platform-tools/adb.exe")
     for p in candidates:
         if p.is_file():
             return str(p)
     return None
 
 
+def _pe_dll_bits(path: str) -> int | None:
+    """Return 64 or 32 for a Windows PE DLL, or None if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0x3C)
+            off = struct.unpack("<I", f.read(4))[0]
+            f.seek(off + 4)
+            mach = struct.unpack("<H", f.read(2))[0]
+        return {0x8664: 64, 0x014C: 32}.get(mach)
+    except Exception:
+        return None
+
+
+def _find_windows_libusb0_dll() -> str | None:
+    """Find a bitness-matching libusb0.dll (installer folder, DJI Assistant 2,
+    or Windows System32/SysWOW64 where DJI's .sys driver installs it)."""
+    proc_bits = struct.calcsize("P") * 8
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidates = [str(ROOT / "libusb0.dll")]
+    candidates += glob.glob(r"C:\Program Files (x86)\DJI Product\*\DJIEngine\libusb0.dll")
+    candidates += glob.glob(r"C:\Program Files\DJI Product\*\DJIEngine\libusb0.dll")
+    candidates += glob.glob(r"C:\Program Files (x86)\DJI Product\*\*\libusb0.dll")
+    candidates += glob.glob(r"C:\Program Files\DJI Product\*\*\libusb0.dll")
+    if proc_bits == 64:
+        candidates.append(os.path.join(sys_root, "System32", "libusb0.dll"))
+    else:
+        candidates.append(os.path.join(sys_root, "SysWOW64", "libusb0.dll"))
+        candidates.append(os.path.join(sys_root, "System32", "libusb0.dll"))
+    for path in candidates:
+        if os.path.isfile(path) and _pe_dll_bits(path) == proc_bits:
+            return path
+    return None
+
+
+_USB_BACKEND_KIND: str | None = None
+
+
 def get_usb_backend():
-    """Return a PyUSB libusb1 backend, auto-discovering Homebrew libusb on macOS."""
+    """Return a PyUSB backend.
+
+    On Windows, prefer libusb0 (DJI's signed .sys driver + libusb0.dll shipped
+    with DJI Assistant 2) so users do not need Zadig/WinUSB driver swaps.
+    Fall back to libusb_package or system/Homebrew libusb-1.0.
+    """
+    global _USB_BACKEND_KIND
+    if platform.system() == "Windows":
+        try:
+            import usb.backend.libusb0 as libusb0
+            dll = _find_windows_libusb0_dll()
+            if dll:
+                be = libusb0.get_backend(find_library=lambda _name, p=dll: p)
+                if be is not None:
+                    _USB_BACKEND_KIND = "libusb0"
+                    return be
+            be = libusb0.get_backend()
+            if be is not None:
+                _USB_BACKEND_KIND = "libusb0"
+                return be
+        except Exception:
+            pass
+
+    try:
+        import libusb_package
+        be = libusb_package.get_libusb1_backend()
+        if be is not None:
+            _USB_BACKEND_KIND = "libusb1"
+            return be
+    except Exception:
+        pass
+
     try:
         import usb.backend.libusb1 as libusb1
     except ImportError:
+        _USB_BACKEND_KIND = None
         return None
     be = libusb1.get_backend()
     if be is not None:
+        _USB_BACKEND_KIND = "libusb1"
         return be
     lib_candidates = [
         "/opt/homebrew/lib/libusb-1.0.dylib",
@@ -227,8 +316,255 @@ def get_usb_backend():
         if os.path.exists(path):
             be = libusb1.get_backend(find_library=lambda _name, p=path: p)
             if be is not None:
+                _USB_BACKEND_KIND = "libusb1"
                 return be
+    _USB_BACKEND_KIND = None
     return None
+
+
+def _has_pyusb() -> bool:
+    try:
+        import usb.core  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _platform_tools_url() -> str:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
+    if sys_name == "Windows":
+        return "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+    return "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+
+
+def _download_platform_tools() -> bool:
+    url = _platform_tools_url()
+    info(f"Downloading official Android Platform-Tools ({url})...")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / "platform-tools.zip"
+            urllib.request.urlretrieve(url, zip_path)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(ROOT)
+        adb_name = "adb.exe" if platform.system() == "Windows" else "adb"
+        adb_path = ROOT / "platform-tools" / adb_name
+        if adb_path.is_file() and platform.system() != "Windows":
+            adb_path.chmod(adb_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return adb_path.is_file()
+    except Exception as exc:  # noqa: BLE001
+        warn(f"Could not download Android Platform-Tools: {exc}")
+        return False
+
+
+def _install_adb_auto() -> bool:
+    sys_name = platform.system()
+    if sys_name == "Darwin" and shutil.which("brew"):
+        info("Installing android-platform-tools via Homebrew...")
+        r = subprocess.run(["brew", "install", "android-platform-tools"], check=False)
+        if r.returncode == 0 and find_adb():
+            return True
+    elif sys_name == "Linux":
+        for mgr, cmd in (
+            ("apt-get", ["sudo", "apt-get", "update"]),
+            ("dnf", ["sudo", "dnf", "install", "-y", "android-tools"]),
+            ("pacman", ["sudo", "pacman", "-S", "--noconfirm", "android-tools"]),
+        ):
+            if shutil.which(mgr):
+                if mgr == "apt-get":
+                    info("Installing android-tools-adb via apt-get...")
+                    subprocess.run(cmd, check=False)
+                    r = subprocess.run(["sudo", "apt-get", "install", "-y", "android-tools-adb"], check=False)
+                else:
+                    info(f"Installing android-tools via {mgr}...")
+                    r = subprocess.run(cmd, check=False)
+                if r.returncode == 0 and find_adb():
+                    return True
+                break
+    return _download_platform_tools()
+
+
+def _install_python_packages_auto(pkgs: list[str]) -> tuple[bool, str | None]:
+    """Install Python packages into the current interpreter, or a local .venv on PEP 668."""
+    info(f"Installing Python package(s): {', '.join(pkgs)}...")
+    r = subprocess.run([sys.executable, "-m", "pip", "install", *pkgs], check=False)
+    if r.returncode == 0:
+        return True, None
+
+    venv_dir = ROOT / ".venv"
+    venv_py = venv_dir / ("Scripts/python.exe" if platform.system() == "Windows" else "bin/python3")
+    venv_pip = venv_dir / ("Scripts/pip.exe" if platform.system() == "Windows" else "bin/pip")
+    info(f"System pip declined; setting up local virtual environment in {venv_dir}...")
+    if not venv_py.is_file():
+        vr = subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=False)
+        if vr.returncode != 0 or not venv_pip.is_file():
+            return False, None
+    pr = subprocess.run([str(venv_pip), "install", *pkgs], check=False)
+    if pr.returncode == 0 and venv_py.is_file():
+        return True, str(venv_py)
+    return False, None
+
+
+def _install_libusb_auto() -> tuple[bool, str | None]:
+    sys_name = platform.system()
+    if sys_name == "Darwin" and shutil.which("brew"):
+        info("Installing libusb via Homebrew...")
+        r = subprocess.run(["brew", "install", "libusb"], check=False)
+        if r.returncode == 0:
+            return True, None
+    elif sys_name == "Linux":
+        for mgr, cmd in (
+            ("apt-get", ["sudo", "apt-get", "install", "-y", "libusb-1.0-0"]),
+            ("dnf", ["sudo", "dnf", "install", "-y", "libusb1"]),
+            ("pacman", ["sudo", "pacman", "-S", "--noconfirm", "libusb"]),
+        ):
+            if shutil.which(mgr):
+                info(f"Installing libusb via {mgr}...")
+                r = subprocess.run(cmd, check=False)
+                if r.returncode == 0:
+                    return True, None
+                break
+    # Fallback on Windows (or macOS/Linux without brew/apt): bundled libusb wheel
+    return _install_python_packages_auto(["libusb-package"])
+
+
+def _adb_manual_hint() -> str:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return "brew install android-platform-tools"
+    if sys_name == "Linux":
+        return "sudo apt install android-tools-adb"
+    return "Download Android Platform-Tools into ./platform-tools/ or add adb.exe to PATH"
+
+
+def _libusb_manual_hint() -> str:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return "brew install libusb"
+    if sys_name == "Linux":
+        return "sudo apt install libusb-1.0-0"
+    return "Install DJI Assistant 2 (provides DJI's .sys driver + libusb0.dll), or pip install libusb-package"
+
+
+def detect_missing_dependencies() -> list[dict[str, object]]:
+    """Return a list of missing host dependencies with metadata for interactive setup."""
+    missing: list[dict[str, object]] = []
+    if not find_adb():
+        missing.append({
+            "name": "adb",
+            "required": True,
+            "reason": "Required to communicate with the goggles over USB.",
+            "manual": _adb_manual_hint(),
+        })
+    has_pyusb = _has_pyusb()
+    if not has_pyusb:
+        missing.append({
+            "name": "pyusb",
+            "required": False,
+            "reason": "Needed to automatically enable session ADB root over USB-OTG (DUML).",
+            "manual": "pip3 install pyusb",
+        })
+    if has_pyusb and get_usb_backend() is None:
+        missing.append({
+            "name": "libusb",
+            "required": False,
+            "reason": "Native USB backend needed by pyusb for automatic USB-OTG root.",
+            "manual": _libusb_manual_hint(),
+        })
+    return missing
+
+
+def ensure_host_dependencies(assume_yes: bool = False) -> str:
+    """Verify host dependencies upfront. Stop and ask the user to install any
+    missing tools before touching the goggles. Returns the resolved adb path."""
+    missing = detect_missing_dependencies()
+    if not missing:
+        adb_bin = find_adb()
+        assert adb_bin is not None
+        ok(f"Host dependencies OK (adb: {adb_bin}, pyusb + libusb ready).")
+        return adb_bin
+
+    print()
+    warn("Missing host dependencies detected:")
+    for dep in missing:
+        tag = "REQUIRED" if dep["required"] else "RECOMMENDED"
+        print(f"    - {dep['name']} [{tag}]: {dep['reason']}")
+        print(f"      Manual install: {dep['manual']}")
+    print()
+
+    do_install = assume_yes
+    if not assume_yes:
+        ans = input("  Install missing dependencies automatically now? [Y/n]: ").strip().lower()
+        do_install = ans in ("", "y", "yes")
+
+    reexec_py: str | None = None
+    if do_install:
+        names = {str(d["name"]) for d in missing}
+        if "adb" in names:
+            if _install_adb_auto():
+                ok("Android 'adb' installed.")
+            else:
+                warn("Automatic 'adb' installation did not succeed.")
+        if "pyusb" in names:
+            pkgs = ["pyusb"]
+            if platform.system() == "Windows" and not _find_windows_libusb0_dll():
+                pkgs.append("libusb-package")
+            ok_py, venv_py = _install_python_packages_auto(pkgs)
+            if ok_py:
+                ok("Python package 'pyusb' installed.")
+                if venv_py:
+                    reexec_py = venv_py
+                elif get_usb_backend() is None:
+                    ok_usb, venv_py2 = _install_libusb_auto()
+                    if ok_usb:
+                        ok("USB backend 'libusb' installed.")
+                        if venv_py2:
+                            reexec_py = venv_py2
+                    else:
+                        warn("Automatic 'libusb' installation did not succeed.")
+            else:
+                warn("Automatic 'pyusb' installation did not succeed.")
+        elif "libusb" in names:
+            ok_usb, venv_py = _install_libusb_auto()
+            if ok_usb:
+                ok("USB backend 'libusb' installed.")
+                if venv_py:
+                    reexec_py = venv_py
+            else:
+                warn("Automatic 'libusb' installation did not succeed.")
+
+        if reexec_py and os.path.abspath(reexec_py) != os.path.abspath(sys.executable):
+            info(f"Restarting installer inside local virtual environment ({reexec_py})...")
+            # O06: on Windows os.execv spawns a new, detached process and returns, so the
+            # install.bat launcher would read the dead parent's exit code and "pause" while
+            # the real install runs on. Keep the launcher waiting on the right process there.
+            if platform.system() == "Windows":
+                raise SystemExit(subprocess.run(
+                    [reexec_py, str(Path(__file__).resolve()), *sys.argv[1:]]).returncode)
+            os.execv(reexec_py, [reexec_py, str(Path(__file__).resolve()), *sys.argv[1:]])
+
+    # Re-check after attempted install (or if user declined).
+    still_missing = detect_missing_dependencies()
+    adb_bin = find_adb()
+    if not adb_bin:
+        fail("Android 'adb' is still missing and is required to continue.")
+        print(f"    Manual install: {_adb_manual_hint()}")
+        raise SystemExit(1)
+
+    non_adb_missing = [d for d in still_missing if d["name"] != "adb"]
+    if non_adb_missing:
+        names_str = ", ".join(str(d["name"]) for d in non_adb_missing)
+        warn(f"Optional USB-OTG root dependencies still missing: {names_str}")
+        if not assume_yes:
+            ans = input(
+                "  Continue anyway (only works if ADB root is already active on the goggles)? [y/N]: "
+            ).strip().lower()
+            if ans not in ("y", "yes"):
+                raise SystemExit("Cancelled. Please install the missing dependencies and run again.")
+
+    ok(f"ADB found: {adb_bin}")
+    return adb_bin
 
 
 def find_duml_usb_device():
@@ -247,6 +583,7 @@ def find_duml_usb_device():
     except Exception as exc:
         return None, None, f"usb_error:{exc}"
 
+    fallback_match = None
     for dev in devs:
         try:
             cfg = dev.get_active_configuration()
@@ -258,10 +595,14 @@ def find_duml_usb_device():
         if cfg is None:
             continue
         for itf in cfg:
-            if (itf.bInterfaceClass, itf.bInterfaceSubClass, itf.bInterfaceProtocol) == IFACE_TRIPLE:
-                eps = {ep.bEndpointAddress for ep in itf}
-                if EP_OUT in eps and EP_IN in eps:
+            eps = {ep.bEndpointAddress for ep in itf}
+            if EP_OUT in eps and EP_IN in eps:
+                if (itf.bInterfaceClass, itf.bInterfaceSubClass, itf.bInterfaceProtocol) == IFACE_TRIPLE:
                     return dev, itf, "ok"
+                if fallback_match is None and itf.bInterfaceNumber == 4:
+                    fallback_match = (dev, itf)
+    if fallback_match is not None:
+        return fallback_match[0], fallback_match[1], "ok"
     return None, None, "not_found"
 
 
@@ -316,14 +657,20 @@ def enable_adb_root_via_duml(dev, itf) -> bool:
                 pass
         usb.util.claim_interface(dev, itf.bInterfaceNumber)
     except Exception as exc:
-        fail(f"Could not claim DUML USB interface: {exc}")
-        if platform.system() == "Darwin":
-            warn("macOS tip: make sure DJI Assistant 2 is closed.")
-        elif platform.system() == "Linux":
-            warn("Linux tip: run with sudo or add a udev rule for 2ca3:0020.")
-        elif platform.system() == "Windows":
-            warn("Windows tip: install libusb-win32 / WinUSB for MI_04 via Zadig if needed.")
-        return False
+        if _USB_BACKEND_KIND == "libusb0":
+            # Under Windows libusb0 (DJI's .sys driver), each interface is a
+            # standalone device node and claim_interface may return a benign error
+            # even though bulk writes on EP_OUT/EP_IN succeed.
+            info(f"libusb0 claim_interface note ({exc}); continuing on DJI .sys driver...")
+        else:
+            fail(f"Could not claim DUML USB interface: {exc}")
+            if platform.system() == "Darwin":
+                warn("macOS tip: make sure DJI Assistant 2 is closed.")
+            elif platform.system() == "Linux":
+                warn("Linux tip: run with sudo or add a udev rule for 2ca3:0020.")
+            elif platform.system() == "Windows":
+                warn("Windows tip: install DJI Assistant 2 (provides DJI's .sys driver + libusb0.dll) and close the Assistant app before running.")
+            return False
 
     disconnected = False
     try:
@@ -355,9 +702,18 @@ def enable_adb_root_via_duml(dev, itf) -> bool:
 # ---- ADB wrapper ----
 
 class Adb:
-    def __init__(self, adb_bin: str, serial: str | None = None):
+    def __init__(
+        self,
+        adb_bin: str,
+        serial: str | None = None,
+        *,
+        selinux_bypass: bool | None = None,
+        assume_yes: bool = False,
+    ):
         self.adb_bin = adb_bin
         self.serial = serial
+        self.selinux_bypass = selinux_bypass
+        self.assume_yes = assume_yes
 
     def _base(self) -> list[str]:
         cmd = [self.adb_bin]
@@ -443,81 +799,50 @@ def file_sha256(path: Path) -> str:
 
 # ---- Connection & Root Acquisition ----
 
-def find_toolya() -> str | None:
-    """Locate the toolya binary (grom-labs): sets SELinux Permissive via DUML devmem,
-    which su cannot do (the enforce node is policy-gated). Checked: $ODJI_TOOLYA,
-    PATH, then common dev/cargo locations under $HOME."""
-    env = os.environ.get("ODJI_TOOLYA")
-    if env and os.path.isfile(env) and os.access(env, os.X_OK):
-        return env
-    w = shutil.which("toolya")
-    if w:
-        return w
-    home = Path.home()
-    for pat in (
-        "coding/*/toolya/target/release/toolya",
-        "coding/toolya/target/release/toolya",
-        "*/toolya/target/release/toolya",
-        ".cargo/bin/toolya",
-    ):
-        for p in sorted(home.glob(pat)):
-            if p.is_file() and os.access(p, os.X_OK):
-                return str(p)
-    return None
+# Guarded devmem SELinux permissive flip for DJI Goggles 3 (v01.00.1600),
+# oriented on OpenGoggles (https://github.com/morrob955/OpenGoggles).
+# Reads 32-bit sentinel at 0x17B6648 first and ONLY clears 0x17B6649 when the
+# exact expected value (0x01000100) is present, so other builds are never poked.
+G3_SELINUX_DEVMEM_GUARD_ADDR = "0x17B6648"
+G3_SELINUX_DEVMEM_GUARD_VAL = "0x01000100"
+G3_SELINUX_DEVMEM_POKE_ADDR = "0x17B6649"
 
 
-def ensure_selinux_permissive_via_toolya(adb: Adb) -> bool:
-    """Set SELinux Permissive with toolya while the goggles are in acm,adb mode.
+def ensure_selinux_permissive_via_devmem(adb: Adb) -> bool:
+    """Flip SELinux Permissive directly over ADB via guarded busybox devmem.
 
-    toolya's `selinux` is a /dev/mem devmem write that claims the goggles' ADB USB
-    interface directly — so the adb server must release that interface first
-    (adb kill-server), then be restarted afterwards (adb start-server). This is the
-    working recipe (same as the manual `adb kill-server; toolya selinux permissive
-    --yes; adb start-server`). su cannot flip SELinux itself (the enforce node is
-    policy-gated shut even to root); Permissive is what lets su write vendor_file.
-    Returns True only if toolya reports success. No-op (False) if toolya is absent.
+    Works on DJI Goggles 3 firmware v01.00.1600 with zero external dependencies
+    and without bouncing the ADB server. Safe no-op (returns False) on any
+    kernel/firmware where the 32-bit guard sentinel does not match.
     """
-    tp = find_toolya()
-    if not tp:
-        info("toolya not found — cannot auto-set SELinux Permissive "
-             "(set $ODJI_TOOLYA=/path/to/toolya, or boot the device Permissive first).")
+    info("Attempting built-in guarded devmem SELinux bypass (Goggles 3 v01.00.1600)...")
+    probe = adb.shell(
+        f"busybox devmem {G3_SELINUX_DEVMEM_GUARD_ADDR} 32 2>/dev/null || true",
+        check=False,
+        timeout=15,
+    ).stdout.strip().lower()
+    if probe != G3_SELINUX_DEVMEM_GUARD_VAL.lower():
+        info(
+            f"Built-in devmem guard mismatch (got '{probe or 'unavailable'}', "
+            f"expected {G3_SELINUX_DEVMEM_GUARD_VAL}); skipping direct devmem poke."
+        )
         return False
-    info(f"Setting SELinux Permissive via toolya ({tp}) [adb server bounced for USB claim]...")
-    r = None
-    try:
-        subprocess.run([adb.adb_bin, "kill-server"], capture_output=True, timeout=15)
-        time.sleep(1)
-        r = subprocess.run([tp, "selinux", "permissive", "--yes"],
-                           capture_output=True, text=True, timeout=60)
-        for ln in (r.stdout + r.stderr).strip().splitlines()[:8]:
-            print(f"    {ln}", flush=True)
-    except Exception as e:  # noqa: BLE001
-        warn(f"toolya could not run ({e}).")
-    finally:
-        subprocess.run([adb.adb_bin, "start-server"], capture_output=True, timeout=15)
-    # Re-establish the adb connection after the server bounce.
-    for _ in range(15):
-        time.sleep(1)
-        devs = adb.devices()
-        if devs:
-            adb.serial = adb.serial if (adb.serial and adb.serial in devs) else devs[0]
-            if adb.shell("id", check=False, timeout=10).returncode == 0:
-                break
-    if r is not None and r.returncode == 0:
-        ok("toolya reports SELinux set Permissive.")
-        return True
-    # toolya's immediate read_enforce() can flap on G3 (e.g. falling back to static
-    # ro.boot.selinux) even when the devmem poke actually succeeded — verify via ADB!
+
+    adb.shell(
+        f"busybox devmem {G3_SELINUX_DEVMEM_POKE_ADDR} 8 0x00",
+        check=False,
+        timeout=15,
+    )
     enf = adb.shell(
         "getenforce 2>/dev/null || cat /sys/fs/selinux/enforce 2>/dev/null || true",
         check=False,
         timeout=10,
     ).stdout.strip().lower()
     if enf in ("permissive", "0"):
-        ok("SELinux confirmed Permissive via ADB after toolya poke!")
+        ok("SELinux set Permissive via built-in guarded devmem!")
         return True
-    warn("toolya did not confirm SELinux Permissive (will still re-probe /vendor write).")
-    return r is not None
+    warn(f"Guarded devmem poke ran, but getenforce still reports '{enf or 'unknown'}'.")
+    return False
 
 
 def wait_for_goggles_adb_root(adb_bin: str, serial: str | None, skip_fw_check: bool, assume_yes: bool) -> Adb:
@@ -653,6 +978,29 @@ def verify_local_payload() -> dict[str, str]:
     return hashes
 
 
+SUPPORT_CONTACT = "yi5 on Discord (@yi5)"
+
+
+def collect_fw_report(adb: Adb) -> Path | None:
+    """Unverified firmware: save the read-only, privacy-safe report of tools/fw_offset_finder.py
+    next to the installer, so the user can send it in. Returns its path, or None."""
+    import importlib.util
+    finder = ROOT.parent / "tools" / "fw_offset_finder.py"
+    if not finder.is_file():
+        return None
+    out = ROOT / f"firmware_report_{datetime.now():%Y%m%d_%H%M%S}.tar.gz"
+    info("Saving a firmware report (read-only, nothing is written to the goggles)...")
+    os.environ["PATH"] = str(Path(adb.adb_bin).parent) + os.pathsep + os.environ.get("PATH", "")
+    try:
+        spec = importlib.util.spec_from_file_location("odji_fw_offset_finder", finder)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.collect_from_adb(adb.serial, out, None, False, False, None)
+    except Exception as exc:  # noqa: BLE001 - the report is a courtesy, never block on it
+        warn(f"Could not save the firmware report: {exc}")
+    return out if out.is_file() else None
+
+
 def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) -> dict[str, str]:
     info("Checking goggles model, firmware version, and partitions...")
     prod = adb.shell("getprop ro.product.device").stdout.strip()
@@ -680,10 +1028,11 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
     print(f"    libew_gls.so     : {ew_hash or 'unknown'}")
     print(f"    /vendor Mount    : {vendor_mount}")
 
-    if prod != EXPECTED_DEVICE:
+    is_n3 = prod == N3_DEVICE
+    if prod != EXPECTED_DEVICE and not is_n3:
         raise SystemExit(
-            f"ABORT: This installer is exclusively for DJI Goggles 3 ({EXPECTED_DEVICE}); "
-            f"detected '{prod}'."
+            f"ABORT: This installer supports DJI Goggles 3 ({EXPECTED_DEVICE}) and "
+            f"Goggles N3 ({N3_DEVICE}); detected '{prod}'."
         )
     if "/dev/block/dm-" in vendor_mount or "/vendor" not in vendor_mount:
         raise SystemExit(f"ABORT: Unexpected /vendor mount (dm-verity?): {vendor_mount}")
@@ -701,13 +1050,44 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
         and (not eff_ap_hash or eff_ap_hash == VERIFIED_AP_IMG_MD5)
         and (not ew_hash or ew_hash == VERIFIED_EW_GLS_MD5)
     )
+    n3_match = (
+        is_n3
+        and dji_ver in N3_DJI_BUILDS
+        and inc in N3_INCREMENTALS
+        and (not eff_ap_hash or eff_ap_hash == N3_AP_IMG_MD5)
+        and (not ew_hash or ew_hash == N3_EW_GLS_MD5)
+    )
     if fw_exact:
         ok("Verified DJI Goggles 3 firmware 01.00.1600 (10.00.67.17 / 38460) confirmed!")
+    elif n3_match:
+        warn("Recognized DJI Goggles N3 firmware 01.00.0900 (10.00.59.41 / 29024) — UNTESTED.")
+        print()
+        print(c("33;1", "  WARNING: AnalG3N has NOT been tested on Goggles N3 (e3t_zv300) hardware."))
+        print(c("33;1", "  The firmware is recognized, but installing is unproven and may cause"))
+        print(c("33;1", "  problems. Recovering could require restoring your firmware backup"))
+        print(c("33;1", "  (dump one first with tools/safe-restore/safe_restore.py) or a factory"))
+        print(c("33;1", "  reset with DJI Assistant 2. Proceed only if you accept that risk."))
+        print()
+        if not skip_fw_check:
+            if assume_yes:
+                raise SystemExit("ABORT: Goggles N3 is untested (use --skip-fw-check to install anyway).")
+            ans = input("  Install on untested Goggles N3 at your own risk? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                raise SystemExit("Safely cancelled — no changes were written to the goggles.")
     else:
         warn("Installed firmware differs from the verified 01.00.1600 (10.00.67.17 / 38460) build!")
-        warn("Please update Goggles 3 to 01.00.1600 via 'DJI Assistant 2 (Consumer Drones Series)' first,")
-        warn("or collect an automated offset report to help add support for your build:")
-        warn("  python3 tools/fw_offset_finder.py collect --bundle fw_bundle.tar.gz")
+        report = collect_fw_report(adb)
+        print()
+        print(c("33;1", "  Your goggles run firmware AnalG3N has not been verified on yet."))
+        if report:
+            print(c("33;1", f"  A firmware report was saved to: {report}"))
+        else:
+            print(c("33;1", "  Create a firmware report with:"))
+            print(c("33;1", "    python3 tools/fw_offset_finder.py collect --bundle fw_bundle.tar.gz"))
+        print(c("33;1", f"  Please send that file to {SUPPORT_CONTACT} so support for your firmware can be added."))
+        print(c("33;1", "  (It holds no serial numbers, calibration data or DJI firmware files.)"))
+        print(c("33;1", "  Or update the goggles to 01.00.1600 with DJI Assistant 2 and run the installer again."))
+        print()
         if not skip_fw_check:
             if assume_yes:
                 raise SystemExit("ABORT due to firmware mismatch (use --skip-fw-check to override).")
@@ -792,15 +1172,17 @@ def vendor_write(adb: Adb, body: str, *, keep_ro: bool = True) -> None:
 
 def check_vendor_writable(adb: Adb) -> None:
     """
-    Pre-flight: pick the domain that can write vendor_file, with NO manual steps.
+    Pre-flight: ensure /vendor is writable, prompting interactively before
+    applying the session-only SELinux Permissive bypass unless --selinux-bypass,
+    --no-selinux-bypass, or --yes was specified.
 
-    On the Goggles 3 (Android 9) the su cp/mkdir/mv install only works when SELinux
-    is PERMISSIVE: Enforcing has a neverallow on su writing vendor_file, and su can't
-    flip SELinux itself (the enforce node is policy-gated shut even to root). So:
-      1. if su can already write (Permissive), use it;
-      2. else set Permissive with toolya (devmem over the adb USB interface) and retry su;
-      3. else fall back to the dji_services blackbox RCE (adb.vendor_via_rce);
-      4. else abort, restoring /vendor ro.
+    Order when SELinux is Enforcing:
+      1. If su can already write (Permissive), use it directly.
+      2. If SELinux bypass is allowed (via --selinux-bypass, --yes, or user
+         confirming the interactive prompt): run built-in guarded busybox
+         devmem flip (G3 v01.00.1600, zero external dependencies).
+      3. Fallback: two-domain dji_services blackbox RCE (if available).
+      4. Otherwise remount /vendor ro and abort cleanly with actionable instructions.
     """
     if not hasattr(adb, "_rce"):
         adb._rce = _load_rce()
@@ -812,20 +1194,44 @@ def check_vendor_writable(adb: Adb) -> None:
     su_ok, su_err = _su_can_write_vendor(adb)
     if su_ok:
         adb.shell("mount -o remount,ro /vendor 2>/dev/null || true", check=False)
-        ok("/vendor write pre-flight passed (SELinux Permissive — su writes vendor_file).")
+        ok("/vendor write pre-flight passed (SELinux Permissive, su writes vendor_file).")
         return
 
-    # 2. Enforcing: set SELinux Permissive via toolya (devmem over the adb USB iface),
-    #    then re-probe su. This is the path the original manual install used.
-    info("su cannot write vendor_file (SELinux Enforcing); setting Permissive via toolya...")
-    if ensure_selinux_permissive_via_toolya(adb):
-        su_ok, su_err = _su_can_write_vendor(adb)
-        if su_ok:
-            adb.shell("mount -o remount,ro /vendor 2>/dev/null || true", check=False)
-            ok("/vendor write pre-flight passed (SELinux set Permissive via toolya — su writes).")
-            return
+    # 2. Enforcing: decide whether to run the session-only SELinux Permissive bypass.
+    selinux_bypass = getattr(adb, "selinux_bypass", None)
+    assume_yes = getattr(adb, "assume_yes", False)
 
-    # 3. Last-resort fallback: write via the dji_services domain (blackbox RCE).
+    if selinux_bypass is False:
+        warn("/vendor is blocked by SELinux Enforcing and --no-selinux-bypass was specified.")
+    else:
+        if selinux_bypass is None and not assume_yes:
+            print()
+            warn("/vendor is currently write-protected because SELinux is Enforcing.")
+            print("    To install, repair, or uninstall AnalG3N on /vendor, the installer")
+            print("    needs to apply a session-only SELinux Permissive bypass (built-in")
+            print("    guarded devmem on Goggles 3 v01.00.1600).")
+            print("    This is temporary in RAM and resets automatically on reboot.")
+            print("    Tip: pass --selinux-bypass next time to skip this prompt.")
+            print()
+            ans = input("  Root with SELinux bypass now to unlock /vendor? [Y/n]: ").strip().lower()
+            if ans not in ("", "y", "yes"):
+                adb.shell("mount -o remount,ro /vendor 2>/dev/null || true", check=False)
+                raise SystemExit(
+                    "Cancelled: SELinux bypass declined (remounted /vendor back to ro).\n"
+                    "  Re-run with --selinux-bypass when ready, or use session-only volatile mode:\n"
+                    "    ../sdr/odji_analog_start.sh"
+                )
+            adb.selinux_bypass = True
+
+        # Built-in guarded devmem SELinux flip (zero external dependencies on G3 v01.00.1600).
+        if ensure_selinux_permissive_via_devmem(adb):
+            su_ok, su_err = _su_can_write_vendor(adb)
+            if su_ok:
+                adb.shell("mount -o remount,ro /vendor 2>/dev/null || true", check=False)
+                ok("/vendor write pre-flight passed (SELinux set Permissive via built-in devmem).")
+                return
+
+    # 3. Fallback: write via the dji_services domain (blackbox RCE).
     info("su still cannot write; trying the dji_services RCE write path as a fallback...")
     dji_ok, dji_err = _dji_can_write_vendor(adb)
     adb.shell("sync; mount -o remount,ro /vendor 2>/dev/null || true", check=False)
@@ -834,25 +1240,23 @@ def check_vendor_writable(adb: Adb) -> None:
         ok("/vendor write pre-flight passed (two-domain: su remount + dji_services write).")
         return
 
-    # Neither domain can write — restore ro and abort with the real reason.
+    # Neither domain can write: restore ro and abort with clear guidance.
     ctx = adb.shell("id -Z 2>/dev/null || id", check=False).stdout.strip()
+    extra_hint = (
+        "  Note     : You passed --no-selinux-bypass. Re-run with --selinux-bypass\n"
+        "             (or without --no-selinux-bypass) to unlock /vendor.\n\n"
+        if selinux_bypass is False
+        else ""
+    )
     raise SystemExit(
-        "ABORT: /vendor is not writable — SELinux is still Enforcing (remounted back to ro).\n"
+        "ABORT: /vendor is not writable because SELinux is still Enforcing (remounted back to ro).\n"
         f"  Context  : {ctx}\n"
         f"  su write : denied ({su_err or 'neverallow on vendor_file'})\n"
-        "  Reason   : The su cp/mkdir/mv install only works when SELinux is PERMISSIVE. su\n"
-        "             cannot flip SELinux itself (enforce node policy-gated shut even to root).\n"
-        "             Permissive is set by toolya (devmem over the adb USB interface); the\n"
-        "             installer tried that here and su still could not write.\n\n"
-        "  Fix      : ensure toolya is findable and working, then re-run the installer:\n"
-        "             1. Locate toolya (set ODJI_TOOLYA=/path/to/toolya if not on PATH).\n"
-        "             2. Confirm it works manually (goggles in acb,adb/root-adb mode):\n"
-        "                  adb kill-server && toolya selinux permissive --yes && adb start-server\n"
-        "                  adb shell getenforce        # expect: Permissive\n"
-        "             3. Re-run:  ./install.sh --reinstall\n"
-        "             If toolya can't claim USB, close DJI Assistant 2 / other adb clients.\n"
-        "             (Permissive is per-session — it resets on reboot; the installer re-applies\n"
-        "             it each run.)\n\n"
+        f"{extra_hint}"
+        "  Reason   : Permanent /vendor writes require SELinux Permissive. The built-in\n"
+        "             guarded devmem bypass targets DJI Goggles 3 firmware v01.00.1600.\n\n"
+        "  Fix      : 1. Update goggles to firmware v01.00.1600 via DJI Assistant 2.\n"
+        "             2. Re-run:  ./install.sh --selinux-bypass --reinstall\n\n"
         "  Alternative (no /vendor writes, session-only volatile Analog FPV):\n"
         "    ../sdr/odji_analog_start.sh"
     )
@@ -1463,6 +1867,21 @@ def main() -> int:
                     help="Unstick goggles left in acm,adb USB mode (no OTG/DUML): set kill switch, "
                          "stop modded UI, restore stock USB/reboot, else guide a physical power cycle")
     ap.add_argument("--yes", action="store_true", help="Non-interactive mode (no prompts)")
+    ap.add_argument(
+        "--selinux-bypass",
+        dest="selinux_bypass",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Apply session-only SELinux Permissive bypass automatically (without prompting)",
+    )
+    ap.add_argument(
+        "--no-selinux-bypass",
+        dest="selinux_bypass",
+        action="store_const",
+        const=False,
+        help="Skip SELinux Permissive bypass (abort if /vendor is blocked by SELinux Enforcing)",
+    )
     ap.add_argument("--skip-fw-check", action="store_true", help="Skip firmware version guard (at your own risk)")
     ap.add_argument("--serial", default=None, help="Target a specific ADB serial number")
     ap.add_argument("--selftest", action="store_true", help="Offline selftest (DUML CRC + payload integrity, no goggles needed)")
@@ -1476,19 +1895,11 @@ def main() -> int:
         ok("DUML CRC vector & payload selftest passed!")
         return 0
 
-    adb_bin = find_adb()
-    if not adb_bin:
-        fail("Android 'adb' was not found!")
-        if platform.system() == "Darwin":
-            print("    macOS install: brew install android-platform-tools")
-        elif platform.system() == "Linux":
-            print("    Linux install: sudo apt install android-tools-adb")
-        else:
-            print("    Windows: download Android Platform-Tools and place in PATH or ./platform-tools/.")
-        return 1
-    ok(f"ADB found: {adb_bin}")
+    adb_bin = ensure_host_dependencies(assume_yes=args.yes)
 
     adb = wait_for_goggles_adb_root(adb_bin, args.serial, args.skip_fw_check, args.yes)
+    adb.selinux_bypass = args.selinux_bypass
+    adb.assume_yes = args.yes
 
     if args.status:
         run_status(adb)

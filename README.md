@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://codeberg.org/yi5/AnalG3N"><img src="https://img.shields.io/badge/Primary%20Repo-Codeberg-2185D0?style=flat-square&logo=codeberg&logoColor=white&labelColor=1B2430" alt="Primary Repo: Codeberg"></a>
-  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v9.2.0%2015.36M%20CP%20DSP%20%2B%20SHM3-00A89B?style=flat-square&labelColor=1B2430" alt="Release v9.2.0 15.36M CP DSP and Native SHM3"></a>
+  <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v10%20preview%20%C2%B7%20new%20decoder%2C%2052%20ms%20glass--to--glass-00A89B?style=flat-square&labelColor=1B2430" alt="Release v10 preview: new decoder, 52 ms glass-to-glass"></a>
   <a href="#supported-hardware"><img src="https://img.shields.io/badge/Goggles-DJI%20G3%20%7C%20N3-0284C7?style=flat-square&labelColor=1B2430" alt="DJI Goggles 3 and N3"></a>
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/SECURITY.md"><img src="https://img.shields.io/badge/RF%20Mode-100%25%20RX--Only-16A34A?style=flat-square&labelColor=1B2430" alt="100% RX-Only"></a>
   <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-D97706?style=flat-square&labelColor=1B2430" alt="GPL-3.0 License"></a>
@@ -34,11 +34,14 @@
 No analog bay, no AV-in dongle, no soldering, and no permanent radio flash. **AnalG3N** runs a volatile Cortex-M7 FM/MRC demodulator directly inside your goggles' built-in **Sparrow2** 5.8 GHz radio and presents smooth, tear-free analog video natively on the micro-OLED, while switching back to 100% stock DJI O4 in one button press.
 
 > [!IMPORTANT]
-> **Latest Analog FPV Upgrade (`v9.2.0`):**
-> - **624 MHz Sparrow2 CP Offload (Full 15.36 MSPS) & 0-Stall L1C2 Fix (G3):** Offloads the `[1,1]/2` complex IF filter and 15.36 MSPS FM/360-MRC discriminator onto Sparrow2's idle 624 MHz CP Cortex-M7 core, paired with a surgical 1-word L1C2 patch that eliminates the 6 ms RX DMA stalls completely.
-> - **Native-Resolution 3-Slot SHM3 & One-Pass NEON Scaler (`SCALE`):** Publishes full native `640x480` NTSC / `640x576` PAL frames straight into a lock-free 3-slot shared buffer (`sdr_shm3.h`) and pre-scales strips into the off-screen 1080p OLED back buffer (`FULL 1080` smooth 2.25x or crisp NTSC `NATIVE 2X`), removing the old `640x360` intermediate downscale and BOB half-line bounce.
-> - **Color Stability, Motion-Compensated Gap Concealment & Black-Flash Hardening:** Adds burst outlier rejection + stateful color-killer hysteresis (eliminating grey bands on brief RF blips), motion-compensated missing-row concealment with blanking-line filtering, black-flash presentation guards, Windows CRLF-safe script deployment, and unified `v9.2.0` version reporting across menu, daemon, logs, and installer (many presenter, color, concealment, and tooling improvements adapted from **[tchomes/HaloG3N](https://codeberg.org/tchomes/HaloG3N)**).
-> - **4-Mode Deinterlacer (`DEINTERLACE`) & Customizable Native 1080p G3 Analog HUD (`ANALOG HUD`):** True half-line parity detection (`BOB`, `ELA`, `WEAVE`, `ADAPTIVE`) plus customizable HUD side, layout, font, size, color, and hideable `TOP DEBUG BAR`.
+> **Latest Analog FPV Upgrade (`v10` preview, branch `v10-rebuild`):**
+> - **Rebuilt CVBS decoder (`sdr/cvbs/`):** pixels are laid on a fixed 640-px grid locked to each line's sync edge, using windowed-sinc resampling. Colour comes from a 3-line adaptive comb with burst-referenced saturation and soft chroma coring. Still areas get temporal noise reduction, and concealment knows about scene cuts. Compared with v9.2 on the same recorded signal: no black line glitches, a sharper picture, half the noise on static walls and about a third of the weave combing.
+> - **Twice as fast on the goggles:** the renderer and the line resampler now run in half precision (fp16) on the G3's Cortex-A55, so each NEON instruction handles 8 pixels instead of 4. The work per field is split across 3 threads, and finished frames rotate through buffers instead of being copied. Live decode time per field fell from **16.2 ms to 8.0 ms**. The old decoder used almost the whole 16.7 ms field budget, so the video queued up about one field behind the radio.
+> - **Lower glass-to-glass latency: about 70 ms (v9.2) down to 52 ms (v10)**, measured with a 240 fps phone camera filming a flashing PC screen and the goggle eyepiece ([method below](#before--after-v92--v10)).
+> - **24 KiB USB transfers from the radio:** larger USB requests let `DUAL` antenna mode keep up in real time, taking it from 23 % concealed rows and 2-3 overruns per second to zero.
+> - **OLED refresh follows the video standard:** 59.94 Hz 1:1 for NTSC (lowest, steadiest latency) and 100 Hz only on a locked PAL signal. The user-selectable 100 Hz modes are gone.
+>
+> `v9.2.0` brought the 624 MHz CP DSP offload, native-resolution SHM3 scaler, colour/concealment hardening and the 4-mode deinterlacer; see the [changelog](CHANGELOG.md).
 
 <table>
 <tr>
@@ -60,6 +63,43 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
   <em>The native 3-column <strong>AnalG3N v9.1</strong> Cascade UI floating over live 5.8 GHz Dual-MRC video, showing G3-gated <code>100HZ GENLOCK</code> and <code>DUAL MRC (ANT2+3)</code> selection.</em>
 </p>
 
+### Before / After: v9.2 → v10
+
+<p align="center">
+  <img src="docs/media/v9-vs-v10.png" alt="The same recorded 5.8 GHz signal decoded by v9.2 (left) and v10 (right)" width="100%"><br>
+  <em>The same recorded signal (Mobula8, R5 5806 MHz, NTSC) decoded by <strong>v9.2 (left)</strong> and <strong>v10 (right)</strong>: the v9.2 black line glitch is gone, edges and OSD text are sharper, and colour is cleaner.</em>
+</p>
+
+<p align="center">
+  <img src="docs/media/v10-live-r5.png" alt="Live v10 frame from the goggles' display buffer" width="70%"><br>
+  <em>Live v10 frame read straight from the goggles' display buffer (fp16 decoder, R5, strong signal).</em>
+</p>
+
+| Live on Goggles 3 (R5, strong signal) | v9.2 / early v10 | v10 now |
+|---|---|---|
+| Decoder time per field (`dec_us`) | 16.2 ms of 16.7 ms | **8.0 ms** |
+| Video waiting for the decoder (`q_us`) | 13-19 ms | **0.5 ms** |
+| Last sample of a field → frame ready (`arr2buf_us`) | 20-26 ms | **2.6 ms** |
+| Frame ready → OLED flip (`buf2flip_us`) | ~2.5 ms | ~2.0 ms |
+| **Glass-to-glass** (PC screen → goggle eyepiece) | ~70 ms (v9.2) | **~52 ms** (45-60 ms, 18 switches) |
+
+<p align="center">
+  <video src="docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
+  <a href="docs/media/latency-240fps-slowmo.mp4"><strong>▶ 240 fps slow-motion latency test (full clip, 88 s at 8x slow, muted)</strong></a><br>
+  <em>Uncut 240 fps phone recording (1 frame = 4.17 ms). Each time the PC screen flips between white and black, a counter starts (yellow) and stops when the goggle eyepiece shows the new colour (green). The result stays on screen until the next flip. Across all 18 flips it takes 11-14 frames, 46-58 ms, with a median of about 50 ms. Step through the frames to count them yourself. Measured with <code>tools/latency_flash.html</code> and <code>tools/video_latency.py</code>, which cross-correlates the PC screen against the eyepiece brightness and scales slow-motion clips back to real time.</em>
+</p>
+
+<details>
+<summary><strong>Why v10 is faster</strong></summary>
+
+- **Half-precision NEON (fp16):** the G3's Cortex-A55 has FP16 vector arithmetic. The row renderer (`sdr/cvbs/cvbs_render.inc`) is written once and compiled twice, once for float and once for `_Float16`. The daemon picks the fp16 version when the kernel reports `HWCAP_ASIMDHP`, so an A53 without it falls back to float. Each vector instruction then handles 8 pixels instead of 4. On one A55 core the renderer went from 15.0 to 9.1 ms per field and the resampler from 4.3 to 3.0 ms. Output stays within about 55 dB PSNR of the float path, with no brightness or colour shift.
+- **3 threads per field:** the daemon thread plus 2 helpers split line measurement, resampling and rendering into independent slices. Only the colour-burst phase tracking stays sequential.
+- **No frame copies:** finished fields rotate through a pool of buffers instead of being copied into the history.
+- **The result:** the decoder now finishes in about half the 16.7 ms field time, so the video no longer queues up behind it. That backlog was about 15 ms of the old latency.
+- A/B on a live stream: append `set-fp16 0` or `set-fp16 1` to `analog.cmd`; the `[perf]` log line shows `fp16=` and the timings.
+
+</details>
+
 ### Live Bench Showcase Video
 
 <p align="center">
@@ -70,7 +110,7 @@ Real live G3 capture: 2-transition coherent dual-antenna MRC at 7.68 MSPS with <
 </p>
 
 > [!NOTE]
-> **Earlier-build footage:** This bench demo clip was recorded on an **earlier build**, *before* the **AnalG3N** rebrand, the upgraded 10.24 MSPS Dual-Antenna MRC (`0x0c` `ANT2+ANT3`) pipeline, 4-mode deinterlacing, vertical-jump / black-bar fixes, tear-free `SYNC4` atomic double-buffering, zero-green-halo chroma protection, hideable top bar, and 4:3 side antenna visual. The live captures above were taken on the `v9.1` pipeline; the feature list reflects the current `v9.2.0` release.
+> **Earlier-build footage:** This bench demo clip was recorded on an **earlier build**, *before* the **AnalG3N** rebrand, the upgraded 10.24 MSPS Dual-Antenna MRC (`0x0c` `ANT2+ANT3`) pipeline, 4-mode deinterlacing, vertical-jump / black-bar fixes, tear-free `SYNC4` atomic double-buffering, zero-green-halo chroma protection, hideable top bar, and 4:3 side antenna visual. The two live captures at the top were taken on the `v9.1` pipeline; the before/after section shows the current `v10` decoder.
 
 ---
 
@@ -92,8 +132,8 @@ Hardware-verified <code>0x0c</code> (<code>ANT2+ANT3</code>) 10.24 MSPS color &a
 <tr>
 <td width="50%" valign="top">
 <img src="docs/media/icons/sync.svg" width="32" alt=""><br>
-<b>4-Mode Deinterlacer, Tear-Free <code>SYNC4</code> &amp; 100 Hz OLED Genlock</b><br>
-True half-line interlace parity with selectable <code>BOB</code> / <code>ELA</code> / <code>WEAVE</code> / <code>ADAPTIVE</code> (YADIF-lite), locked V-sync anchoring (no jumps or lower-third black bars), and native-resolution 3-slot SHM3 frames pre-scaled into the off-screen 1080p back buffer (<code>SCALE</code>: <code>FULL 1080</code> / <code>NATIVE 2X</code>). G3 unlocks <code>100HZ GENLOCK</code>, <code>100HZ LOW-LAT</code>, and <code>60HZ ECO</code> (auto-hidden on 60 Hz N3).
+<b>4-Mode Deinterlacer, Tear-Free Flips &amp; Standard-Matched OLED Refresh</b><br>
+True half-line interlace parity with selectable <code>BOB</code> / <code>ELA</code> / <code>WEAVE</code> / <code>ADAPTIVE</code> (YADIF-lite), locked V-sync anchoring (no jumps or lower-third black bars), and native-resolution 3-slot SHM3 frames pre-scaled into the off-screen 1080p back buffer (<code>SCALE</code>: <code>FULL 1080</code> / <code>NATIVE 2X</code>). The G3 OLED runs 59.94 Hz 1:1 on NTSC and switches to 100 Hz automatically only on a locked PAL signal.
 </td>
 <td width="50%" valign="top">
 <img src="docs/media/icons/switch.svg" width="32" alt=""><br>
@@ -142,8 +182,8 @@ Independently mute DJI menu beeps, warnings, or AnalG3N ticks · slide physical 
 </td>
 <td width="50%" valign="top">
 <img src="docs/media/theme-ember-oled.jpg" alt="AnalG3N Ember theme showing Goggles 3 OLED Refresh picker (60Hz Eco / 100Hz Low-Lat / 100Hz Genlock)" width="100%"><br>
-<b>Ember Theme + G3 Hardware OLED Genlock</b><br>
-Choose <code>100HZ GENLOCK</code> (phase-locked VOP micro-steps), <code>100HZ LOW-LAT</code>, or <code>60HZ ECO</code> for lower OLED power. Automatically capability-gated and hidden on 60 Hz Goggles N3.
+<b>Ember Theme</b> <small>(screenshot from v9.1; the OLED refresh picker has since been removed)</small><br>
+The G3 OLED refresh now follows the signal automatically: 59.94 Hz 1:1 on NTSC, 100 Hz on locked PAL. Goggles N3 never changes panel timing.
 </td>
 </tr>
 </table>
@@ -178,7 +218,7 @@ python3 tools/g3_mirror.py --debug  # Overlay live FPS, Push Hz, Encode ms & Bit
 
 | Goggles | Board / Firmware | Analog RX & Display Features | Install Mode |
 |---|---|---|---|
-| **DJI Goggles 3** | `e3t_zv902` · fw `01.00.1600` (`10.00.67.17`) | `DUAL MRC (ANT2+3)`, `AUTO 4CH`, `100HZ GENLOCK` / `60HZ ECO` OLED | **One-Click Permanent Installer** + **RAM-Only** |
+| **DJI Goggles 3** | `e3t_zv902` · fw `01.00.1600` (`10.00.67.17`) | `DUAL MRC (ANT2+3)`, `AUTO 4CH`, OLED refresh matched to NTSC / PAL | **One-Click Permanent Installer** + **RAM-Only** |
 | **DJI Goggles N3** | `e3t_zv300` · fw `01.00.0900` | `DUAL MRC (ANT2+3)`, `AUTO 2CH` (60 Hz LCD; G3-only options auto-hidden) | **RAM-Only Volatile Mode** |
 
 > Update Goggles 3 to firmware `01.00.1600` via *DJI Assistant 2* before running the permanent installer. This repository ships **zero** proprietary DJI firmware images or libraries.
@@ -191,7 +231,7 @@ python3 tools/g3_mirror.py --debug  # Overlay live FPS, Push Hz, Encode ms & Bit
 <tr>
 <td width="50%" valign="top">
 <b>Option A: One-Click Permanent Install (DJI Goggles 3)</b><br>
-Boots natively with zero PC required. Checks firmware compatibility, enables session ADB root, backs up your stock <code>/vendor/lib64/gps.default.so</code>, verifies live before patching, and installs to <code>/vendor/odji/</code>. See <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt"><code>installer/README.txt</code></a> for prerequisites (<code>adb</code>, <code>libusb</code>, <code>toolya</code>).
+Boots natively with zero PC required. Checks firmware compatibility, enables session ADB root, backs up your stock <code>/vendor/lib64/gps.default.so</code>, verifies live before patching, and installs to <code>/vendor/odji/</code>. See <a href="https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt"><code>installer/README.txt</code></a> for prerequisites (<code>adb</code>, <code>libusb</code>; auto-installable on first run, no <code>toolya</code> needed).
 <pre><code># macOS / Linux (or Install_Analog_FPV.command / install.bat)
 ./installer/install.sh</code></pre>
 </td>
@@ -220,7 +260,7 @@ No PC or phone needed after install; everything runs natively on the goggles:
 
 ## Under the Hood
 
-Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.2.0** demodulates dual-antenna MRC baseband on Sparrow2's Cortex-M7 cores, streams it over USB 3.0 into a 3-core AArch64 NEON CVBS decoder, and presents native-resolution frames through a staged, double-buffered micro-OLED compositor:
+Instead of queuing whole fields in a blocking FIFO, **AnalG3N** demodulates dual-antenna MRC baseband on Sparrow2's Cortex-M7 cores, streams it over USB 3.0 into a 3-core AArch64 NEON CVBS decoder, and presents native-resolution frames through a staged, double-buffered micro-OLED compositor:
 
 <p align="center">
   <img src="docs/media/pipeline.svg" alt="AnalG3N End-to-End Signal Pipeline" width="100%">
@@ -231,18 +271,20 @@ Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.2.0** demodulat
 
 1. **Sparrow2 Cortex-M7 Hooks (`sdr/s2_ap_hook.c` `15,939 B` G3 / `15,165 B` N3, `sdr/s2_cp_hook.c` `6,545 B` G3):**
    - **624 MHz CP offload (G3):** the `[1,1]/2` complex IF prefilter and the 15.36 MSPS FM / dual-antenna MRC discriminator run on Sparrow2's otherwise idle CP core (`s2_cp_hook_g3.bin`, `<= 6,912 B` ITCM hole at `0x0006e500`), leaving the AP core free for USB 3.0 TX with zero overruns. N3 falls back to the AP 10.24 MSPS path.
-   - **0-stall L1C2 fix (G3):** a 1-word L1C2 patch (`sdr/s2_rf_switch.sh`) removes the periodic 6 ms RX DMA stalls at their source.
+   - **L1C2 patch (G3):** a 1-word L1C2 patch (`sdr/s2_rf_switch.sh`) removes the 6 ms RX DMA stalls when no signal is present. With a strong signal, the stock receiver still pauses RX for about 6 ms around 30 times a second; the daemon's gap fill (`set-gapfill`) and the decoder's concealment cover those gaps.
    - Hardware-verified continuous `0x0c` (`ANT2+ANT3`) dual-antenna Maximal-Ratio Combining via 32-byte aligned AXI INCR8 `ldmia` bursts: zero-spill 10.24 MSPS 3:2 complex-interpolated color MRC on the AP (`m7_fm_32_asm`, **`45-49 FPS` with `0 overruns`**) and 7.68 MSPS 2-transition coherent MRC (`m7_fm_dual_coh_decim2_asm`).
    - Automatic `detect_dual_dup2()` handling for half-updated 16 B/sample `RXDFE` DMA beats (`[A[k], B[k-1]]`, `[A[k], B[k]]`), eliminating vertical sync slips and dropped fields in `DUAL 2+3`.
    - `32 × 8 KiB` (`0.533 ms`/slot) async USB 3.0 TX ring with contiguous burst coalescing, zero-wait warm-DMA header emission, `+4.9 dB` extra RFIC gain step, and hard-blocked `TXDFE` registers.
-2. **Freestanding ARM64 Daemon & CVBS Demodulator (`sdr/s2_sdr_daemon.c`, `sdr/fm_cvbs_demod.c`):**
-   - **1 MiB lock-free circular baseband ring** fed live on every `2048 B` async USB 3.0 URB completion, with ring-wrap & discontinuity tracking plus locked V-sync anchoring (`ancA = 0.00L`) to prevent vertical frame jumps and lower-third black bars.
-   - **4-Mode Deinterlacer (`BOB` / `ELA` / `WEAVE` / `ADAPTIVE` YADIF-lite):** Half-line interlace parity detector (`NTSC 525i`, `PAL 625i`, `240p`) combined with zero-extra-latency motion-adaptive spatial/temporal compositing (`TEST18`).
-   - **Pause-Immune 4-Strip TBC + Native-Resolution SHM3:** Decodes 4-strip slices and publishes full native `640x480` NTSC / `640x576` PAL frames (plus a `640x16` overlay band) into a lock-free 3-slot shared buffer (`sdr_shm3.h`), with no `640x360` intermediate downscale.
-   - **Color stability & gap concealment:** burst phase outlier rejection, stateful color-killer hysteresis, chaos-row chroma hold, per-row validity tracking with blanking-line filtering (`vbi=`), and motion-compensated missing-row concealment (`conceal=0|1`, `set-conceal`) (`TEST22..TEST25`).
-   - High-luma zero-green-halo chroma protection, weak-signal H/V flywheel coasting, and 4 ms 4-chain diversity blitz (`AUTO 4CH` on G3 / `AUTO 2CH` on N3). Thermal status reads and `/data` writes run on a low-priority background worker.
+2. **Freestanding ARM64 Daemon & v10 CVBS Decoder (`sdr/s2_sdr_daemon.c`, `sdr/cvbs/`):**
+   - **Lock-free baseband ring** fed by the USB 3.0 stream (24 KiB transfers), with gap fill for the radio's 6 ms RX pauses and per-sample arrival timestamps for the `arr2buf_us` / `q_us` latency counters.
+   - **Line-locked decoding in 4 strips per field:** each strip is decoded as soon as its lines (plus one line of comb look-ahead) are in the ring. H edges are measured to sub-sample precision with robust per-line levels and fitted to a line grid (no per-line tears), and V sync and field parity are voted. A deadline closes a field whose last strip is late rather than costing a whole refresh.
+   - **Picture:** FM click removal, a windowed-sinc (Lanczos-4) resampler onto a 640-px line-locked grid, a 3-line adaptive chroma comb with a notched match test, burst-referenced colour with soft coring (`set-sat`), cross-colour suppression at sharp luma edges, and temporal noise reduction on still areas.
+   - **Concealment and deinterlacing:** missing rows are filled from history with per-band motion checks and scene-cut awareness. `BOB` / `ELA` / `WEAVE` / `ADAPTIVE` deinterlacing runs on rotating field buffers.
+   - **Speed:** fp16 NEON render and resample on the A55 (`cfg.fp16`, `set-fp16`), 3-thread slice parallelism, and no frame copies. About 8 ms per field live.
+   - **Native-resolution SHM3:** full `640x480` NTSC / `640x576` PAL frames are published to a lock-free 3-slot shared buffer (`sdr_shm3.h`). Thermal reads and `/data` writes run on a low-priority worker, and the 4 ms antenna-diversity blitz is unchanged (`AUTO 4CH` on G3 / `AUTO 2CH` on N3).
+   - **Host-tested:** `sdr/cvbs/test_cvbs.c` generates NTSC/PAL test signals (bars, ramps, OSD, noise, clicks, holes, cuts) and checks colour gain, hue, edge position, parity and concealment. `cvbs_replay` decodes recorded `.bbd` captures offline.
 3. **8 Isolated `LD_PRELOAD` Mods (`mods/`):**
-   - `mod_display_hook.so`: G3-gated OLED refresh & VSync Genlock (`100HZ GENLOCK` / `100HZ LOW-LAT` / `60HZ ECO`), hardware double-buffered page flips with staged `FIELD` back-buffer pre-scaling and blank-free `GfxBeginUpdate`/`GfxEndUpdate` gating, and opt-in AG3N USB Screen Mirror (~3-5 FPS) + OLED keep-awake.
+   - `mod_display_hook.so`: G3-only OLED refresh matched to the signal (59.94 Hz NTSC, 100 Hz on locked PAL), hardware double-buffered page flips with staged `FIELD` back-buffer pre-scaling and blank-free `GfxBeginUpdate`/`GfxEndUpdate` gating, and opt-in AG3N USB Screen Mirror (~3-5 FPS) + OLED keep-awake.
    - `mod_sdr_view.so`: Cross-process `SYS_futex` wakeup (`< 30 µs`), one-pass AArch64 NEON filtered scaler (`sdr_scale.h`, `FULL 1080` 2.25x or NTSC `NATIVE 2X`), native 1080p `ANALOG HUD` with live goggles battery telemetry, black-flash hardening, and volatile RF popups.
    - `mod_analog_menu.so`: 3-column Cascade UI (including `DEINTERLACE`, `SCALE`, and the `ANALOG HUD` customization page with live preview: side, layout, font, size, color, `TOP DEBUG BAR`), 7 hot-reloadable themes, Night-Green stock UI tint, SD-safe internal log cleaner, and SDR daemon version-mismatch warning.
    - `mod_input_guard.so` · `mod_sounds.so` · `mod_background.so` · `mod_cal_hide.so` · `mod_switch_aircraft.so`.
@@ -255,13 +297,13 @@ Instead of queuing whole fields in a blocking FIFO, **AnalG3N v9.2.0** demodulat
 | Directory | Contents |
 |---|---|
 | [`installer/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/installer/README.txt) | Cross-platform One-Click Installer, prebuilt open-source payload (mods, 7 themes, 7 wallpapers), `build_payload.sh`, and 4-tier recovery menu |
-| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 AP + CP hooks (`s2_ap_hook.c`, `s2_cp_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, `fm_cvbs_demod`, `TEST1..TEST25` host verification suite |
+| [`sdr/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/sdr/README.md) | Sparrow2 Cortex-M7 AP + CP hooks (`s2_ap_hook.c`, `s2_cp_hook.c`), freestanding ARM64 `s2_sdr_daemon` + MJPEG DVR, the v10 `cvbs/` decoder with its host tests and capture replay |
 | [`mods/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/mods/README.md) | `LD_PRELOAD` mod loader (`libodji_loader.so`), crash guard, and AnalG3N UI / QoL / Display mods |
-| [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (1080p USB Screen Mirror & OBS Preview), DUML, ADB root, and 9-gate `safe-restore` |
+| [`tools/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/tools/README.md) | `g3_mirror.py` (1080p USB Screen Mirror & OBS Preview), latency test (`latency_flash.html` + `video_latency.py`), DUML, ADB root, and 9-gate `safe-restore` |
 | [`findings/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/findings/README.md) | Verified technical notes on Sparrow2 SDR DMA layouts, bootchain/SELinux, display compositor, and firmware matrices |
 | [`docs/media/`](https://codeberg.org/yi5/AnalG3N/src/branch/main/docs/media) | Hero banner, live Goggles 3 captures, Cascade UI renders, SVG diagrams, icons, and muted bench showcase MP4 |
 
-Rebuild every open-source binary in `installer/payload/` from source and run the full `TEST1..TEST25` + payload verification suite (requires `arm-none-eabi-gcc` + Android NDK or Docker):
+Rebuild every open-source binary in `installer/payload/` from source and run the host test suites + payload verification (requires `arm-none-eabi-gcc` + Android NDK or Docker):
 
 ```sh
 ./installer/build_payload.sh

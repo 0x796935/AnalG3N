@@ -81,9 +81,27 @@ int main(void)
         }
     }
 
-    int ok = mean_err < 8.0 && big < 5.0 && ma > 300u && ma < 340u;   /* |z|=500 -> (|I|+|Q|)/2 = 318 */
+    /* constant DC, 8-sample amplitude dips on the update probes but between find_step probes, segments of 516 samples (n % 8 == 4): no step, so no cut */
+    int false_cuts = 0;
+    {
+        dcf_t s2; int32_t d_i = 100 << 10, d_q = -50 * 1024; uint32_t m2 = 0u;
+        dcf_reset(&s2);
+        for (int seg = 0; seg < 200; seg++) {
+            for (int k = 0; k < 516; k++) {
+                double a = (seg > 20 && (k & 63) >= 24 && (k & 63) < 32) ? 100.0 : 500.0;   /* dips only after the radius is learned */
+                double f = 0.4e6 + sin((seg * 516 + k) * 0.02) * 3.0e6;
+                ph += 2.0 * M_PI * f / FS;
+                int i = (int)lrint(a * cos(ph)) + 100, q = (int)lrint(a * sin(ph)) - 50;
+                ring[2 * k] = (uint32_t)(uint16_t)(int16_t)i | ((uint32_t)(uint16_t)(int16_t)q << 16);
+            }
+            uint32_t c2 = 0u;
+            dcf_update(ring, 2u, 516u, &s2, &d_i, &d_q, &m2, &c2);
+            false_cuts += (c2 != 0u);
+        }
+    }
+    int ok = mean_err < 8.0 && big < 5.0 && ma > 300u && ma < 340u && !false_cuts;   /* |z|=500 -> (|I|+|Q|)/2 = 318 */
     printf("DCF circle fit: mean |err|=%.2f LSB (CP mean tracker: %.1f), >20 LSB on %.2f%% of samples, "
-           "cuts=%d (max %d samples off a step), mean_abs=%u: %s\n",
-           mean_err, (double)b_sum / b_n, big, n_cut, cut_err_max, ma, ok ? "PASS" : "FAIL");
+           "cuts=%d (max %d samples off a step), mean_abs=%u, false cuts at n%%8==4: %d: %s\n",
+           mean_err, (double)b_sum / b_n, big, n_cut, cut_err_max, ma, false_cuts, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

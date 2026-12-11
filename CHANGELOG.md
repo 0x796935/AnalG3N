@@ -1,5 +1,48 @@
 # Changelog
 
+## v10 preview (branch `v10-rebuild`): Rebuilt CVBS Decoder, fp16 NEON, 52 ms Glass-to-Glass
+
+<p align="center">
+  <img src="docs/media/v9-vs-v10.png" alt="Same recorded signal decoded by v9.2 (left) and v10 (right)" width="100%"><br>
+  <em>Before / after on the same recorded signal: <strong>v9.2 (left)</strong> vs <strong>v10 (right)</strong>.</em>
+</p>
+
+| Live on Goggles 3 (R5, strong signal) | before | after |
+|---|---|---|
+| Decoder time per field | 16.2 ms | **8.0 ms** |
+| Video waiting for the decoder | 13-19 ms | **0.5 ms** |
+| Field received → frame ready | 20-26 ms | **2.6 ms** |
+| Glass-to-glass (240 fps phone test) | ~70 ms (v9.2) | **~52 ms** |
+
+<p align="center">
+  <video src="docs/media/latency-240fps-slowmo.mp4" controls muted playsinline width="360"></video><br>
+  <a href="docs/media/latency-240fps-slowmo.mp4"><strong>▶ 240 fps slow-motion latency test (full clip, 88 s at 8x slow, muted)</strong></a><br>
+  <em>Uncut 240 fps clip: a counter runs from each PC screen flip until the goggle eyepiece follows (11-14 frames, 46-58 ms, over 18 flips).</em>
+</p>
+
+- **New decoder (`sdr/cvbs/`, replaces `sdr/fm_cvbs_demod.{c,h}` and `sdr/analog_offline.c`):**
+  - One decoder object with no file-scope state. It reads straight from the daemon's ring through a stream view that knows about the radio's RX gaps, and decodes 4 strips per field as soon as each strip's lines arrive. A late last strip closes the field at a deadline instead of costing a whole refresh.
+  - Sub-sample H edges with robust per-line levels, a fitted line grid (no per-line tears), voted V sync and field parity, and pause re-anchoring.
+  - FM click removal, a Lanczos-4 resampler onto a 640-px line-locked grid, and a 3-line adaptive chroma comb with a notched match test.
+  - Colour: burst-referenced colour plus automatic colour control for NTSC and PAL. Saturation defaults to 60 % (`set-sat <pct>`, 0-200). Soft chroma coring and cross-colour suppression at sharp luma steps.
+  - Temporal noise reduction on still areas: static-wall noise 2.2 → 1.1 vs v9.2.
+  - Scene-cut-aware concealment with per-band motion checks, so a cut no longer shows a stale band from the previous field.
+  - `BOB` / `ELA` / `WEAVE` / `ADAPTIVE` deinterlacing on rotating field buffers. Weave combing is about 3x lower than v9.2.
+  - Host tests (`sdr/cvbs/test_cvbs.c`: NTSC/PAL, 525i/625i/240p, noise, clicks, holes, pauses, cuts) and an offline capture replay (`cvbs_replay`).
+- **Speed (G3 Cortex-A55):**
+  - The row renderer (`sdr/cvbs/cvbs_render.inc`) is written once and built for float and for `_Float16`. The line resampler has an fp16 NEON path too, so each instruction handles 8 pixels instead of 4.
+  - The daemon picks fp16 when `HWCAP_ASIMDHP` is present (`/proc/self/auxv`). `set-fp16 0|1` switches it live for A/B tests, and the `[perf]` line shows `fp16=`.
+  - On one core: render 15.0 → 9.1 ms and resample 4.3 → 3.0 ms per field. Output is about 55 dB PSNR against float, with no brightness or colour shift.
+  - Line measurement, resampling and rendering run in parallel slices across the daemon thread and 2 helpers. Field buffers rotate instead of being copied.
+- **Radio / USB (`sdr/s2_ap_hook.c`, `sdr/s2_sdr_daemon.c`):**
+  - 24 KiB USB TX requests (flag bit 12) let `DUAL` antenna mode keep up in real time: concealed rows 23 % → 0, overruns 2-3/s → 0.
+  - 6 ms RX-gap fill (`set-gapfill`, adapted from djAI) and a corrected NTSC V sign (default `+1`).
+- **Display (`mods/mods/display-hook`, `mods/mods/analog-menu`):** the G3 OLED refresh follows the standard (59.94 Hz 1:1 NTSC, 100 Hz on locked PAL). The `OLED REFRESH` menu row and the 100 Hz user modes are removed.
+- **Latency instrumentation & tools:**
+  - The daemon `[perf]` line adds `arr2buf_us` (last sample of a field → frame ready) and `q_us` (video waiting for the decoder). `sdr-view.log` adds `[lat] buf2flip_us` / `push_us`.
+  - `tools/latency_flash.html` is a random white/black flash page. `tools/video_latency.py` measures glass-to-glass from a phone clip, with cross-correlation, `--pc-box`, and timestamps scaled back to real time for slow-motion clips.
+- The binaries still report version `9.2.0` until the v10 release bump.
+
 ## License change: MIT -> GPL-3.0-or-later
 
 - AnalG3N is now licensed under **GPL-3.0-or-later** (`LICENSE`). Earlier releases remain available under MIT.

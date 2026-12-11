@@ -38,3 +38,13 @@ Lean host-side utilities required for **ADB root**, **read-only status/recon**, 
   ```
   Automatically resolves offsets across `libew_gls.so` (Android `APS2` / `DT_RELA` GOT + VMT + AArch64 prologues), `gps.default.so`, `lk_bllk.bin`, `ap.bin`, `cp.bin` (including Thumb-2 `b.w` branch encoding), `l1c_bllk.bin`, `l1c2.bin`, and `IM*H` `.img` headers, comparing every entry against the `01.00.1600` baseline and emitting ready-to-paste C `#define`s and `s2_rf_switch.sh` lines.
 - **Offline unit tests:** `python3 tools/test_fw_offset_finder.py`.
+
+### `tools/latency_flash.html` + `tools/video_latency.py` - Glass-to-Glass Latency Test
+- Open `latency_flash.html` full-screen on a PC. It flips between white with a green border and black with a magenta border at random 350-850 ms intervals.
+- Point the drone camera at the PC screen, then film the PC screen and a goggle eyepiece together with a phone in slow motion (240 fps is best).
+- Measure the clip:
+  ```bash
+  python3 tools/video_latency.py out.html full:~/Downloads/clip.mp4 --lens x0,x1,y0,y1 --pc-box x0,x1,y0,y1
+  ```
+  Boxes are in 270x480 portrait pixels: `--lens` frames the eyepiece, `--pc-box` the PC screen or its border. Slow-motion clips are scaled back to real time automatically, using the phone's `capture.fps` tag. Lower the phone's exposure so the eyepiece isn't blown out; a clipped eyepiece hides the switch from the `full` mode.
+- The tool prints the median latency per switch direction plus a cross-correlation lag, and writes an HTML chart. v10 measured about 52 ms on the G3 (`docs/media/latency-240fps-slowmo.mp4`).

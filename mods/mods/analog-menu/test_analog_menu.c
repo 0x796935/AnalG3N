@@ -288,7 +288,6 @@ int main(int argc, char **argv)
     snprintf(s.theme, sizeof s.theme, "night-green");
     s.brightness = -20;
     s.aspect = 2;
-    s.oled_hz_mode = 0; /* 60HZ ECO */
     s.scale_native = 1; /* NATIVE 2X */
     s.antenna = 2;
     s.gain = 7;
@@ -309,7 +308,7 @@ int main(int argc, char **argv)
     CHECK(s2.standard == 2 && s2.video_mode == 1 && s2.deinterlace == 3 &&
           s2.menu_side == 1 && s2.startup == 1, "settings enums");
     CHECK(!strcmp(s2.theme, "night-green") && s2.theme_idx == 5, "theme persist");
-    CHECK(s2.brightness == -20 && s2.aspect == 2 && s2.oled_hz_mode == 0 &&
+    CHECK(s2.brightness == -20 && s2.aspect == 2 &&
           s2.scale_native == 1 && s2.antenna == 2 && s2.gain == 7, "settings values");
     CHECK(s2.dji_menu_beeps == 0 && s2.dji_warnings == 0 &&
           s2.odji_menu_beeps == 1 && s2.sound_vol == 60 && s2.sound_pack == 3 &&
@@ -550,28 +549,26 @@ int main(int argc, char **argv)
     rc = am_input(&ui, &s, &st, 28, 1500, g_theme_count); /* row 0: R_CLEAN_LOGS */
     CHECK(rc == AM_RES_CLEAN_LOGS, "OK on CLEAN INTERNAL LOGS queues cleanup");
 
-    /* ---- Capability-gated OLED REFRESH row: HIDDEN on N3, SHOWN & selectable on G3 ---- */
+    /* ---- OLED REFRESH row removed: timing now follows the detected standard
+     *      (NTSC 60Hz 1:1 / PAL 100Hz 2:1), same row list on N3 and G3. ---- */
     {
         int cnt_n3 = 0, cnt_g3 = 0;
         g_has_oled_100hz = 0; /* DJI Goggles N3 (60 Hz LCD) */
         const int *rows_n3 = am_cat_rows(AM_CAT_ANALOG, &cnt_n3);
-        int has_row_n3 = 0, scale_pos_n3 = -1;
-        for (int i = 0; i < cnt_n3; i++) {
-            if (rows_n3[i] == R_OLED_HZ) has_row_n3 = 1;
+        int scale_pos_n3 = -1;
+        for (int i = 0; i < cnt_n3; i++)
             if (rows_n3[i] == R_SCALE) scale_pos_n3 = i;
-        }
-        CHECK(has_row_n3 == 0 && cnt_n3 == 14 && scale_pos_n3 == 7, "N3 hides OLED REFRESH row and exposes SCALE");
+        CHECK(cnt_n3 == 14 && scale_pos_n3 == 7, "N3 analog rows: 14, SCALE at 7");
 
         g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
         const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
-        int oled_pos = -1, deint_pos = -1, scale_pos = -1;
+        int deint_pos = -1, scale_pos = -1;
         for (int i = 0; i < cnt_g3; i++) {
-            if (rows_g3[i] == R_OLED_HZ) oled_pos = i;
             if (rows_g3[i] == R_DEINTERLACE) deint_pos = i;
             if (rows_g3[i] == R_SCALE) scale_pos = i;
         }
         CHECK(deint_pos == 5, "DEINTERLACE row exposed at index 5");
-        CHECK(oled_pos == 7 && scale_pos == 8 && cnt_g3 == 15, "G3 exposes OLED REFRESH (7) and SCALE (8)");
+        CHECK(scale_pos == 7 && cnt_g3 == 14, "G3 analog rows: 14, SCALE at 7 (no OLED row)");
 
         /* Test dedicated ANALOG HUD customization menu (side, layout, font, size, color, top bar + L/R quick cycle) */
         {
@@ -641,21 +638,6 @@ int main(int argc, char **argv)
               strstr(ui.toast, "ADAPTIVE") != NULL, "DEINTERLACE commits ADAPTIVE");
 
         am_settings_defaults(&s);
-        CHECK(s.oled_hz_mode == 2, "G3 OLED refresh defaults to 100HZ GENLOCK (2)");
-        init_ui(&ui);
-        ui.cat = AM_CAT_ANALOG;
-        ui.depth = AM_DEPTH_SUB;
-        ui.sub_row[AM_CAT_ANALOG] = oled_pos;
-        CHECK(am_input(&ui, &s, &st, 28, 1550, g_theme_count) == AM_RES_NONE &&
-              ui.depth == AM_DEPTH_PICK && ui.pick_idx == 2, "OK opens OLED REFRESH picker");
-        /* Cycle DOWN (wraps 2 -> 0 = 60HZ ECO) and apply */
-        am_input(&ui, &s, &st, 103, 1550, g_theme_count);
-        CHECK(ui.pick_idx == 0, "picker cycles to 60HZ ECO");
-        rc = am_input(&ui, &s, &st, 28, 1550, g_theme_count);
-        CHECK(rc == AM_RES_APPLY && s.oled_hz_mode == 0 && ui.qol_dirty == 1 &&
-              strstr(ui.toast, "60HZ ECO") != NULL, "OLED REFRESH switches to 60HZ ECO");
-
-        am_settings_defaults(&s);
         CHECK(s.scale_native == 0, "SCALE defaults to FULL 1080 (0)");
         init_ui(&ui);
         ui.cat = AM_CAT_ANALOG;
@@ -692,11 +674,14 @@ int main(int argc, char **argv)
     ui.chan_band = 4;
     ui.chan_ch = 2;
     am_input(&ui, &s, &st, 105, 1700, g_theme_count); /* ch + 1 = 3 */
-    am_input(&ui, &s, &st, 103, 1700, g_theme_count); /* band + 1 = 5 */
+    am_input(&ui, &s, &st, 103, 1700, g_theme_count); /* band + 1 = 5 (L4 5453: untunable) */
+    rc = am_input(&ui, &s, &st, 28, 1700, g_theme_count);
+    CHECK(rc == AM_RES_NONE && ui.channel_panel && s.band != 5, "channel grid rejects untunable");
+    am_input(&ui, &s, &st, 105, 1700, g_theme_count); /* ch 4 = L5 5493 */
     rc = am_input(&ui, &s, &st, 28, 1700, g_theme_count);
     CHECK(rc == AM_RES_APPLY && !ui.channel_panel &&
-          s.band == 5 && s.channel == 3 &&
-          s.freq_mhz == AM_BAND_FREQ[5][3], "channel grid tunes");
+          s.band == 5 && s.channel == 4 &&
+          s.freq_mhz == AM_BAND_FREQ[5][4], "channel grid tunes");
 
     /* ---- Left & Right edge layout bounds ---- */
     for (int side = 0; side <= 1; side++) {

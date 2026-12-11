@@ -1,5 +1,9 @@
 # CP offload: run part of the analog demod on the Sparrow2 CP core
 
+> **Status (2026-12-11):** shipped differently. The live AP side is `cp_submit_job` / `cp_pipe_flush` in
+> `sdr/s2_ap_hook.c` (CP runs every chunk, FM flag 64). The "model A" driver `s2_cp_offload_ap.h` described
+> below never shipped and was removed; read the rest as history.
+
 **Why this exists.** The FM discriminator + DUAL MRC run on the Sparrow2 **M7 AP** and are ~3% short
 of real time for dual-antenna. The demod can't move to the E3T (raw I/Q needs 30–245 MB/s but the
 internal USB link caps at ~27 MB/s — see [rxdfe-and-iq-streaming.md](rxdfe-and-iq-streaming.md)), and

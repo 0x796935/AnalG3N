@@ -3,21 +3,21 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "fm_cvbs_demod.h"
+#include "cvbs/cvbs.h"
 #include "sdr_scale.h"
 #include "sdr_shm3.h"
 #define W 1920
 #define H 1080
-static fm_cvbs_demod_t d;
+static struct { uint32_t fb[CVBS_W * CVBS_H_MAX]; int out_h; } d;   /* a decoded field */
 static uint32_t full[W * H + 16];
 static uint32_t bands[W * H + 16];
 static sdr_scale_t sc;
 static sdr_scale_cache_t cache;
 
-/* Former daemon-side fm_cvbs_blit_band_1920x1080(): now the presenter's one-pass scaler. */
+/* The presenter's one-pass scaler over a decoded 640-wide field. */
 static void blit_band(const uint32_t *src, int src_h, int raw, uint32_t *dst, int wide, int y0, int y1)
 {
-    sdr_scale_setup(&sc, src, CVBS_OUT_W, src_h, CVBS_OUT_W, 0, 0, raw,
+    sdr_scale_setup(&sc, src, CVBS_W, src_h, CVBS_W, 0, 0, raw,
                     wide ? 0 : 240, wide ? W : 1440, H);
     sdr_scale_cache_reset(&cache);
     sdr_scale_frame_band(dst, W, W, H, &sc, &cache, y0, y1);
@@ -25,16 +25,15 @@ static void blit_band(const uint32_t *src, int src_h, int raw, uint32_t *dst, in
 
 static void test_layout(void)
 {
-    assert(CVBS_OUT_W == 640);
+    assert(CVBS_W == 640);
     for (int standard = 0; standard < 2; standard++) {
         d.out_h = standard ? 288 : 240;
         for (int y = 0; y < d.out_h; y++)
-            for (int x = 0; x < CVBS_OUT_W; x++)
-                d.fb[y * CVBS_OUT_W + x] = 0xff000000u | (uint32_t)(y << 8) | (x & 1 ? 255u : 0u);
+            for (int x = 0; x < CVBS_W; x++)
+                d.fb[y * CVBS_W + x] = 0xff000000u | (uint32_t)(y << 8) | (x & 1 ? 255u : 0u);
         for (int wide = 0; wide < 2; wide++) {
             int left = wide ? 0 : 240, width = wide ? W : 1440;
             for (int raw = 0; raw < 2; raw++) {
-                d.video_mode = raw ? CVBS_VMODE_RAW_CLR : CVBS_VMODE_QUALITY;
                 memset(full, 0x55, sizeof full);
                 memset(bands, 0x55, sizeof bands);
                 blit_band(d.fb, d.out_h, raw, full, wide, -5, H + 5);
@@ -48,7 +47,7 @@ static void test_layout(void)
                 }
                 assert(full[left] == d.fb[0]);
                 assert(full[left + width - 1] == d.fb[639]);
-                assert(full[(H - 1) * W + left + width - 1] == d.fb[d.out_h * CVBS_OUT_W - 1]);
+                assert(full[(H - 1) * W + left + width - 1] == d.fb[d.out_h * CVBS_W - 1]);
                 int sample = (int)(full[left + 1] & 255u);
                 int expected = raw ? 0 : (wide ? 85 : 113);
                 assert(sample >= expected - 1 && sample <= expected + 1);

@@ -286,21 +286,11 @@ int main(void)
         snprintf(g_test_device_prop, sizeof g_test_device_prop, "e3t_zv902");
         assert(odji_display_hook_has_100hz() == 1);
 
-        /* Config parser */
-        assert(dh_parse_oled_mode("mode=0\n") == DH_OLED_60HZ_ECO);
-        assert(dh_parse_oled_mode("mode=1\n") == DH_OLED_100HZ_FIXED);
-        assert(dh_parse_oled_mode("mode=2\n") == DH_OLED_100HZ_GENLOCK);
-        assert(dh_parse_oled_mode("60\n") == DH_OLED_60HZ_ECO);
-        assert(dh_parse_oled_mode("genlock\n") == DH_OLED_100HZ_GENLOCK);
-        assert(dh_parse_oled_mode("") == DH_OLED_100HZ_GENLOCK);
-
-        /* Timing matrix: fixed per mode, never a slewed preset (each switch blanks the panel) */
-        assert(dh_select_timing(DH_OLED_60HZ_ECO, 0) == DH_TIMING_60_ECO);
-        assert(dh_select_timing(DH_OLED_60HZ_ECO, 1) == DH_TIMING_5994_NOM);
-        assert(dh_select_timing(DH_OLED_100HZ_FIXED, 0) == DH_TIMING_100_NOM);
-        assert(dh_select_timing(DH_OLED_100HZ_FIXED, 1) == DH_TIMING_100_NOM);
-        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 0) == DH_TIMING_100_NOM);
-        assert(dh_select_timing(DH_OLED_100HZ_GENLOCK, 1) == DH_TIMING_100_NOM);
+        /* Timing follows the detected standard: NTSC exact 1:1, PAL clean 2:1.
+         * Each switch is a full mode-set that blanks the panel, so it is applied
+         * once per standard lock, never slewed. */
+        assert(dh_select_timing(1) == DH_TIMING_5994_NOM);  /* NTSC -> 59.94 Hz */
+        assert(dh_select_timing(0) == DH_TIMING_100_NOM);   /* PAL  -> 100 Hz   */
 
         /* Verify dh_maps_find_ex extracts exact dmabuf inodes for single-surface matching */
         const char *maps_ino =

@@ -34,6 +34,8 @@ typedef struct {
     int src_w, src_h, src_stride;
     int frame_h;              /* rows of the displayed frame (2*src_h for FIELD) */
     int field, parity, nearest;
+    int yuv;                  /* source rows are YUV (SHM3_FMT_YUV: Y[w], Cb[w/2], Cr[w/2] at 2*src_stride bytes),
+                                 converted to ARGB once per row on the way into the row cache */
     int out_x0, out_w, out_h; /* active video span inside a 1920-wide output row */
     int win_y0, win_h;        /* picture rows [win_y0, win_y0+win_h) of the out_h-row frame; the rest is black
                                  (NATIVE 2X: 1280x960 centred in 1920x1080 -> 60-row bars) */
@@ -80,6 +82,7 @@ static inline void sdr_scale_setup(sdr_scale_t *s, const uint32_t *src, int src_
     s->field = field ? 1 : 0;
     s->parity = (field && parity) ? 1 : 0;
     s->nearest = nearest ? 1 : 0;
+    s->yuv = 0;
     s->frame_h = s->field ? src_h * 2 : src_h;
     s->out_x0 = out_x0;
     s->out_w = out_w;
@@ -127,6 +130,45 @@ static inline void sdr_scale_setup(sdr_scale_t *s, const uint32_t *src, int src_
     s->tab_src_w = src_w;
     s->tab_out_w = out_w;
     s->tab_nearest = s->nearest;
+}
+
+/* Source rows are YUV (call after sdr_scale_setup). */
+static inline void sdr_scale_set_yuv(sdr_scale_t *s, int yuv) { s->yuv = yuv ? 1 : 0; }
+
+/* One YUV row (Y[w], Cb[w/2], Cr[w/2], BT.709 video range) -> ARGB8888, 6-bit fixed point:
+ * R = 1.164 (Y-16) + 1.793 Cr', G = 1.164 (Y-16) - 0.213 Cb' - 0.533 Cr', B = 1.164 (Y-16) + 2.112 Cb'. */
+static inline int sdr_scale_yuv_c8(int v) { v = (v + 32) >> 6; return v < 0 ? 0 : v > 255 ? 255 : v; }
+static inline void sdr_scale_yuv_row(const uint8_t *row, int w, uint32_t *out)
+{
+    const uint8_t *cb = row + w, *cr = row + w + w / 2;
+    int x = 0;
+#ifdef SDR_SCALE_NEON
+    const int16x8_t k16 = vdupq_n_s16(16), k128 = vdupq_n_s16(128);
+    for (; x + 16 <= w; x += 16) {
+        uint8x16_t y8 = vld1q_u8(row + x);
+        int16x8_t u = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cb + x / 2))), k128);
+        int16x8_t v = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cr + x / 2))), k128);
+        int16x8x2_t rv = vzipq_s16(vmulq_n_s16(v, 115), vmulq_n_s16(v, 115));
+        int16x8_t gc = vmlaq_n_s16(vmulq_n_s16(u, -14), v, -34);
+        int16x8x2_t gv = vzipq_s16(gc, gc);
+        int16x8x2_t bv = vzipq_s16(vmulq_n_s16(u, 135), vmulq_n_s16(u, 135));
+        for (int h = 0; h < 2; h++) {
+            uint8x8_t yh = h ? vget_high_u8(y8) : vget_low_u8(y8);
+            int16x8_t yy = vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(yh)), k16), 75);
+            uint8x8x4_t o;
+            o.val[0] = vqrshrun_n_s16(vqaddq_s16(yy, bv.val[h]), 6);
+            o.val[1] = vqrshrun_n_s16(vqaddq_s16(yy, gv.val[h]), 6);
+            o.val[2] = vqrshrun_n_s16(vqaddq_s16(yy, rv.val[h]), 6);
+            o.val[3] = vdup_n_u8(255);
+            vst4_u8((uint8_t *)(out + x + 8 * h), o);
+        }
+    }
+#endif
+    for (; x < w; x++) {
+        int yy = (row[x] - 16) * 75, u = cb[x / 2] - 128, v = cr[x / 2] - 128;
+        out[x] = 0xff000000u | (uint32_t)sdr_scale_yuv_c8(yy + 115 * v) << 16 |
+                 (uint32_t)sdr_scale_yuv_c8(yy - 14 * u - 34 * v) << 8 | (uint32_t)sdr_scale_yuv_c8(yy + 135 * u);
+    }
 }
 
 /* Letterbox the picture: it covers frame rows [y0, y0+h) (call after sdr_scale_setup). */
@@ -260,7 +302,13 @@ static inline const uint32_t *sdr_scale_cached_hrow(const sdr_scale_t *s, sdr_sc
     else if (keep >= 0 && c->y[0] == keep && c->src[0] == s->src) v = 1;
     else if (keep >= 0 && c->y[1] == keep && c->src[1] == s->src) v = 0;
     else v = (c->y[0] < c->y[1]) ? 0 : 1; /* evict the lower row: output rows walk downward */
-    sdr_scale_hrow(s, s->src + (size_t)sy * (size_t)s->src_stride, c->row[v]);
+    if (s->yuv) {
+        uint32_t argb[SDR_SCALE_MAX_OUT_W] __attribute__((aligned(16)));
+        sdr_scale_yuv_row((const uint8_t *)s->src + (size_t)sy * (size_t)s->src_stride * 2u, s->src_w, argb);
+        sdr_scale_hrow(s, argb, c->row[v]);
+    } else {
+        sdr_scale_hrow(s, s->src + (size_t)sy * (size_t)s->src_stride, c->row[v]);
+    }
     c->y[v] = sy;
     c->src[v] = s->src;
     return c->row[v];

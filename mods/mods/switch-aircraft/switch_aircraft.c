@@ -40,6 +40,7 @@
 #endif
 
 #include "../../api.h"
+#include "sa_md5.h"
 
 #define SA_DIR          "/data/local/tmp/odji"
 #define SA_CMD_FILE     SA_DIR "/analog.cmd"
@@ -57,6 +58,21 @@
 #define SA_VMT_ELF_VADDR        0x6c94ec0UL
 #define SA_GOT_GET_DELTA        (0x6cc0a38UL - SA_VMT_ELF_VADDR) /* +0x2bb78 */
 #define SA_GOT_SET_DELTA        (0x6cc0a40UL - SA_VMT_ELF_VADDR) /* +0x2bb80 */
+
+/* Per-firmware libew_gls.so GOT slots, keyed by the live library's MD5 so each
+ * goggles model/firmware gets the offsets that match IT — a single hardcoded set
+ * points at the wrong GOT on any other build and crashes the UI. These are the
+ * safe fallback; sa_worker() still prefers the dynamic ELF resolver below, and
+ * verifies all 4 pointers before patching either way. vmt/got are file vaddrs;
+ * only (got - vmt) is used (ASLR-invariant), added to the dlsym'd live vmt. */
+typedef struct { const char *md5; unsigned long vmt, got_get, got_set; } sa_fw_offsets_t;
+static const sa_fw_offsets_t SA_FW_TABLE[] = {
+    {"6f9dbbb92ca4dc56c1e877283b8c3190", 0x6c94ec0UL, 0x6cc0a38UL, 0x6cc0a40UL}, /* G3 e3t_zv902 01.00.1600 */
+    {"83d4fa08421cf230c44b8a086b39c6da", 0x68f7d20UL, 0x6a20cd0UL, 0x6a20cd8UL}, /* G3 e3t_zv902 10.00.62.24 */
+    {"7d3cbbefcdeddc8863127bf3b2bfac67", 0x61f6500UL, 0x6318b08UL, 0x6318b10UL}, /* N3 e3t_zv300 01.00.0900 */
+};
+static unsigned long g_got_get_delta = SA_GOT_GET_DELTA;
+static unsigned long g_got_set_delta = SA_GOT_SET_DELTA;
 #define SA_DS_OFF_CUR_IDX       0x230
 #define SA_DS_OFF_LUT_COUNT     0x26c
 #define SA_DS_OFF_SYNCING       0x271
@@ -465,6 +481,27 @@ static void hook_set_uav(void *self, int idx)
     g_orig_set_uav(self, idx);
 }
 
+/* Fingerprint the live libew_gls.so and pick its GOT deltas from SA_FW_TABLE.
+ * Unknown md5 -> keep the compile-time fallback; the dynamic resolver and the
+ * 4-pointer verify in sa_worker still protect against patching the wrong build. */
+static void sa_select_fw_offsets(void)
+{
+    char hex[33];
+    if (sa_md5_file("/system/lib64/libew_gls.so", hex) != 0) {
+        sa_log("libew_gls.so md5 unavailable; using dynamic resolver + default offsets");
+        return;
+    }
+    for (size_t i = 0; i < sizeof(SA_FW_TABLE) / sizeof(SA_FW_TABLE[0]); i++) {
+        if (strcmp(hex, SA_FW_TABLE[i].md5) == 0) {
+            g_got_get_delta = SA_FW_TABLE[i].got_get - SA_FW_TABLE[i].vmt;
+            g_got_set_delta = SA_FW_TABLE[i].got_set - SA_FW_TABLE[i].vmt;
+            sa_log("libew_gls.so md5=%s -> GOT deltas 0x%lx/0x%lx", hex, g_got_get_delta, g_got_set_delta);
+            return;
+        }
+    }
+    sa_log("libew_gls.so md5=%s not in table; relying on dynamic resolver", hex);
+}
+
 /* ---- Late installer thread (waits until libew_gls.so is dlopen'd) ------ */
 
 static void *sa_worker(void *arg)
@@ -492,6 +529,9 @@ static void *sa_worker(void *arg)
             return NULL;
         }
 
+        /* Pick the GOT offsets that match THIS libew_gls.so (by md5) before use. */
+        sa_select_fw_offsets();
+
         /* Dynamically resolve VMT slots, struct field offsets, and GOT slots from live
          * libew_gls.so ELF metadata so this mod works across regional/future firmwares;
          * verified 01.00.1600 constants serve as safe fallbacks. */
@@ -507,8 +547,8 @@ static void *sa_worker(void *arg)
                                 item_vmt);
 
         uint8_t *vmt_base = (uint8_t *)vmt;
-        void **got_get = (void **)(vmt_base + SA_GOT_GET_DELTA);
-        void **got_set = (void **)(vmt_base + SA_GOT_SET_DELTA);
+        void **got_get = (void **)(vmt_base + g_got_get_delta);
+        void **got_set = (void **)(vmt_base + g_got_set_delta);
 #ifdef __linux__
         {
             sa_got_search_t q = {

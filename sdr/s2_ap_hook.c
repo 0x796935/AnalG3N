@@ -380,6 +380,8 @@ static void odji_usb_tx_task(void *arg)
             uint32_t cap = 8u;
 #ifdef TARGET_G3_1400
             if (g_usb_req_big_used != 0u) cap = USB_REQ_BIG_SZ / TX_SLOT_BYTES;   /* one big request per DEV_WRITE */
+#else
+            cap = 1u;   /* N3: stock 2048 B TX pool not upgraded -> don't coalesce, bound pool pressure */
 #endif
             if (max_b > cap) max_b = cap;
             while (batch_slots < max_b && g_tx_len[slot + batch_slots] == TX_SLOT_BYTES) {

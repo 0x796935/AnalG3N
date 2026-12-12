@@ -3,7 +3,7 @@
  * Input: one signed byte per sample, FM discriminator output (127 codes = pi rad/sample) at 15.36, 10.24 or
  * 7.68 MSPS, read in place from the daemon's ring through a cvbs_view_t (absolute sample positions). Gap-fill
  * holes (radio DMA seizes) are blank-filled by the daemon with cvbs_fill_byte() and listed in the view.
- * Output: one field at a time (640 x 240 NTSC / 288 PAL, ARGB8888), finished strip by strip (4 per field),
+ * Output: one field at a time (640 x 240 NTSC / 288 PAL, ARGB8888, or YUV rows in the HYBRID preset), finished strip by strip (4 per field),
  * missing rows concealed per strip, so staged rows are final.
  *
  *   cvbs_init(d, &cfg);
@@ -24,6 +24,13 @@
 enum { CVBS_AUTO = 0, CVBS_NTSC = 1, CVBS_PAL = 2 };
 enum { CVBS_MODE_COLOR = 0, CVBS_MODE_MONO = 1 };
 enum { CVBS_DEINT_BOB = 0, CVBS_DEINT_ELA = 1, CVBS_DEINT_WEAVE = 2, CVBS_DEINT_ADAPTIVE = 3 };
+/* QUALITY: ARGB8888 fields (v10).  HYBRID: YUV fields (layout below), motion-adaptive temporal grain filter on
+ * all planes (cfg.no_tnr = off), cross-line burst agreement holding weak colour, concealment held <= 2 fields. */
+enum { CVBS_PRESET_QUALITY = 0, CVBS_PRESET_HYBRID = 1 };
+
+/* HYBRID field rows (cvbs_field, and cvbs_render_native_rows at 2 * stride bytes per row): CVBS_YUV_ROW bytes,
+ * Y[640] then Cb[320], Cr[320] (half width, each the mean of a pixel pair); BT.709 video range (Y 16..235). */
+#define CVBS_YUV_ROW (2 * CVBS_W)
 
 enum {                     /* cvbs_out_t.err, stable for logs */
     CVBS_OK = 0,
@@ -61,6 +68,7 @@ typedef struct {
     int      no_tnr;           /* 1: no temporal noise reduction (default 0 = on) */
     int      sat_pct;          /* colour saturation, % of the standard (burst-referenced) level; 0 = 60 */
     int      fp16;             /* 1: render in half precision (AArch64 FEAT_FP16 only: check HWCAP_ASIMDHP) */
+    int      preset;           /* CVBS_PRESET_*; a change drops the field history (different pixel format) */
 } cvbs_cfg_t;
 
 typedef struct {
@@ -91,10 +99,11 @@ void     cvbs_close_field(cvbs_t *d, cvbs_out_t *o);    /* deadline: conceal the
 int      cvbs_fill_byte(const cvbs_t *d);                /* raw ring byte for blank (gap fill) */
 const cvbs_stats_t *cvbs_stats(const cvbs_t *d);
 
-const uint32_t *cvbs_field(const cvbs_t *d, int *rows, int *parity);
+const uint32_t *cvbs_field(const cvbs_t *d, int *rows, int *parity);   /* HYBRID: YUV rows, cast to bytes */
+int      cvbs_is_yuv(const cvbs_t *d);                                  /* fields hold YUV rows (HYBRID) */
 void     cvbs_native_geometry(const cvbs_t *d, int *rows, int *frame_h, int *full_frame);
 int      cvbs_native_rows_ready(const cvbs_t *d, int field_rows_done);
 void     cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0, int r1);   /* dst = frame row 0 */
-void     cvbs_blit_640x360(const cvbs_t *d, uint32_t *dst, int aspect_16_9);
+void     cvbs_blit_640x360(const cvbs_t *d, uint32_t *dst, int aspect_16_9);                  /* ARGB in both presets */
 
 #endif

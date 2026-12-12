@@ -1,7 +1,7 @@
 /* test_cvbs.c - host tests with exact ground truth: a standard composite generator (525i / 625i half-line VBI)
  * at the levels measured on a real FPV link (sync 22 codes, burst + chroma at 0.6 x standard), optional FM noise
  * and 6 ms gap-fill holes, fed through a ring exactly as the daemon does.
- *   cc -O2 test_cvbs.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c -lm -o test_cvbs && ./test_cvbs */
+ *   cc -O2 test_cvbs.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c cvbs_yuv.c -lm -o test_cvbs && ./test_cvbs */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +11,7 @@
 #define RING (1u << 20)
 static uint8_t ring[RING];
 static int fails;
+static int g_yuv, g_no_tnr;    /* run the decoder in the HYBRID preset / without temporal filtering */
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("  FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 
 typedef struct {
@@ -132,6 +133,8 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     cvbs_t *d = calloc(1, cvbs_sizeof());
     cvbs_cfg_t cfg = { (uint32_t)g->fs, CVBS_AUTO, CVBS_MODE_COLOR, CVBS_DEINT_BOB, 0, 1, 0 };
     cfg.sat_pct = 100;                   /* measure against the standard level */
+    cfg.preset = g_yuv ? CVBS_PRESET_HYBRID : CVBS_PRESET_QUALITY;
+    cfg.no_tnr = g_no_tnr;
     cvbs_init(d, &cfg);
     cvbs_span_t holes[64];
     int nh = 0;
@@ -177,9 +180,21 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
 
 /* ---------------------------------------------------------------- checks on each field */
 
-typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; } chk_t;
+typedef struct { const gen_t *g; int checked; double bar_err, grad_err, step_x; int nstep; double cgain, chue; int nc; double noise; int nn; } chk_t;
 
 static void px(uint32_t p, float *r, float *gg, float *b) { *r = (p >> 16 & 255) / 255.0f; *gg = (p >> 8 & 255) / 255.0f; *b = (p & 255) / 255.0f; }
+
+/* pixel i (= y * 640 + x) of a field as RGB 0..1: ARGB (QUALITY) or a YUV row (HYBRID, BT.709 video range) */
+static void pix(const uint32_t *fb, int i, float *r, float *gg, float *b)
+{
+    if (!g_yuv) { px(fb[i], r, gg, b); return; }
+    const uint8_t *row = (const uint8_t *)fb + (i / 640) * CVBS_YUV_ROW;
+    const int x = i % 640;
+    float y = (row[x] - 16) / 219.0f, cb = (row[640 + x / 2] - 128) / 224.0f, cr = (row[960 + x / 2] - 128) / 224.0f;
+    *r = fminf(fmaxf(y + 1.5748f * cr, 0), 1);
+    *gg = fminf(fmaxf(y - 0.1873f * cb - 0.4681f * cr, 0), 1);
+    *b = fminf(fmaxf(y + 1.8556f * cb, 0), 1);
+}
 
 static int g_verbose;
 static void check_field(const cvbs_t *d, int idx, void *ctx)
@@ -191,11 +206,11 @@ static void check_field(const cvbs_t *d, int idx, void *ctx)
     c->checked++;
     if (g_verbose && idx == 6) {
         for (int b = 0; b < 8; b++) {
-            float r, gg, bb; px(fb[20 * 640 + b * 80 + 40], &r, &gg, &bb);
+            float r, gg, bb; pix(fb, 20 * 640 + b * 80 + 40, &r, &gg, &bb);
             printf("    bar %d got %.2f %.2f %.2f want %.2f %.2f %.2f\n", b, r, gg, bb, bars[b][0], bars[b][1], bars[b][2]);
         }
         for (int y = rows / 3 + 6; y < rows; y += 30) {
-            float r, gg, bb; px(fb[y * 640 + 160], &r, &gg, &bb);
+            float r, gg, bb; pix(fb, y * 640 + 160, &r, &gg, &bb);
             printf("    row %3d par %d Y %.3f want %.3f\n", y, par, 0.299f * r + 0.587f * gg + 0.114f * bb, 0.1f + 0.8f * (float)(2 * y + par) / (float)(2 * rows));
         }
         const cvbs_stats_t *st = cvbs_stats(d);
@@ -205,7 +220,7 @@ static void check_field(const cvbs_t *d, int idx, void *ctx)
         float er = 0;
         for (int y = 10; y < 30; y++) {
             float r, gg, bb;
-            px(fb[y * 640 + b * 80 + 40], &r, &gg, &bb);
+            pix(fb, y * 640 + b * 80 + 40, &r, &gg, &bb);
             er += fabsf(r - bars[b][0]) + fabsf(gg - bars[b][1]) + fabsf(bb - bars[b][2]);
         }
         er /= 20 * 3;
@@ -213,7 +228,7 @@ static void check_field(const cvbs_t *d, int idx, void *ctx)
     }
     for (int y = rows / 3 + 6; y < rows - 4; y += 7) {      /* frame row 2y + par: dark if even, bright if odd */
         float acc = 0;
-        for (int x = 120; x < 200; x++) { float r, gg, bb; px(fb[y * 640 + x], &r, &gg, &bb); acc += 0.299f * r + 0.587f * gg + 0.114f * bb; }
+        for (int x = 120; x < 200; x++) { float r, gg, bb; pix(fb, y * 640 + x, &r, &gg, &bb); acc += 0.299f * r + 0.587f * gg + 0.114f * bb; }
         float want = par ? 0.8f : 0.2f, e = fabsf(acc / 80 - want);
         if (e > c->grad_err) c->grad_err = e;
         if (g_verbose > 1 && e > 0.3f) printf("    field %d par %d row %d pattern %.2f (want %.2f) cuts %u\n", idx, par, y, acc / 80, want, cvbs_stats(d)->cuts);
@@ -224,7 +239,7 @@ static void check_field(const cvbs_t *d, int idx, void *ctx)
             float y0 = 0.299f * bars[b][0] + 0.587f * bars[b][1] + 0.114f * bars[b][2];
             double tu = 0.492 * (bars[b][2] - y0), tv = 0.877 * (bars[b][0] - y0), du = 0, dv = 0;
             for (int x = b * 80 + 30; x < b * 80 + 50; x++) {
-                float r, gg, bb; px(fb[20 * 640 + x], &r, &gg, &bb);
+                float r, gg, bb; pix(fb, 20 * 640 + x, &r, &gg, &bb);
                 float yy = 0.299f * r + 0.587f * gg + 0.114f * bb;
                 du += 0.492 * (bb - yy) / 20; dv += 0.877 * (r - yy) / 20;
             }
@@ -232,11 +247,22 @@ static void check_field(const cvbs_t *d, int idx, void *ctx)
         }
         c->cgain += sqrt(nr * nr + ni * ni) / dd; c->chue += atan2(ni, nr) * 180 / M_PI; c->nc++;
     }
+    {   /* grain: luma standard deviation over the flat 0.2 area (x 330..470 below the bars) */
+        double s1 = 0, s2 = 0;
+        int n = 0;
+        for (int y = rows / 3 + 6; y < rows - 4; y++)
+            for (int x = 330; x < 470; x++) {
+                float r, gg, bb; pix(fb, y * 640 + x, &r, &gg, &bb);
+                double l = 0.299 * r + 0.587 * gg + 0.114 * bb;
+                s1 += l; s2 += l * l; n++;
+            }
+        c->noise += sqrt(fmax(s2 / n - (s1 / n) * (s1 / n), 0)); c->nn++;
+    }
     int y = rows - 10;                                      /* 50 % crossing of the step */
     for (int x = 440; x < 520; x++) {
         float r0, g0, b0, r1, g1, b1;
-        px(fb[y * 640 + x], &r0, &g0, &b0);
-        px(fb[y * 640 + x + 1], &r1, &g1, &b1);
+        pix(fb, y * 640 + x, &r0, &g0, &b0);
+        pix(fb, y * 640 + x + 1, &r1, &g1, &b1);
         if (g0 < 0.5f && g1 >= 0.5f) { c->step_x += x + (0.5f - g0) / (g1 - g0) + 0.5f; c->nstep++; break; }
     }
 }
@@ -272,14 +298,14 @@ static void check_motion(const cvbs_t *d, int idx, void *ctx)
     double worst = 0;
     for (int y = 0; y < rows; y += 3) {                      /* every row has the bar somewhere: one bright run */
         int bright = 0;
-        for (int x = 0; x < 640; x++) bright += ((fb[y * 640 + x] >> 8) & 255) > 128;
+        for (int x = 0; x < 640; x++) { float r, gg, bb; pix(fb, y * 640 + x, &r, &gg, &bb); bright += gg > 0.5f; }
         double e = fabs(bright - 40.0) / 40.0;
         if (e > worst) worst = e;
     }
     if (worst > m->worst) {
         m->worst = worst;
         FILE *f = fopen("/private/tmp/claude-501/s/009525546031/scratchpad/motion_worst.ppm", "wb");
-        if (f) {
+        if (f && !g_yuv) {
             fprintf(f, "P6 640 %d 255\n", rows);
             for (int i = 0; i < 640 * rows; i++) { uint8_t c3[3] = { fb[i] >> 16, fb[i] >> 8, fb[i] }; fwrite(c3, 1, 3, f); }
             fclose(f);
@@ -289,10 +315,48 @@ static void check_motion(const cvbs_t *d, int idx, void *ctx)
     m->checked++;
 }
 
+/* HYBRID grain filter: the NEON row filter is bit-identical to the plain C one */
+void cvbs_grain_row(uint8_t *cur, const uint8_t *prev);
+void cvbs_grain_row_ref(uint8_t *cur, const uint8_t *prev);
+static void test_grain_simd(void)
+{
+    uint8_t a[CVBS_YUV_ROW], b[CVBS_YUV_ROW], p[CVBS_YUV_ROW];
+    unsigned seed = 7;
+    int bad = 0;
+    for (int t = 0; t < 200; t++) {
+        for (int i = 0; i < CVBS_YUV_ROW; i++) {
+            seed = seed * 1103515245u + 12345u;
+            int base = (i * 7 + t * 13) & 255, noise = (int)(seed >> 16) % (t < 100 ? 9 : 255) - (t < 100 ? 4 : 127);
+            a[i] = b[i] = (uint8_t)(base + noise < 0 ? 0 : base + noise > 255 ? 255 : base + noise);
+            seed = seed * 1103515245u + 12345u;
+            p[i] = (uint8_t)(base + (t & 1 ? (int)(seed >> 16) % 5 - 2 : 0) & 255);
+        }
+        cvbs_grain_row(a, p);
+        cvbs_grain_row_ref(b, p);
+        bad += memcmp(a, b, sizeof a) != 0;
+    }
+    printf("%-26s %d/200 rows differ\n", "grain filter SIMD vs C", bad);
+    CHECK(bad == 0, "grain filter: SIMD and C differ on %d rows", bad);
+}
+
+/* static grain at CNR 20 dB: QUALITY (luma TNR), HYBRID filter off, HYBRID filter on */
+static double grain_of(int yuv, int no_tnr)
+{
+    g_yuv = yuv; g_no_tnr = no_tnr;
+    bars = BARS_LOW;
+    gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 20, 0.6, 0, 0 };
+    chk_t c = { &g, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    run(&g, (long)(0.4 * 15.36e6), check_field, &c);
+    g_yuv = g_no_tnr = 0;
+    return c.nn ? c.noise / c.nn : 1.0;
+}
+
 int main(int argc, char **argv)
 {
     g_verbose = argc > 1 ? atoi(argv[1]) : 0;
     if (g_verbose) setvbuf(stdout, 0, _IONBF, 0);
+  for (g_yuv = 0; g_yuv < 2; g_yuv++) {
+    printf("-- preset %s\n", g_yuv ? "HYBRID" : "QUALITY");
     test_standard("NTSC clean", &CVBS_STD_NTSC_M, 0, 0);
     test_standard("NTSC holes 6ms/35ms", &CVBS_STD_NTSC_M, 0, 35);
     test_standard("NTSC CNR 20 dB", &CVBS_STD_NTSC_M, 20, 0);
@@ -305,6 +369,14 @@ int main(int argc, char **argv)
         run_t r = run(&g, (long)(0.3 * 15.36e6), check_motion, &m);
         printf("%-26s fields %2d conc %4.1f%%  worst bar-width error %.2f\n", "NTSC motion + holes", r.fields, 100 * r.conc, m.worst);
         CHECK(m.worst < 0.6, "motion concealment (held one field): bar width off by %.2f", m.worst);
+    }
+  }
+    g_yuv = 0;
+    test_grain_simd();
+    {
+        double q = grain_of(0, 0), off = grain_of(1, 1), on = grain_of(1, 0);
+        printf("%-26s QUALITY %.4f  HYBRID off %.4f  on %.4f (%.0f%% lower)\n", "static grain, CNR 20 dB", q, off, on, 100 * (1 - on / off));
+        CHECK(on < 0.7 * off, "grain filter: static grain %.4f, unfiltered %.4f", on, off);
     }
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);
     return fails != 0;

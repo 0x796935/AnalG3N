@@ -274,6 +274,8 @@ int main(void)
         assert(dh_device_supports_100hz("") == 0);
         assert(dh_device_supports_100hz(NULL) == 0);
         assert(dh_device_supports_100hz("e3t_unknown") == 0);
+        assert(dh_is_analog_timing(0x780u) && dh_is_analog_timing(0x78du) && dh_is_analog_timing(0x770u) && dh_is_analog_timing(1000u));
+        assert(!dh_is_analog_timing(DH_TIMING_STOCK) && !dh_is_analog_timing(0u));
 
         /* Probe cap: N3 MUST return 0 even when HAL symbols exist; G3 requires HAL symbols */
         g_timing_get = (dh_timing_get_fn)(uintptr_t)1;

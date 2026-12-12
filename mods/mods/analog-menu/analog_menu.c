@@ -123,6 +123,9 @@ typedef struct {
     int video_mode;      /* 0 COLOR, 1 B/W LONG RANGE (v9 RAW CLR = 2 migrates to 0) */
     int color_sat;       /* colour saturation, % of the standard level (daemon set-sat), default 60 */
     int deinterlace;     /* 0 BOB, 1 ELA, 2 WEAVE, 3 ADAPTIVE */
+    int preset;          /* 0 QUALITY (v10 ARGB decoder), 1 HYBRID (YUV fields, grain filter), 2 FAST (G3: beam racing) */
+    int temporal_filter; /* 1 ON (default), 0 OFF: QUALITY luma TNR / HYBRID grain filter */
+    int display_sync;    /* G3: 1 GENLOCK (default; sdr-view aligns the panel vsync once per lock), 0 FREE-RUN */
     int scan_bands;      /* 0 ALL 88, 1 COMMON 48 */
     int aspect;          /* 0 4:3, 1 16:9, 2 ZOOM */
     int scale_native;    /* 0 FULL 1080 (smooth 2.25x, 1440x1080), 1 NATIVE 2X (exact 1280x960 crisp, NTSC) */
@@ -271,7 +274,7 @@ static char g_bg_names[AM_MAX_BGS][64] = { "stock" };
 
 /* Hardware capability flag: 1 ONLY on DJI Goggles 3 (e3t_zv902, 100 Hz OLED);
  * 0 on DJI Goggles N3 (e3t_zv300, 60 Hz LCD) so unsupported 100 Hz options stay hidden. */
-static int  g_has_oled_100hz = 0;
+static int  g_has_oled_100hz;
 
 static int am_clampi(int v, int lo, int hi)
 {
@@ -767,6 +770,9 @@ void am_settings_defaults(am_settings_t *s)
     s->video_mode = 0;         /* COLOR */
     s->color_sat = 60;
     s->deinterlace = 0;        /* BOB (FAST) */
+    s->preset = 1;             /* HYBRID (default since 2026-12-12) */
+    s->temporal_filter = 1;
+    s->display_sync = 1;
     s->scan_bands = 1;         /* COMMON 48 */
     s->aspect = 0;             /* 4:3 */
     s->scale_native = 0;       /* FULL 1080 (default; smooth NEON 2.25x, works on PAL & NTSC) */
@@ -872,6 +878,12 @@ void am_settings_parse(const char *text, am_settings_t *s)
         else if (!strcmp(v, "adaptive") || !strcmp(v, "auto") || !strcmp(v, "yadif")) s->deinterlace = 3;
         else s->deinterlace = atoi(v);
     }
+    if (am_get_str(text, "preset", v, sizeof v) == 0)
+        s->preset = !strcmp(v, "fast") ? 2 : !strcmp(v, "hybrid") ? 1 : !strcmp(v, "quality") ? 0 : atoi(v);
+    if (am_get_str(text, "temporal_filter", v, sizeof v) == 0)
+        s->temporal_filter = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : atoi(v);
+    if (am_get_str(text, "display_sync", v, sizeof v) == 0)
+        s->display_sync = !strcmp(v, "genlock") ? 1 : !strcmp(v, "free") ? 0 : atoi(v);
     am_get_int(text, "scan_bands", &s->scan_bands);
     am_get_int(text, "aspect", &s->aspect);
     am_get_int(text, "scale_mode", &s->scale_native);
@@ -939,6 +951,9 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->video_mode = am_clampi(s->video_mode, 0, 1);
     s->color_sat = am_clampi(s->color_sat, 0, 200);
     s->deinterlace = am_clampi(s->deinterlace, 0, 3);
+    s->preset = am_clampi(s->preset, 0, 2);
+    s->temporal_filter = am_clampi(s->temporal_filter, 0, 1);
+    s->display_sync = am_clampi(s->display_sync, 0, 1);
     s->scan_bands = am_clampi(s->scan_bands, 0, 1);
     s->aspect = am_clampi(s->aspect, 0, 2);
     s->scale_native = am_clampi(s->scale_native, 0, 1);
@@ -979,7 +994,7 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "banner=%d\nhud_side=%d\nhud_layout=%d\nhud_font=%d\nhud_size=%d\nhud_color=%d\n"
         "signal_readout=%d\nwithout_signal=%d\ndvr_source=%d\n"
         "dvr_log=%d\ndvr_quality=%d\ndebug=%d\ncontrast=%d\nsaturation=%d\n"
-        "mirror=%d\nflip=%d\npreset_slot=%d\n",
+        "mirror=%d\nflip=%d\npreset_slot=%d\npreset=%s\ntemporal_filter=%s\ndisplay_sync=%s\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
         s->standard, s->video_mode, s->color_sat, s->deinterlace, s->scan_bands, s->aspect, s->scale_native, s->antenna,
         s->gain, s->startup, s->menu_side, s->theme, s->theme_idx,
@@ -989,7 +1004,8 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         s->banner, s->hud_side, s->hud_layout, s->hud_font, s->hud_size, s->hud_color,
         s->signal_readout, s->without_signal, s->dvr_source,
         s->dvr_log, s->dvr_quality, s->debug, s->contrast, s->saturation,
-        s->mirror, s->flip, s->preset_slot);
+        s->mirror, s->flip, s->preset_slot, s->preset == 2 ? "fast" : s->preset ? "hybrid" : "quality", s->temporal_filter ? "on" : "off",
+        s->display_sync ? "genlock" : "free");
 }
 
 void am_status_defaults(am_status_t *st)
@@ -1049,7 +1065,7 @@ static int am_scan_found(const am_status_t *st, int band, int ch)
 enum {
     /* Analog FPV */
     R_MODE = 0, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_SAT, R_DEINTERLACE, R_ASPECT,
-    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, R_SCALE,
+    R_ANTENNA, R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, R_SCALE, R_PRESET, R_TNR, R_DSYNC,
     /* Analog HUD Customization */
     R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR,
     /* Audio & Beeps */
@@ -1090,7 +1106,7 @@ static const char *const AM_CAT_NAMES[AM_CAT_COUNT] = {
 };
 
 static const int AM_CAT_ROWS[AM_CAT_COUNT][20] = {
-    { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_VIDEO_MODE, R_SAT, R_DEINTERLACE, R_ASPECT, R_SCALE, R_ANTENNA,
+    { R_MODE, R_DVR_REC, R_BAND, R_CHANNEL, R_PRESET, R_VIDEO_MODE, R_SAT, R_DEINTERLACE, R_TNR, R_ASPECT, R_SCALE, R_DSYNC, R_ANTENNA,
       R_GAIN, R_STANDARD, R_FINE, R_SEARCH, R_CH_GRID, -1 },
     { R_HUD_SIDE, R_HUD_LAYOUT, R_HUD_FONT, R_HUD_SIZE, R_HUD_COLOR, R_TOP_BAR, -1 },
     { R_DJI_BEEPS, R_DJI_WARNS, R_ODJI_BEEPS, R_VOL_SLIDER, R_SOUND_PACK, R_SILENT_PRESET, -1 },
@@ -1118,8 +1134,14 @@ static const int *am_cat_rows(int cat, int *count)
     const int *rows = AM_CAT_ROWS[cat];
     int n = 0;
     while (rows[n] >= 0) n++;
-    if (count) *count = n;
-    return rows;
+    if (g_has_oled_100hz) { if (count) *count = n; return rows; }
+    static int n3[AM_CAT_COUNT][20];              /* N3: without the G3-only rows */
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (rows[i] != R_DSYNC) n3[cat][m++] = rows[i];
+    n3[cat][m] = -1;
+    if (count) *count = m;
+    return n3[cat];
 }
 
 typedef struct {
@@ -1138,6 +1160,9 @@ static am_row_meta_t am_row_meta(int id, const am_settings_t *s, const am_status
     case R_VIDEO_MODE:    return (am_row_meta_t){ "VIDEO MODE", AM_RK_CHOICE, 0 };
     case R_SAT:           return (am_row_meta_t){ "COLOR SATURATION", AM_RK_CHOICE, 0 };
     case R_DEINTERLACE:   return (am_row_meta_t){ "DEINTERLACE", AM_RK_CHOICE, 0 };
+    case R_PRESET:        return (am_row_meta_t){ "PRESET", AM_RK_CHOICE, 0 };
+    case R_TNR:           return (am_row_meta_t){ "TEMPORAL FILTER", AM_RK_CHOICE, 0 };
+    case R_DSYNC:         return (am_row_meta_t){ "DISPLAY SYNC", AM_RK_CHOICE, 0 };
     case R_ASPECT:        return (am_row_meta_t){ "ASPECT RATIO", AM_RK_CHOICE, 0 };
     case R_SCALE:         return (am_row_meta_t){ "SCALE", AM_RK_CHOICE, 0 };
     case R_ANTENNA:       return (am_row_meta_t){ "ANTENNA", AM_RK_CHOICE, 0 };
@@ -1267,6 +1292,9 @@ static void am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_VIDEO_MODE:    snprintf(buf, n, "%s", vmode[am_clampi(s->video_mode, 0, 1)]); return;
     case R_SAT:           snprintf(buf, n, "%d%%", s->color_sat); return;
     case R_DEINTERLACE:   snprintf(buf, n, "%s", deint[am_clampi(s->deinterlace, 0, 3)]); return;
+    case R_PRESET:        snprintf(buf, n, "%s", s->preset == 2 ? "FAST" : s->preset ? "HYBRID" : "QUALITY"); return;
+    case R_TNR:           snprintf(buf, n, "%s", s->temporal_filter ? "ON" : "OFF"); return;
+    case R_DSYNC:         snprintf(buf, n, "%s", s->display_sync ? "GENLOCK" : "FREE-RUN"); return;
     case R_ASPECT:        snprintf(buf, n, "%s", asp[am_clampi(s->aspect, 0, 2)]); return;
     case R_SCALE:         snprintf(buf, n, "%s", s->scale_native ? "NATIVE 2X" : "FULL 1080"); return;
     case R_ANTENNA:
@@ -1388,6 +1416,9 @@ static int am_pick_count(int row_id, int theme_count)
     case R_VIDEO_MODE:  return 2;
     case R_SAT:         return 8;
     case R_DEINTERLACE: return 4;
+    case R_PRESET:      return g_has_oled_100hz ? 3 : 2;   /* FAST needs the G3 video plane */
+    case R_TNR:         return 2;
+    case R_DSYNC:       return 2;
     case R_ASPECT:      return 3;
     case R_SCALE:      return 2;
     case R_ANTENNA:    return g_has_oled_100hz ? 6 : 4;
@@ -1421,6 +1452,9 @@ static int am_pick_current(int row_id, const am_settings_t *s)
             if (AM_SAT_OPTS[i] >= s->color_sat) return i;
         return 7;
     case R_DEINTERLACE: return am_clampi(s->deinterlace, 0, 3);
+    case R_PRESET:      return am_clampi(s->preset, 0, g_has_oled_100hz ? 2 : 1);
+    case R_TNR:         return s->temporal_filter ? 0 : 1;
+    case R_DSYNC:       return s->display_sync ? 0 : 1;
     case R_ASPECT:      return am_clampi(s->aspect, 0, 2);
     case R_SCALE:      return am_clampi(s->scale_native, 0, 1);
     case R_ANTENNA:    return am_ant_val_to_pick(am_clampi(s->antenna, 0, 5));
@@ -1488,6 +1522,17 @@ static void am_pick_label(int row_id, int idx, const am_settings_t *s,
         snprintf(buf, n, "%s", d[am_clampi(idx, 0, 3)]);
         return;
     }
+    case R_PRESET: {
+        static const char *const p[3] = { "QUALITY (V10 ARGB)", "HYBRID (DEFAULT)", "FAST (BEAM RACING)" };
+        snprintf(buf, n, "%s", p[am_clampi(idx, 0, 2)]);
+        return;
+    }
+    case R_TNR:
+        snprintf(buf, n, "%s", idx ? "OFF" : "ON (DEFAULT)");
+        return;
+    case R_DSYNC:
+        snprintf(buf, n, "%s", idx ? "FREE-RUN" : "GENLOCK (DEFAULT)");
+        return;
     case R_ASPECT: {
         static const char *const a[3] = { "4:3  NATIVE", "16:9 STRETCH", "ZOOM CROP" };
         snprintf(buf, n, "%s", a[am_clampi(idx, 0, 2)]);
@@ -2340,6 +2385,21 @@ static int am_apply_pick(int row_id, int idx, am_ui_t *ui, am_settings_t *s,
         am_toast(ui, dt[s->deinterlace]);
         return AM_RES_APPLY;
     }
+    case R_PRESET:
+        s->preset = am_clampi(idx, 0, g_has_oled_100hz ? 2 : 1);
+        ui->dirty = 1; ui->backend_dirty = 1;
+        am_toast(ui, s->preset == 2 ? "PRESET: FAST" : s->preset ? "PRESET: HYBRID" : "PRESET: QUALITY");
+        return AM_RES_APPLY;
+    case R_TNR:
+        s->temporal_filter = idx ? 0 : 1;
+        ui->dirty = 1; ui->backend_dirty = 1;
+        am_toast(ui, s->temporal_filter ? "TEMPORAL FILTER: ON" : "TEMPORAL FILTER: OFF");
+        return AM_RES_APPLY;
+    case R_DSYNC:                                 /* sdr-view reads display_sync= from analog.conf at each lock */
+        s->display_sync = idx ? 0 : 1;
+        ui->dirty = 1;
+        am_toast(ui, s->display_sync ? "DISPLAY SYNC: GENLOCK (NEXT LOCK)" : "DISPLAY SYNC: FREE-RUN (NEXT LOCK)");
+        return AM_RES_APPLY;
     case R_ASPECT:
         s->aspect = idx;
         ui->dirty = 1; ui->backend_dirty = 1;
@@ -3065,6 +3125,8 @@ static void am_apply_actions(void)
     am_append_cmd("set-vmode %d", g_set.video_mode);
     am_append_cmd("set-sat %d", g_set.color_sat);
     am_append_cmd("set-deinterlace %d", g_set.deinterlace);
+    am_append_cmd("set-preset %d", g_set.preset);
+    am_append_cmd("set-tnr %d", g_set.temporal_filter);
     am_append_cmd("set-scale %d", g_set.scale_native ? 1 : 0);
     am_append_cmd("set-aspect %d", g_set.aspect);
     am_append_cmd("set-antenna %d", g_set.antenna);

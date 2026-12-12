@@ -19,6 +19,15 @@
 
 ---
 
+> [!CAUTION]
+> ## ⚠️ Deprecated — no longer maintained
+>
+> **AnalG3N is no longer actively developed by its author.** I'm now contributing my work upstream to **[Tinkerglass](https://discord.gg/5CBWYjtEAq)** instead, so that there's one well-organised project that mods both the **DJI Goggles 3** *and* the **N3**. Tinkerglass is already a bit further along on G3 analog; it does **not** support the N3 yet, and they're specifically looking for people with **N3 hardware** who can help bring support over.
+>
+> **This repository stays up as an archive.** Anyone is welcome to **fork it and take it over** — just open it up and run with it. All code here may be **freely copied, reused and relicensed-forward under its existing terms** (GPL-3.0 for the project; the radio port under `sdr/tg/` is AGPL-3.0 — keep those headers). No permission needed beyond honouring those licenses.
+>
+> 👉 **Come help build the combined G3 + N3 project:** https://discord.gg/5CBWYjtEAq
+
 > [!TIP]
 > **Yes, we know what you just read.** Relax: it stands for **Anal**og + **G3** + **N**3.
 > We strictly keep `nal` lowercase so your eyes lock onto *Analog* (5.8 GHz CVBS FPV) and not an HR complaint. Your goggles are finally getting native dual-antenna analog video without strapping a brick to the front, so **please don't make it weird.**

@@ -78,10 +78,16 @@ VERSION = read_analg3n_version()
 
 # Verified Goggles 3 (e3t_zv902) target signature
 EXPECTED_DEVICE = "e3t_zv902"
-VERIFIED_DJI_BUILDS = {"10.00.67.17"}       # 01.00.1600 (live-verified)
-VERIFIED_INCREMENTALS = {"38460", "32055"}  # 01.00.1600 / 01.00.1400
-VERIFIED_AP_IMG_MD5 = "249906dccd4c0ed89625fafa3d93d1a0"
-VERIFIED_EW_GLS_MD5 = "6f9dbbb92ca4dc56c1e877283b8c3190"
+VERIFIED_DJI_BUILDS = {"10.00.67.17", "10.00.62.24"}  # 01.00.1600 / 10.00.62.24
+VERIFIED_INCREMENTALS = {"38460", "32055"}  # 01.00.1600 / 01.00.1400 & 10.00.62.24
+VERIFIED_AP_IMG_MD5 = {
+    "249906dccd4c0ed89625fafa3d93d1a0",  # za530_lite/ap.img, 01.00.1600
+    "5f2bf1723ffc1a56eeb5e62e3e5dcae0",  # za530_lite/ap.img, 10.00.62.24
+}
+VERIFIED_EW_GLS_MD5 = {
+    "6f9dbbb92ca4dc56c1e877283b8c3190",  # libew_gls.so, 01.00.1600
+    "83d4fa08421cf230c44b8a086b39c6da",  # libew_gls.so, 10.00.62.24
+}
 
 # Recognized but UNTESTED Goggles N3 (e3t_zv300) target, firmware 01.00.0900
 # (10.00.59.41 / 29024). AnalG3N is a first-class device on N3 everywhere except
@@ -938,6 +944,8 @@ REQUIRED_PAYLOAD = [
     "s2_ap_hook.bin",
     "s2_sdr_daemon",
     "s2_usb3_ctl",
+    "s2_tg_radio",
+    "tg_radio_hook.bin",
     "die_probe",
     "b.so",
     "libodji_loader.so",
@@ -1047,8 +1055,8 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
     fw_exact = (
         dji_ver in VERIFIED_DJI_BUILDS
         and inc in VERIFIED_INCREMENTALS
-        and (not eff_ap_hash or eff_ap_hash == VERIFIED_AP_IMG_MD5)
-        and (not ew_hash or ew_hash == VERIFIED_EW_GLS_MD5)
+        and (not eff_ap_hash or eff_ap_hash in VERIFIED_AP_IMG_MD5)
+        and (not ew_hash or ew_hash in VERIFIED_EW_GLS_MD5)
     )
     n3_match = (
         is_n3
@@ -1058,7 +1066,7 @@ def check_device_compatibility(adb: Adb, skip_fw_check: bool, assume_yes: bool) 
         and (not ew_hash or ew_hash == N3_EW_GLS_MD5)
     )
     if fw_exact:
-        ok("Verified DJI Goggles 3 firmware 01.00.1600 (10.00.67.17 / 38460) confirmed!")
+        ok(f"Verified DJI Goggles 3 firmware confirmed ({dji_ver} / {inc})!")
     elif n3_match:
         warn("Recognized DJI Goggles N3 firmware 01.00.0900 (10.00.59.41 / 29024) — UNTESTED.")
         print()
@@ -1462,6 +1470,8 @@ cp {stage}/s2_cp_hook_g3.bin /vendor/odji/
 cp {stage}/s2_ap_hook.bin /vendor/odji/
 cp {stage}/s2_sdr_daemon /vendor/odji/
 cp {stage}/s2_usb3_ctl /vendor/odji/
+cp {stage}/s2_tg_radio /vendor/odji/
+cp {stage}/tg_radio_hook.bin /vendor/odji/
 cp {stage}/die_probe /vendor/odji/
 cp {stage}/b.so /vendor/odji/
 cp {stage}/libodji_loader.so /vendor/odji/
@@ -1473,7 +1483,7 @@ cp {stage}/mods/*.so /vendor/odji/mods/
 sh -c "cp -r {stage}/themes/* /vendor/odji/themes/ 2>/dev/null || true"
 sh -c "cp {stage}/bg/*.jpg /vendor/odji/bg/ 2>/dev/null || true"
 sh -c "echo {VERSION} > /vendor/odji/VERSION"
-chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/die_probe /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
+chmod 755 /vendor/odji /vendor/odji/mods /vendor/odji/themes /vendor/odji/bg /vendor/odji/s2_sdr_daemon /vendor/odji/s2_usb3_ctl /vendor/odji/s2_tg_radio /vendor/odji/die_probe /vendor/odji/s2_rf_switch.sh /vendor/odji/odji_boot.sh /vendor/odji/uninstall.sh
 chmod 644 /vendor/odji/*.bin /vendor/odji/b.so /vendor/odji/libodji_loader.so /vendor/odji/gps.default.so.stock /vendor/odji/mods/*.so /vendor/odji/VERSION
 sh -c "chmod 644 /vendor/odji/bg/*.jpg 2>/dev/null || true"
 sh -c "chcon -R u:object_r:vendor_file:s0 /vendor/odji || true\""""

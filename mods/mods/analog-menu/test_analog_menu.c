@@ -568,17 +568,42 @@ int main(int argc, char **argv)
         int scale_pos_n3 = -1;
         for (int i = 0; i < cnt_n3; i++)
             if (rows_n3[i] == R_SCALE) scale_pos_n3 = i;
-        CHECK(cnt_n3 == 15 && scale_pos_n3 == 8, "N3 analog rows: 15, SCALE at 8");
+        CHECK(cnt_n3 == 17 && scale_pos_n3 == 10, "N3 analog rows: 17, SCALE at 10");
 
         g_has_oled_100hz = 1; /* DJI Goggles 3 (100 Hz micro-OLED) */
         const int *rows_g3 = am_cat_rows(AM_CAT_ANALOG, &cnt_g3);
-        int deint_pos = -1, scale_pos = -1;
+        int deint_pos = -1, scale_pos = -1, preset_pos = -1, tnr_pos = -1, dsync_pos = -1;
         for (int i = 0; i < cnt_g3; i++) {
             if (rows_g3[i] == R_DEINTERLACE) deint_pos = i;
             if (rows_g3[i] == R_SCALE) scale_pos = i;
+            if (rows_g3[i] == R_PRESET) preset_pos = i;
+            if (rows_g3[i] == R_TNR) tnr_pos = i;
+            if (rows_g3[i] == R_DSYNC) dsync_pos = i;
         }
-        CHECK(deint_pos == 6, "DEINTERLACE row exposed at index 6");
-        CHECK(scale_pos == 8 && cnt_g3 == 15, "G3 analog rows: 15, SCALE at 8 (no OLED row)");
+        for (int i = 0; i < cnt_n3; i++) CHECK(rows_n3[i] != R_DSYNC, "DISPLAY SYNC hidden on N3");
+        CHECK(deint_pos == 7, "DEINTERLACE row exposed at index 7");
+        CHECK(preset_pos == 4 && tnr_pos == 8, "PRESET at 4, TEMPORAL FILTER at 8");
+        CHECK(scale_pos == 10 && dsync_pos == 11 && cnt_g3 == 18, "G3 analog rows: 18, SCALE at 10, DISPLAY SYNC at 11");
+
+        /* PRESET / TEMPORAL FILTER: defaults, save -> load round trip, daemon commands */
+        am_settings_t a, b;
+        char txt[4096];
+        am_settings_defaults(&a);
+        CHECK(a.preset == 1 && a.temporal_filter == 1 && a.display_sync == 1, "preset defaults HYBRID, filter on, genlock");
+        a.preset = 1; a.temporal_filter = 0; a.display_sync = 0;
+        am_settings_format(txt, sizeof txt, &a);
+        CHECK(strstr(txt, "display_sync=free\n") != NULL, "display_sync saved");
+        CHECK(strstr(txt, "preset=hybrid\n") && strstr(txt, "temporal_filter=off\n"), "preset keys saved");
+        am_settings_defaults(&b);
+        am_settings_parse(txt, &b);
+        CHECK(b.preset == 1 && b.temporal_filter == 0 && b.display_sync == 0, "preset keys round trip");
+        am_settings_parse("preset=7\ntemporal_filter=on\n", &b);
+        CHECK(b.preset == 2 && b.temporal_filter == 1, "preset clamped, filter on");
+        a.preset = 2;
+        am_settings_format(txt, sizeof txt, &a);
+        am_settings_defaults(&b);
+        am_settings_parse(txt, &b);
+        CHECK(strstr(txt, "preset=fast\n") && b.preset == 2, "FAST preset saved and loaded");
 
         /* Test dedicated ANALOG HUD customization menu (side, layout, font, size, color, top bar + L/R quick cycle) */
         {

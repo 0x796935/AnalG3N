@@ -12,9 +12,62 @@
 #ifdef CVBS_PROF
 extern double cvbs_prof[8];
 #endif
+static int g_yuv;   /* -Y: HYBRID preset, rows are YUV (cvbs.h CVBS_YUV_ROW) */
+#ifdef REPLAY_DISPLAY   /* -O: also write the 1920x1080 display picture (cc -DREPLAY_DISPLAY -I../../mods/mods/sdr-view) */
+#include "sdr_scale.h"
+#include "sdr_scale_nv12.h"
+static int g_disp = -1;   /* aspect, -1 = off */
+static uint32_t g_out[1920 * 1080];
+static uint8_t g_ny[1920 * 1080], g_nuv[1920 * 540];
+static void display_ppm(const char *path, const uint32_t *fb, int rows, int par)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "P6 1920 1080 255\n");
+    if (g_yuv) {                          /* HYBRID: NV12 Catmull-Rom scaler, as the VIDEO plane gets it */
+        static sn_scale_t s;
+        static sn_cache_t c;
+        sn_setup(&s, rows, 1, par, g_disp);
+        sn_cache_reset(&c);
+        sn_render_rows(&s, &c, (const uint8_t *)fb, CVBS_YUV_ROW, g_ny, 1920, g_nuv, 1920, 0, 1080);
+        for (int y = 0; y < 1080; y++)
+            for (int x = 0; x < 1920; x++) {
+                double l = 1.164 * (g_ny[y * 1920 + x] - 16), u = g_nuv[(y / 2) * 1920 + (x & ~1)] - 128,
+                       v = g_nuv[(y / 2) * 1920 + (x | 1)] - 128;
+                double c3[3] = { l + 1.793 * v, l - 0.213 * u - 0.533 * v, l + 2.112 * u };
+                uint8_t b[3];
+                for (int i = 0; i < 3; i++) b[i] = (uint8_t)(c3[i] < 0 ? 0 : c3[i] > 255 ? 255 : c3[i] + 0.5);
+                fwrite(b, 1, 3, f);
+            }
+    } else {                              /* QUALITY: the v10 ARGB field scaler (sdr-view), 4:3 / 16:9 */
+        static sdr_scale_t s;
+        static sdr_scale_cache_t c;
+        int w = g_disp == 0 ? 1440 : 1920;
+        sdr_scale_setup(&s, fb, 640, rows, 640, 1, par, 0, (1920 - w) / 2, w, 1080);
+        sdr_scale_cache_reset(&c);
+        sdr_scale_frame_band(g_out, 1920, 1920, 1080, &s, &c, 0, 1080);
+        for (int i = 0; i < 1920 * 1080; i++) {
+            uint8_t b[3] = { (uint8_t)(g_out[i] >> 16), (uint8_t)(g_out[i] >> 8), (uint8_t)g_out[i] };
+            fwrite(b, 1, 3, f);
+        }
+    }
+    fclose(f);
+}
+#endif
 
 #define RING (1u << 20)
 static uint8_t ring[RING];
+
+
+static uint32_t yuv_px(const uint32_t *p, int y, int x)    /* BT.709 video range -> RGB */
+{
+    const uint8_t *r = (const uint8_t *)p + y * CVBS_YUV_ROW;
+    double l = 1.164 * (r[x] - 16), u = r[640 + x / 2] - 128, v = r[960 + x / 2] - 128;
+    double c[3] = { l + 1.793 * v, l - 0.213 * u - 0.533 * v, l + 2.112 * u };
+    uint32_t o = 0;
+    for (int i = 0; i < 3; i++) o = o << 8 | (uint32_t)(c[i] < 0 ? 0 : c[i] > 255 ? 255 : c[i] + 0.5);
+    return o;
+}
 
 static void ppm(const char *path, const uint32_t *p, int w, int h, int stride)
 {
@@ -23,7 +76,7 @@ static void ppm(const char *path, const uint32_t *p, int w, int h, int stride)
     fprintf(f, "P6 %d %d 255\n", w, h);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
-            uint32_t c = p[y * stride + x];
+            uint32_t c = g_yuv ? yuv_px(p, y, x) : p[y * stride + x];
             uint8_t b[3] = { (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c };
             fwrite(b, 1, 3, f);
         }
@@ -62,7 +115,7 @@ static double now_s(void) { struct timespec t; clock_gettime(g_wall ? CLOCK_MONO
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) { fprintf(stderr, "usage: %s in.bbd outdir [-n N] [-s first] [-d deint] [-m] [-t] [-D] [-H]\n", argv[0]); return 1; }
+    if (argc < 3) { fprintf(stderr, "usage: %s in.bbd outdir [-n N] [-s first] [-d deint] [-m] [-t] [-D] [-H] [-Y]\n", argv[0]); return 1; }
     int nwrite = 8, first = 0, deint = 0, mono = 0, deadline = 0, no_tnr = 0, sat = 0, fp16 = 0;   /* -D: close a field early while the head is in a hole, as the daemon's deadline does */
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "-n") && i + 1 < argc) nwrite = atoi(argv[++i]);
@@ -73,7 +126,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-H")) fp16 = 1;   /* half-precision render (CPU must have FEAT_FP16) */
         else if (!strcmp(argv[i], "-S") && i + 1 < argc) sat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t")) g_wall = 1;
+        else if (!strcmp(argv[i], "-Y")) g_yuv = 1;   /* HYBRID preset */
         else if (!strcmp(argv[i], "-D")) deadline = 1;
+#ifdef REPLAY_DISPLAY
+        else if (!strcmp(argv[i], "-O") && i + 1 < argc) g_disp = atoi(argv[++i]);   /* 0 4:3, 1 16:9, 2 ZOOM, 3 NATIVE 2X */
+#endif
     }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
@@ -107,6 +164,7 @@ int main(int argc, char **argv)
     cfg.no_tnr = no_tnr;
     cfg.fp16 = fp16;
     cfg.sat_pct = sat;
+    cfg.preset = g_yuv ? CVBS_PRESET_HYBRID : CVBS_PRESET_QUALITY;
     cvbs_init(d, &cfg);
     static uint32_t frame[640 * 576];
     cvbs_span_t vh[32];
@@ -166,6 +224,12 @@ int main(int argc, char **argv)
                     cvbs_render_native_rows(d, frame, 640, 0, nr);
                     snprintf(p, sizeof p, "%s/native_%03d.ppm", argv[2], fields);
                     ppm(p, frame, 640, nr, 640);
+#ifdef REPLAY_DISPLAY
+                    if (g_disp >= 0) {
+                        snprintf(p, sizeof p, "%s/display_%03d.ppm", argv[2], fields);
+                        display_ppm(p, fb, rows, par);
+                    }
+#endif
                     written++;
                 }
                 fields++;

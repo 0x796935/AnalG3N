@@ -383,6 +383,18 @@ int duss_hal_display_push_frame(void *display_handle, int plane_id,
     return rc;
 }
 
+/* The display handle dji_glasses pushes its UI plane with (sdr-view's VIDEO0 plane is acquired on it), and
+ * that UI plane's id; NULL / -1 until the first stock push. */
+__attribute__((visibility("default")))
+void *odji_display_hook_get_handle(int *ui_plane)
+{
+    pthread_mutex_lock(&g_push_mtx);
+    void *h = g_have_args ? g_last_handle : NULL;
+    if (ui_plane) *ui_plane = g_have_args ? g_last_plane : -1;
+    pthread_mutex_unlock(&g_push_mtx);
+    return h;
+}
+
 __attribute__((visibility("default")))
 int odji_display_hook_repush(void)
 {
@@ -835,6 +847,18 @@ int DeviceDisplayBackLightControlMode_set_func(void *user_data, int mode)
 
 #define DH_TIMING_100_NOM     0x78du
 #define DH_TIMING_5994_NOM    0x780u
+#define DH_TIMING_STOCK       0x7dbu   /* G3 stock idle timing (179 of 198 logged analog entries) */
+
+/* One of the analog timings above. A UI killed mid-analog (crash, watchdog, manual restart) never restores, so
+ * the panel can still be on one at the next start: it must never be saved as "stock", and is reset at start. */
+static int dh_is_analog_timing(uint32_t t)
+{
+    switch (t) {
+    case 0x770u: case 0x775u: case 0x77du: case 0x77fu: case 0x780u: case 0x78du: case 0x796u: return 1;
+    case 1000u: return 1;   /* sdr-view FAST: its own detail timing (h/v totals) reads as mode 1000 */
+    default: return 0;
+    }
+}
 
 typedef int (*dh_timing_get_fn)(void *handle, uint32_t timing[3]);
 typedef int (*dh_timing_set_fn)(void *handle, const uint32_t timing[3]);
@@ -1338,10 +1362,25 @@ static void *dh_vsync_worker(void *arg)
     uint32_t cur_timing     = 0u;
     uint64_t enter_us       = 0ULL;
     uint64_t switches       = 0ULL;
+    int      boot_checked   = 0;
 
     dh_log("oled-genlock: worker online (G3; timing follows standard, NTSC 60Hz / PAL 100Hz)");
 
     while (g_run) {
+        if (!boot_checked && !__atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {
+            /* crash / watchdog recovery: a previous UI left an analog timing on the panel */
+            void *h = __atomic_load_n(&g_last_handle, __ATOMIC_ACQUIRE);
+            uint32_t cur[4] = { 0, 0, 0, 0 };
+            if (!h || !g_timing_get || g_timing_get(h, cur) != 0) { usleep(200000); continue; }
+            boot_checked = 1;
+            if (dh_is_analog_timing(cur[0]) && g_timing_set_sync) {
+                uint32_t req_t[4] = { DH_TIMING_STOCK, cur[1], cur[2], 0u };
+                int rc = g_timing_set_sync(h, req_t);
+                dh_log("oled-genlock: start found analog timing 0x%x left by a killed UI -> stock 0x%x rc=%d",
+                       cur[0], DH_TIMING_STOCK, rc);
+            }
+            continue;
+        }
         if (!__atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {
             if (have_orig) {
                 void *h = __atomic_load_n(&g_last_handle, __ATOMIC_ACQUIRE);
@@ -1374,6 +1413,11 @@ static void *dh_vsync_worker(void *arg)
         if (!have_orig) {
             memset(orig_timing, 0, sizeof orig_timing);
             if (g_timing_get(h, orig_timing) == 0 && orig_timing[0] != 0u) {
+                if (dh_is_analog_timing(orig_timing[0])) {
+                    dh_log("oled-genlock: panel already on analog timing 0x%x -> stock saved as 0x%x",
+                           orig_timing[0], DH_TIMING_STOCK);
+                    orig_timing[0] = DH_TIMING_STOCK;
+                }
                 have_orig  = 1;
                 cur_timing = orig_timing[0];
                 __atomic_store_n(&g_applied_timing, cur_timing, __ATOMIC_RELEASE);
@@ -1408,7 +1452,8 @@ static void *dh_vsync_worker(void *arg)
         }
         pthread_mutex_unlock(&g_gl_mtx);
 
-        if (want_tm != cur_timing && !std_wait && __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {
+        if (want_tm != cur_timing && !std_wait &&
+            __atomic_load_n(&g_analog_active, __ATOMIC_ACQUIRE)) {   /* FAST racer owns the panel: stay off */
             uint32_t req_t[4] = { want_tm, orig_timing[1], orig_timing[2], 0u };
             int rc = g_timing_set_sync(h, req_t);
             if (rc == 0) {

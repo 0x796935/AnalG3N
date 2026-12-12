@@ -1040,6 +1040,7 @@ static inline void g3h_blend_sprite_row(uint32_t *line_1920, int x0, int x1,
         if (a == 0u) continue;
         if (a == 255u) { dst[i] = sp; continue; }
         uint32_t bg = dst[i];
+        if ((bg >> 24) == 0u) { dst[i] = sp; continue; }   /* over a transparent UI pixel (HYBRID video plane) */
         uint32_t ia = 255u - a;
         uint32_t r = ((sp >> 16) & 0xffu) + ((((bg >> 16) & 0xffu) * ia + 128u) >> 8);
         uint32_t g = ((sp >>  8) & 0xffu) + ((((bg >>  8) & 0xffu) * ia + 128u) >> 8);

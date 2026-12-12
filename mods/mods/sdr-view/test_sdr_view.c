@@ -257,6 +257,52 @@ int main(int argc, char **argv)
         printf("  black-band probe OK\n");
     }
 
+    {   /* HYBRID: YUV source rows (SHM3_FMT_YUV) convert exactly like a reference BT.709 decode and scale like
+         * the same picture handed over as ARGB */
+        enum { YW = 646 };                                  /* 40 x 16 vector px + 6 scalar tail */
+        uint8_t row[2 * YW];
+        uint32_t got[YW];
+        unsigned seed = 1;
+        for (int i = 0; i < 2 * YW; i++) { seed = seed * 1103515245u + 12345u; row[i] = (uint8_t)(seed >> 16); }
+        row[0] = 235; row[YW] = 128; row[YW + YW / 2] = 128;  /* px 0, 1: white */
+        row[2] = 16;  row[YW + 1] = 128; row[YW + YW / 2 + 1] = 128;  /* px 2: black */
+        sdr_scale_yuv_row(row, YW, got);
+        int worst = 0;
+        for (int x = 0; x < YW; x++) {
+            double y = 1.164 * (row[x] - 16), u = row[YW + x / 2] - 128, v = row[YW + YW / 2 + x / 2] - 128;
+            double want[3] = { y + 1.793 * v, y - 0.213 * u - 0.533 * v, y + 2.112 * u };
+            for (int c = 0; c < 3; c++) {
+                int w = (int)(want[c] < 0 ? 0 : want[c] > 255 ? 255 : want[c] + 0.5);
+                int g = (int)((got[x] >> (16 - 8 * c)) & 255u), e = abs(g - w);
+                if (e > worst) worst = e;
+            }
+            assert((got[x] >> 24) == 255u);
+        }
+        assert(worst <= 3);
+        assert((got[0] & 0xffffffu) == 0xffffffu && (got[2] & 0xffffffu) == 0u);
+
+        uint32_t *yuv = (uint32_t *)calloc((size_t)640 * 240, 4u), *argb = (uint32_t *)calloc((size_t)640 * 240, 4u);
+        uint32_t *o1 = (uint32_t *)malloc((size_t)SV_FRAME_W * SV_FRAME_H * 4u), *o2 = (uint32_t *)malloc((size_t)SV_FRAME_W * SV_FRAME_H * 4u);
+        assert(yuv && argb && o1 && o2);
+        for (int y = 0; y < 240; y++) {
+            uint8_t *r = (uint8_t *)yuv + (size_t)y * 1280u;   /* stride 640 px -> 1280 B pitch */
+            for (int x = 0; x < 1280; x++) { seed = seed * 1103515245u + 12345u; r[x] = (uint8_t)(16 + (seed >> 16) % 220); }
+            sdr_scale_yuv_row(r, 640, argb + (size_t)y * 640u);
+        }
+        sdr_scale_t s1, s2;
+        sdr_scale_cache_t c1, c2;
+        memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2);
+        sdr_scale_cache_reset(&c1); sdr_scale_cache_reset(&c2);
+        sdr_scale_setup(&s1, yuv, 640, 240, 640, 1, 1, 0, 240, 1440, 1080);
+        sdr_scale_set_yuv(&s1, 1);
+        sdr_scale_setup(&s2, argb, 640, 240, 640, 1, 1, 0, 240, 1440, 1080);
+        sdr_scale_frame_band(o1, SV_FRAME_W, SV_FRAME_W, SV_FRAME_H, &s1, &c1, 0, SV_FRAME_H);
+        sdr_scale_frame_band(o2, SV_FRAME_W, SV_FRAME_W, SV_FRAME_H, &s2, &c2, 0, SV_FRAME_H);
+        assert(memcmp(o1, o2, (size_t)SV_FRAME_W * SV_FRAME_H * 4u) == 0);
+        free(yuv); free(argb); free(o1); free(o2);
+        printf("  YUV source rows OK (worst %d levels vs BT.709 reference)\n", worst);
+    }
+
     free(src);
     free(fb);
     printf("sdr-view host test: PASS\n");

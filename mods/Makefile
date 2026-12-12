@@ -51,7 +51,7 @@ $(BUILD)/mod_menu_inject.so: mods/menu-inject/menu_inject.c api.h | $(BUILD)
 $(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c mods/analog-menu/log_cleaner.h mods/sdr-view/g3_analog_hud.h analg3n_version.h api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c mods/sdr-view/g3_analog_hud.h mods/sdr-view/sdr_shm3.h mods/sdr-view/sdr_scale.h analg3n_version.h api.h | $(BUILD)
+$(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c mods/sdr-view/g3_analog_hud.h mods/sdr-view/sdr_shm3.h mods/sdr-view/sdr_scale.h mods/sdr-view/sv_vplane.h mods/sdr-view/sdr_scale_nv12.h mods/sdr-view/sv_race.h analg3n_version.h api.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_input_guard.so: mods/input-guard/input_guard.c api.h | $(BUILD)

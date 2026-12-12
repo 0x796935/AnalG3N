@@ -34,10 +34,13 @@
 #define SHM3_FMT_PARITY   2u    /* that field occupies the odd frame lines */
 #define SHM3_FMT_NEAREST  4u    /* nearest-neighbour scaling (RAW CLR) */
 #define SHM3_FMT_UI       8u    /* 640x360 UI canvas: legacy exact 3x integer path */
+#define SHM3_FMT_YUV      16u   /* HYBRID preset: each stored row is 2*w bytes at a pitch of 2*stride bytes,
+                                   Y[w] then Cb[w/2], Cr[w/2] (BT.709 video range), not ARGB */
 
 /* present_mode / scaler_mode (menu ANALOG FPV rows) */
 #define SHM3_PRESENT_FIELD 0u   /* tear-free: flip once per complete field (default) */
 #define SHM3_PRESENT_STRIP 1u   /* lowest latency: flip after every strip, may tear */
+#define SHM3_PRESENT_RACE  2u   /* FAST preset (G3): rows go straight into the buffer on the panel, panel paced to the camera */
 #define SHM3_SCALER_SMOOTH 0u   /* bilinear */
 #define SHM3_SCALER_SHARP  1u   /* Catmull-Rom horizontal + bilinear vertical */
 #define SHM3_SCALER_NATIVE2X 2u /* 4:3 NTSC: exact 2x2 pixels, 1280x960 centred (PAL / other sizes: smooth) */

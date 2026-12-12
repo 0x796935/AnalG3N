@@ -30,6 +30,8 @@ static const uint32_t *hist_k(const cvbs_t *d, int k, int *par)
     return d->hist[i];
 }
 
+const uint32_t *cvbs_hist_k(const cvbs_t *d, int k, int *par) { return hist_k(d, k, par); }
+
 static const uint8_t *hist_l(const cvbs_t *d, int k)          /* luma of hist_k */
 {
     return k > d->hist_n ? 0 : d->hl[(d->hh + NHIST - (k - 1)) % NHIST];
@@ -146,7 +148,8 @@ void cvbs_conceal(cvbs_t *d, int r0, int r1)
         if (d->row_ok[y]) { y++; continue; }
         int b = y;
         while (b < r1 && !d->row_ok[b]) b++;
-        fill_gap(d, y, b);
+        if (d->yuv) cvbs_conceal_yuv(d, y, b);
+        else fill_gap(d, y, b);
         y = b;
     }
 }
@@ -158,7 +161,7 @@ void cvbs_field_push(cvbs_t *d)
     d->hist[d->hh] = d->fb;                     /* fb stays this field until then (the display reads it) */
     uint8_t *__restrict l = d->hl[d->hh];
     const uint32_t *__restrict f = d->fb;
-    const int n = W * d->rows;
+    const int n = d->yuv ? 0 : W * d->rows;          /* HYBRID: the luma is in the rows already */
     for (int i = 0; i < n; i++) l[i] = (uint8_t)luma8(f[i]);
     d->hist_par[d->hh] = d->par;
     d->yh_ok[d->par & 1] = 1;
@@ -214,6 +217,7 @@ static void ela_row(const cvbs_t *d, int ra, uint32_t *dst)
  * (field 2 back agrees), ELA where moving. Causal: only past fields, no added latency. */
 void cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0, int r1)
 {
+    if (d->yuv) { cvbs_render_native_rows_yuv(d, (uint8_t *)dst, 2 * stride, r0, r1); return; }
     const int h = d->rows, il = d->il_score >= 2, p = il ? d->par : 0;
     int pp = 0, pp2 = 0;
     const int k0 = d->pushed;                    /* after the close, hist[hh] is this field itself */
@@ -249,6 +253,7 @@ void cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0,
 
 void cvbs_blit_640x360(const cvbs_t *d, uint32_t *dst, int aspect_16_9)
 {
+    if (d->yuv) { cvbs_blit_640x360_yuv(d, dst, aspect_16_9); return; }
     const int h = d->rows, p = d->il_score >= 2 ? d->par : 0;
     const int ow = aspect_16_9 ? W : 480, ox = (W - ow) / 2;
     for (int y = 0; y < 360; y++) {

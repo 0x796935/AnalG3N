@@ -4,7 +4,8 @@
  * memory; each chunk converts once on the way in. Half precision is plenty for 8-bit video: inputs are int8
  * codes, the largest intermediate is ~4x that, and the rounding error stays below 0.1 code (~0.3 output levels).
  *
- * Needs: CF, RNAME (function name), RATTR (function attributes), RSUF (suffix for the helpers). */
+ * Needs: CF, RNAME (function name), RATTR (function attributes), RSUF (suffix for the helpers).
+ * RYUV defined: HYBRID output, one YUV row (cvbs.h) at dst, no luma TNR (the grain filter runs on the bytes after). */
 #define RCAT2(a, b) a##b
 #define RCAT(a, b) RCAT2(a, b)
 #define soften_ RCAT(soften, RSUF)
@@ -19,8 +20,15 @@ RATTR static inline void soften_(const CF *y, CF *Y)
     for (int i = -2; i < CH + 2; i++) Y[i] = n * (y[i - 1] + c * y[i] + y[i + 1]);
 }
 
+#ifdef RYUV
+RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint8_t *dst)
+{
+    uint8_t *const yh = 0;
+    const int tnr = 0;
+#else
 RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint32_t *dst, uint8_t *yh, int tnr)
 {
+#endif
     const cvbs_std_t *S = d->std;
     const cvbs_aline_t *a = slot(d, lam), *up = slot(d, lam - S->comb_d), *dn = slot(d, lam + S->comb_d);
     if (!a) return;
@@ -133,6 +141,30 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
             }
         }
 
+#ifdef RYUV
+        /* -> BT.709 video-range Y'CbCr: the same saturation gate and soft coring as the ARGB path below, then the
+         * (y, u, v) -> RGB -> Y'CbCr matrix in one step; Cb / Cr the mean of each pixel pair */
+        uint8_t *oy = dst + x0, *ocb = dst + CVBS_W + x0 / 2, *ocr = dst + CVBS_W + CVBS_W / 2 + x0 / 2;
+        int i = 0;
+        RENDER_OUT_YUV_NEON
+        for (; i < CH; i += 2) {
+            float cb = 0.0f, cr = 0.0f;
+            for (int k = 0; k < 2; k++) {
+                float yv = ((float)Y[i + k] - (float)bl) * (float)inv;
+                float sat = clampf((1.04f - yv) * (1.0f / 0.12f), 0.0f, 1.0f) * clampf(yv * (1.0f / 0.05f), 0.0f, 1.0f);
+                float r0 = (float)U[i + k], i0 = (float)V[i + k];
+                float uu = gu * sat * (r0 * rre + i0 * rim), vv = gv * sat * (i0 * rre - r0 * rim);
+                float m2v = uu * uu + vv * vv, cr2 = m2v / (m2v + CORE2);
+                uu *= cr2;
+                vv *= cr2;
+                oy[i + k] = (uint8_t)clampf(16.5f + 219.0f * (yv + K709_YU * uu + K709_YV * vv), 0.0f, 255.0f);
+                cb += K709_BU * uu + K709_BV * vv;
+                cr += K709_RU * uu + K709_RV * vv;
+            }
+            ocb[i / 2] = (uint8_t)clampf(128.5f + 112.0f * cb, 0.0f, 255.0f);
+            ocr[i / 2] = (uint8_t)clampf(128.5f + 112.0f * cr, 0.0f, 255.0f);
+        }
+#else
         /* YUV -> ARGB. Soft chroma coring: weak chroma (a camera's tint on grey walls, residual noise) x m^2/(m^2+t^2),
          * t = 0.03 (U/V units, white = 1); strong colour almost untouched (0.15 -> x0.96). No colour in clipped
          * highlights (super-white OSD, sky) or at black (noise, and the receiver's I/Q-imbalance spur at 2 x f_inst
@@ -154,6 +186,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uin
             int bi = (int)(clampf(B, 0.0f, 1.0f) * 255.0f + 0.5f);
             o[i] = 0xff000000u | (uint32_t)(ri << 16) | (uint32_t)(gi << 8) | (uint32_t)bi;
         }
+#endif
     }
 }
 

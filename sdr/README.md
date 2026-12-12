@@ -13,7 +13,7 @@ See [`../findings/sdr/sparrow2-architecture.md`](../findings/sdr/sparrow2-archit
 | `s2_ap_hook.c` / `s2_ap_hook.ld` | Sparrow2 AP (Cortex-M7) | Volatile ITCM hook (`0x00051000`, builds `s2_ap_hook.bin` for N3 `0900` and `s2_ap_hook_g3.bin` via `-DTARGET_G3_1400` for G3 `1400`): opens `usb0bulk10` (`iface 10`), maps SHARERAM RW (`R12`), hard-blocks `TXDFE`, enforces `bw` in `{4, 5}` with a 35 ms post-lock RFIC settle delay, provides `CMD_TUNE_5G`, `CMD_SCAN_CH`, `CMD_IQ_CAPTURE`, `CMD_IQ_STREAM_I8`, `CMD_IQ_STREAM_RAW` (`25.52 MB/s` live on G3), `CMD_IQ_DEMOD_S8` (on-AP FM-S8), and target-agnostic `CMD_RESTORE_DIGITAL` (`cmd=14`). |
 | `s2_sdr_agent.c` / `s2_sdr.ld` | Sparrow2 AP (bare-metal) | Standalone LK-chainable probe agent for raw register & `RXDFE` inspection. |
 | `s2_sdr_daemon.c` | E3T Linux (ARM64) | Freestanding `-nostdlib` daemon (links `cvbs/`). It drives `usb0bulk10` and receives the radio's int8 FM baseband (24 KiB USB transfers) into a lock-free ring, filling the radio's 6 ms RX gaps (`set-gapfill`). It runs the v10 decoder over 3 threads (fp16 NEON on the G3's A55) and publishes native-resolution frames to SHM3 for `sdr-view`. It also runs the channel scanner and antenna diversity, handles `DIGITAL ↔ ANALOG` switches, records the DVR, and reports `[perf]` timing (`dec_us`, `arr2buf_us`, `q_us`, `fp16=`). |
-| `cvbs/` | E3T Linux / Host | **v10 CVBS decoder** (replaces v9's `fm_cvbs_demod`). The files: `cvbs.c` (strip/field state machine over the ring), `cvbs_sync.c` (levels, sub-sample H edges, grid fit, V sync/parity), `cvbs_line.c` (click removal, Lanczos-4 resampler, burst; fp16 load path), `cvbs_render.inc` (comb, chroma, TNR, YUV→ARGB, built for float and `_Float16`), `cvbs_field.c` (concealment, deinterlace, rotating field buffers), `test_cvbs.c` (signal generator + tests), `cvbs_replay.c` (offline decode of `.bbd` captures). |
+| `cvbs/` | E3T Linux / Host | **v10 CVBS decoder** (replaces v9's `fm_cvbs_demod`). The files: `cvbs.c` (strip/field state machine over the ring), `cvbs_sync.c` (levels, sub-sample H edges, grid fit, V sync/parity), `cvbs_line.c` (click removal, Lanczos-4 resampler, burst; fp16 load path), `cvbs_render.inc` (comb, chroma, TNR, YUV→ARGB, built for float and `_Float16`), `cvbs_field.c` (concealment, deinterlace, rotating field buffers), `cvbs_yuv.c` (HYBRID preset: YUV rows, temporal grain filter, held-row concealment, YUV deinterlace), `test_cvbs.c` (signal generator + tests), `cvbs_replay.c` (offline decode of `.bbd` captures). |
 | `fm_s8_ap.h` / `tools/gen_atan_lut.py` | Sparrow2 AP / Host | Clean-room fixed-point FM-S8 discriminator: 256-entry `atan` LUT, `127` codes ≈ π rad; generated table, host accuracy/antisymmetry test. |
 | `analog_routes.c` / `.h`, `test_analog_routes.c` | E3T Linux / Host | Antenna/route mapping (AUTO/ANT2/ANT3/RX0/RX1/MIMO/DIV/MIMO01/COMBINE; HOST16/HOST16RAW/HOST8/AP8/RAW), N3/G3 chain scan masks, per-frame diversity selector, sign-aligned combiner. |
 | `analog_matrix.sh` | Host PC | Live route × antenna matrix runner: writes `analog.cmd`, reads `analog.status`, and emits a CSV for N3/G3. |
@@ -43,6 +43,8 @@ Runtime commands are lines appended to `/data/local/tmp/odji/analog.cmd`; the me
 | `set-vmode` | `quality`, `fast` | colour at 15.36 / 10.24 MSPS, or B/W at 7.68 MSPS |
 | `set-standard` | `0` auto, `1` NTSC, `2` PAL | force the standard |
 | `set-deinterlace` | `bob`, `ela`, `weave`, `adaptive` | deinterlacer |
+| `set-preset` | `0` QUALITY, `1` HYBRID (default) | decoder preset: QUALITY = v10 ARGB fields; HYBRID = YUV fields (BT.709), motion-adaptive temporal grain filter, burst-agreement colour hold, same-parity concealment held <= 2 fields, shown on the G3 hardware video plane as NV12 (`preset=` in analog.cfg) |
+| `set-tnr` | `0`, `1` | temporal filter on/off (QUALITY luma TNR / HYBRID grain filter; `temporal_filter=` in analog.cfg) |
 | `set-sat` | `0..200` (% of the standard level, default 60) | colour saturation |
 | `set-fp16` | `0`, `1` | half-precision decode on CPUs that have it (A/B testing) |
 | `set-gapfill` | `0`, `1` | fill the radio's 6 ms RX pauses |
@@ -128,7 +130,7 @@ Offline decode of a recorded baseband capture (`bbdump`, stored in `sdr/cvbs/cap
 
 ```sh
 cd sdr/cvbs
-cc -O3 -o cvbs_replay cvbs_replay.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c -lm
+cc -O3 -o cvbs_replay cvbs_replay.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c cvbs_yuv.c -lm
 mkdir -p out && ./cvbs_replay captures/r5_pan_1.bbd out -D   # -H: fp16 render (AArch64 with FP16 only)
 ```
 

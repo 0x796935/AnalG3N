@@ -52,8 +52,24 @@ if [ -n "$AARCH64_CC" ]; then
         echo "Built s2_usb3_ctl ($(fsize s2_usb3_ctl) bytes)"
     fi
     if [ -f s2_sdr_daemon.c ]; then
-        $AARCH64_CC -mcpu=cortex-a53 -mno-outline-atomics -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c
+        $AARCH64_CC -mcpu=cortex-a53 -mno-outline-atomics -O3 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c cvbs/cvbs_yuv.c
         echo "Built s2_sdr_daemon ($(fsize s2_sdr_daemon) bytes)"
+    fi
+    # FAST preset radio front end: tinkerglass's receive hook + cleaner (sdr/tg, AGPL-3.0-or-later, see tg/NOTICE)
+    TGBIN="$(dirname "$AARCH64_CC")"
+    if [ -f tg/tg_radio_main.c ] && [ -x "$TGBIN/ld.lld" ]; then
+        (cd tg && $AARCH64_CC -mcpu=cortex-a53 -O3 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fPIE -pie -I. \
+            -o ../s2_tg_radio tg_radio_main.c load.c radio.c pair.c mrc4.c iqlp.c offset.c -lm -ldl)
+        "$TGBIN/llvm-strip" s2_tg_radio
+        echo "Built s2_tg_radio ($(fsize s2_tg_radio) bytes)"
+        TGCC="$TGBIN/clang"; [ -x "$TGCC" ] || TGCC="$(ls "$TGBIN"/clang-[0-9]* | head -n 1)"
+        "$TGCC" --target=armv7em-none-eabi -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -O2 -ffreestanding -fno-builtin \
+            -std=gnu11 -Wall -Wextra -Werror -c -o tg_radio_hook.o tg/hook/hook.c
+        "$TGBIN/ld.lld" -T tg/hook/hook.ld -o tg_radio_hook.elf tg_radio_hook.o
+        "$TGBIN/llvm-objcopy" -O binary tg_radio_hook.elf tg_radio_hook.bin
+        [ "$(fsize tg_radio_hook.bin)" -le 24576 ] || { echo "ERROR: tg_radio_hook.bin over 24 KiB" >&2; exit 1; }
+        echo "Built tg_radio_hook.bin ($(fsize tg_radio_hook.bin) bytes)"
+        cc -O2 -I tg -o tg/test_tg_clean tg/test_tg_clean.c tg/mrc4.c tg/iqlp.c tg/pair.c tg/offset.c -lm 2>/dev/null && ./tg/test_tg_clean | tail -n 1
     fi
 fi
 
@@ -65,7 +81,7 @@ fi
 
 # composite decoder: synthetic ground truth (levels, chroma gain/hue, position, parity, holes, motion)
 if command -v gcc >/dev/null 2>&1; then
-    gcc -O2 -Wall -Wextra cvbs/test_cvbs.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c -lm -o /tmp/test_cvbs_build
+    gcc -O2 -Wall -Wextra cvbs/test_cvbs.c cvbs/cvbs.c cvbs/cvbs_sync.c cvbs/cvbs_line.c cvbs/cvbs_field.c cvbs/cvbs_yuv.c -lm -o /tmp/test_cvbs_build
     /tmp/test_cvbs_build
     rm -f /tmp/test_cvbs_build
 fi

@@ -39,3 +39,9 @@ installer/backups/*
 !installer/backups/.gitkeep
 sdr/dumps/
 sdr/cvbs/captures/
+sdr/s2_tg_radio
+sdr/tg/test_tg_clean
+sdr/tg_radio_hook.bin
+
+# macOS
+.DS_Store

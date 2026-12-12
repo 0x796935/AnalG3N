@@ -110,9 +110,31 @@ static void test_dynamic_offset_resolvers(void)
     g_item_size = SA_ITEM_SIZE;
 }
 
+/* MD5 known-answer vectors + per-firmware GOT-delta table sanity. */
+static void test_md5_fw_table(void)
+{
+    char h[33];
+    sa_md5_buf("", 0, h);          assert(strcmp(h, "d41d8cd98f00b204e9800998ecf8427e") == 0);
+    sa_md5_buf("abc", 3, h);       assert(strcmp(h, "900150983cd24fb0d6963f7d28e17f72") == 0);
+
+    /* Every table entry's set slot is get+8, and selecting it yields the right deltas. */
+    for (size_t i = 0; i < sizeof(SA_FW_TABLE) / sizeof(SA_FW_TABLE[0]); i++) {
+        assert(SA_FW_TABLE[i].got_set == SA_FW_TABLE[i].got_get + 8u);
+        g_got_get_delta = SA_FW_TABLE[i].got_get - SA_FW_TABLE[i].vmt;
+        g_got_set_delta = SA_FW_TABLE[i].got_set - SA_FW_TABLE[i].vmt;
+        assert(g_got_set_delta == g_got_get_delta + 8u);
+    }
+    /* Spot-check the three shipped deltas against fw_offset_finder output. */
+    assert(SA_FW_TABLE[0].got_get - SA_FW_TABLE[0].vmt == 0x2bb78UL);  /* G3 1600  */
+    assert(SA_FW_TABLE[1].got_get - SA_FW_TABLE[1].vmt == 0x128fb0UL); /* G3 62.24 */
+    assert(SA_FW_TABLE[2].got_get - SA_FW_TABLE[2].vmt == 0x122608UL); /* N3 0900  */
+    puts("MD5 vectors + per-firmware GOT table: OK");
+}
+
 int main(void)
 {
     test_dynamic_offset_resolvers();
+    test_md5_fw_table();
 
     int same_datasource = 0;
     g_orig_size = stock_size;

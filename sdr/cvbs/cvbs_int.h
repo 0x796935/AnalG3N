@@ -81,6 +81,7 @@ struct cvbs {
     uint32_t clk_n, clk_s;           /* clicks / samples in the current field */
     int     burst_rej;               /* bursts skipped in a row as outliers */
     float   pal_pol;                 /* PAL V-switch polarity vs line number (EMA of +-1) */
+    float   agree;                   /* HYBRID: EMA of bursts agreeing with the line comb_d before (same phase) */
 
     cvbs_aline_t al[NAL];
     float   sinc[SP][ST];             /* input -> pixel grid: low-pass interpolator */
@@ -106,6 +107,9 @@ struct cvbs {
     uint8_t  yh[2][CVBS_W * CVBS_H_MAX];  /* temporal NR: filtered luma (0..255) of the last field per parity */
     int      yh_ok[2];
     int      gap_cut;                    /* last concealment decision (gaps across strips) */
+    int      yuv;                        /* fields hold YUV rows (cfg.preset == HYBRID) */
+    const uint8_t *grain_prev;           /* HYBRID: last same-parity field for the grain filter, 0 = none */
+    uint8_t  held[CVBS_H_MAX];           /* HYBRID: fields in a row this row was held from history */
 
     int8_t   acq[ACQ_MAX];
     cvbs_stats_t st;
@@ -135,10 +139,19 @@ void   cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *
 void   cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc);
 void   cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvbs_scr_t *sc, uint32_t *dst,
                         uint8_t *yh, int tnr);
+void   cvbs_line_render_yuv(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, uint8_t *dst);   /* HYBRID */
 
 /* cvbs_field.c */
 void   cvbs_conceal(cvbs_t *d, int r0, int r1);
 void   cvbs_field_push(cvbs_t *d);
+const uint32_t *cvbs_hist_k(const cvbs_t *d, int k, int *par);   /* k-th newest presented field (1 = newest) */
+
+/* cvbs_yuv.c (HYBRID fields) */
+void   cvbs_grain_row(uint8_t *cur, const uint8_t *prev);       /* temporal grain filter, one YUV row in place */
+void   cvbs_grain_row_ref(uint8_t *cur, const uint8_t *prev);   /* the same in plain C (tests) */
+void   cvbs_conceal_yuv(cvbs_t *d, int a, int b);
+void   cvbs_render_native_rows_yuv(const cvbs_t *d, uint8_t *dst, int pitch, int r0, int r1);
+void   cvbs_blit_640x360_yuv(const cvbs_t *d, uint32_t *dst, int aspect_16_9);
 
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 static inline int   clampi(int x, int lo, int hi) { return x < lo ? lo : (x > hi ? hi : x); }

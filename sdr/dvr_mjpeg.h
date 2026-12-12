@@ -22,7 +22,7 @@ typedef unsigned long long dvr_u64;
 #define DVR_W          640u
 #define DVR_H          360u
 #define DVR_MAX_FRAMES 36000u  /* ~15 min @ 40 fps per clip */
-#define DVR_JPEG_CAP   (256u * 1024u)
+#define DVR_JPEG_CAP   (1024u * 1024u)  /* high-entropy 640x360 noise frames overflow 256K and get dropped */
 
 /* ---- Standard JPEG Annex K tables (Quality ~80, crisp FPV OSD text) ---- */
 

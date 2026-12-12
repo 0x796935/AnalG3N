@@ -746,6 +746,17 @@ static int g_cv_inited;
 static u32 g_cv_fs;
 static int g_sat_pct = 60;            /* analog.cmd set-sat: colour saturation, % of the standard level */
 static int g_fp16_on = 1;             /* analog.cmd set-fp16 0|1: half-precision decode where the CPU has it (A/B) */
+static int g_preset = 1;              /* 0 QUALITY (ARGB fields), 1 HYBRID (YUV fields, grain filter, default),
+                                         2 FAST (HYBRID decode; sdr-view races the panel beam: SHM3_PRESENT_RACE) */
+static int preset_parse(const char *v)
+{
+    if (starts_with(v, "fast")) return 2;
+    if (starts_with(v, "hybrid")) return 1;
+    s32 n = parse_dec(v);
+    return n == 1 || n == 2 ? n : 0;
+}
+static u32 present_mode_now(void) { return g_preset == 2 ? SHM3_PRESENT_RACE : SHM3_PRESENT_FIELD; }
+static int g_tnr_on = 1;              /* temporal filter: QUALITY luma TNR / HYBRID grain filter */
 static int g_ntsc_vflip = 1;          /* analog.cmd set-ntsc-vflip: NTSC V axis sign, 1 = SMPTE 170M */
 static int g_aspect_16_9  = 0;        /* 0 = 4:3 native FPV (480x360), 1 = 16:9 widescreen (640x360) */
 static volatile int g_show_banner = 0; /* 0 = hide top debug bar (default), 1 = show top 16 px OSD bar */
@@ -804,7 +815,7 @@ static int shm_ensure_mapped(void)
     g_shm->ovl_h        = SHM3_OVL_H;
     g_shm->mode         = 1u;
     g_shm->flags        = g_aspect_16_9 ? 0u : 1u;
-    g_shm->present_mode = SHM3_PRESENT_FIELD;
+    g_shm->present_mode = present_mode_now();
     g_shm->scaler_mode  = __atomic_load_n(&g_scale_native, __ATOMIC_RELAXED) ? SHM3_SCALER_NATIVE2X
                                                                              : SHM3_SCALER_SMOOTH;
     g_shm->active_slot  = 0u;
@@ -864,6 +875,7 @@ static u32 shm3_begin(u32 w, u32 h, u32 frame_h, u32 fmt)
     sl->stride   = SHM3_MAX_W;
     sl->frame_h  = frame_h;
     sl->fmt      = fmt;
+    g_shm->present_mode = present_mode_now();     /* the racer decides per field, before any row is staged */
     __asm__ volatile("dmb ish" ::: "memory");
     __atomic_store_n(&sl->gen, g_shm_gen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_shm->build_slot, s, __ATOMIC_RELEASE);
@@ -892,7 +904,7 @@ static void shm3_commit(u32 s, u32 mode, u32 freq_mhz, s32 sig_db, u32 ant_sel,
     g_shm->hsync_score  = hsync_score;
     g_shm->flags        = flags;
     g_shm->hud_meta     = hud_meta;
-    g_shm->present_mode = SHM3_PRESENT_FIELD;
+    g_shm->present_mode = present_mode_now();
     g_shm->scaler_mode  = __atomic_load_n(&g_scale_native, __ATOMIC_RELAXED) ? SHM3_SCALER_NATIVE2X
                                                                              : SHM3_SCALER_SMOOTH;
     g_shm->frame_ts_us  = t;
@@ -1099,7 +1111,7 @@ static void native_geom(int *rows, int *frame_h, unsigned *fmt)
     int full = 0, par = 0;
     cvbs_native_geometry(g_cv, rows, frame_h, &full);
     cvbs_field(g_cv, NULL, &par);
-    *fmt = full ? 0u : (SHM3_FMT_FIELD | (par ? SHM3_FMT_PARITY : 0u));
+    *fmt = (full ? 0u : (SHM3_FMT_FIELD | (par ? SHM3_FMT_PARITY : 0u))) | (cvbs_is_yuv(g_cv) ? SHM3_FMT_YUV : 0u);
 }
 
 /* publish the finished rows of the open field (rows are final once a strip is done: concealed in place) */
@@ -1324,6 +1336,10 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                      show_banner, rec_pill, dvr_sec);
         shm_commit_draw_buf(0xffffffffu, 1u, freq_mhz, sig_db, ant_sel, hsync_score, seq);
         g_stage_open = 0;
+        /* No SHM3 (e.g. N3 /tmp SELinux): still feed the DVR ring, else every
+         * recording on this path is just a 240-byte AVI header. */
+        dvr_submit_video(cvbs_ok, bb, nbytes, seq, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
+                         show_banner, rec_pill, dvr_sec);
         return;
     }
 
@@ -2082,6 +2098,10 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq, u32 *ant)
                 int v = parse_dec(dv);
                 if (v >= 0 && v <= 3) __atomic_store_n(&g_deinterlace, v, __ATOMIC_RELAXED);
             }
+        } else if (starts_with(line, "preset=")) {
+            g_preset = preset_parse(line + 7);
+        } else if (starts_with(line, "temporal_filter=")) {
+            g_tnr_on = !starts_with(line + 16, "off") && !(line[16] == '0');
         } else if (starts_with(line, "color_sat=")) {
             s32 sp = parse_dec(line + 10);
             g_sat_pct = sp < 0 ? 0 : sp > 200 ? 200 : sp;
@@ -2474,6 +2494,174 @@ static void bb_resume_worker(void)
     futex_wake(&g_bb_wake_seq, 1u);
 }
 
+/* ---- FAST preset radio front end: tinkerglass's receive hook + cleaner (sdr/tg, AGPL) in s2_tg_radio ----
+ * s2_tg_radio loads its own hook into the radio (replacing ours), streams all four antennas at 20 MHz, combines
+ * them (MRC) and writes the FM discriminator, in the format of our own stream, to a shared ring (tg/tg_shm.h).
+ * The main loop copies it into g_bb_ring; the decoder and the display are unchanged. */
+#include "tg/tg_shm.h"
+#define TG_BIN_V   "/vendor/odji/s2_tg_radio"
+#define TG_HOOK_V  "/vendor/odji/tg_radio_hook.bin"
+#define TG_BIN     ODJI_DIR "/s2_tg_radio"
+#define TG_HOOK    ODJI_DIR "/tg_radio_hook.bin"
+#define SYS_kill   129
+#define SIGTERM_   15
+#define WNOHANG_   1
+static volatile u32 g_tg_on;            /* the decoder reads the tinkerglass stream (15.36 MS/s, as the CP's) */
+static volatile s32 g_tg_dbm = -110;
+static int g_tg_loaded;                 /* the radio runs tinkerglass's hook */
+static s64 g_tg_pid = -1;
+static tg_shm_t *g_tg;
+static u64 g_tg_rd;
+static u32 g_tg_sid;
+static u64 g_tg_retry_us;
+
+static const char *tg_path(const char *v, const char *d)
+{
+    s64 f = sys_open(v, O_RDONLY, 0);
+    if (f >= 0) { sys_close((int)f); return v; }
+    return d;
+}
+
+/* Runs s2_tg_radio with up to 5 arguments; wait: its exit code (-1 failed), else its pid */
+static s64 tg_exec5(const char *a1, const char *a2, const char *a3, const char *a4, const char *a5, int wait)
+{
+    const char *argv[7] = { tg_path(TG_BIN_V, TG_BIN), a1, a2, a3, a4, a5, NULL };
+    s64 pid = sc6(SYS_clone, (u64)SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const char *envp[2] = { "PATH=/system/bin:/vendor/bin", NULL };
+        sc6(SYS_execve, (u64)argv[0], (u64)argv, (u64)envp, 0, 0, 0);
+        sc6(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+    }
+    if (!wait) return pid;
+    int status = 0;
+    for (;;) {
+        s64 w = sc6(SYS_wait4, (u64)pid, (u64)&status, 0, 0, 0, 0);
+        if (w == -4) continue;
+        if (w < 0) return -1;
+        break;
+    }
+    return ((status & 0x7f) == 0) ? ((status >> 8) & 0xff) : -1;
+}
+
+/* Our antenna setting in FAST: AUTO all four combined (MRC), DUAL the best pair (the hook picks it, a pair stays
+ * >= 40 ms, pair.c combines), a single antenna the best single one (the hook switches per ms) */
+static u32 g_tg_ants;
+static u32 tg_antennas(u32 ant) { return ant == 0u ? 4u : ant >= 5u ? 2u : 1u; }
+
+static void tg_stop(int to_stock)
+{
+    if (g_tg_pid > 0) {
+        sc6(SYS_kill, (u64)g_tg_pid, SIGTERM_, 0, 0, 0, 0);
+        int status = 0;
+        for (int i = 0; i < 100; i++) {            /* it stops the radio's stream first: give it 2 s */
+            if (sc6(SYS_wait4, (u64)g_tg_pid, (u64)&status, WNOHANG_, 0, 0, 0) != 0) break;
+            sleep_ms(20);
+            if (i == 99) { sc6(SYS_kill, (u64)g_tg_pid, 9, 0, 0, 0, 0); sc6(SYS_wait4, (u64)g_tg_pid, (u64)&status, 0, 0, 0, 0); }
+        }
+        g_tg_pid = -1;
+    }
+    if (__atomic_load_n(&g_tg_on, __ATOMIC_RELAXED)) {
+        bb_pause_worker();
+        __atomic_store_n(&g_tg_on, 0u, __ATOMIC_RELEASE);
+    }
+    if (g_tg) { sys_munmap(g_tg, TG_SHM_HDR + TG_RING); g_tg = NULL; }
+    if (to_stock && g_tg_loaded) {
+        out_str("s2_sdr_daemon: FAST: radio back to stock\n");
+        tg_exec5("stock", NULL, NULL, NULL, NULL, 1);
+        g_tg_loaded = 0;
+    }
+}
+
+/* Radio with tinkerglass's hook, streaming freq: 0, or -1 (the caller retries later) */
+static int tg_start(u32 freq, u32 band, u32 ch, u32 ant)
+{
+    tg_stop(0);
+    if (!g_tg_loaded) {
+        out_str("s2_sdr_daemon: FAST: loading the tinkerglass radio hook...\n");
+        if (tg_exec5("load", tg_path(TG_HOOK_V, TG_HOOK), NULL, NULL, NULL, 1) != 0) {
+            err_str("s2_sdr_daemon: FAST: hook load failed, radio is stock\n");
+            return -1;
+        }
+        g_tg_loaded = 1;
+        g_rf_hooked = 0;
+        __atomic_store_n(&g_cp_ready, 0u, __ATOMIC_RELEASE);
+    }
+    char fb[16], *fp = fb;
+    fp = buf_u64(fp, freq); *fp = 0;
+    sys_unlink(TG_SHM_PATH);
+    g_tg_ants = tg_antennas(ant);
+    const char *an = g_tg_ants == 4u ? "4" : g_tg_ants == 2u ? "2" : "1";
+    g_tg_pid = tg_exec5("stream", "-f", fb, "-a", an, 0);
+    if (g_tg_pid < 0) return -1;
+    for (int i = 0; i < 150 && !g_tg; i++) {     /* the ring file, once the radio streams (3 s at most) */
+        sleep_ms(20);
+        s64 f = sys_open(TG_SHM_PATH, O_RDWR, 0);
+        if (f < 0) continue;
+        void *m = sys_mmap(NULL, TG_SHM_HDR + TG_RING, PROT_READ | PROT_WRITE, MAP_SHARED, (int)f, 0);
+        sys_close((int)f);
+        if (m == (void *)-1) continue;
+        tg_shm_t *t = (tg_shm_t *)m;
+        if (__atomic_load_n(&t->magic, __ATOMIC_ACQUIRE) != TG_SHM_MAGIC) { sys_munmap(m, TG_SHM_HDR + TG_RING); continue; }
+        g_tg = t;
+    }
+    while (g_tg && g_tg->state == TG_ST_STARTING && sc6(SYS_wait4, (u64)g_tg_pid, 0, WNOHANG_, 0, 0, 0) == 0) sleep_ms(20);
+    if (!g_tg || g_tg->state != TG_ST_STREAMING) {
+        err_str("s2_sdr_daemon: FAST: the radio does not stream\n");
+        tg_stop(0);
+        return -1;
+    }
+    g_tg_sid = g_tg->stream_id;
+    g_tg_rd = __atomic_load_n(&g_tg->wr, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_bb_freq,  freq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bb_band,  band, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bb_ch,    ch,   __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bb_ant,   ant,  __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bb_chain, 4u,   __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bb_vmode, 0u,   __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tg_on, 1u, __ATOMIC_RELEASE);
+    bb_signal_epoch(1);
+    bb_resume_worker();
+    out_str(g_tg_ants == 4u ? "s2_sdr_daemon: FAST: tinkerglass radio streaming (4 antennas combined, 20 MHz)\n"
+          : g_tg_ants == 2u ? "s2_sdr_daemon: FAST: tinkerglass radio streaming (best pair combined, 20 MHz)\n"
+                            : "s2_sdr_daemon: FAST: tinkerglass radio streaming (best antenna, 20 MHz)\n");
+    return 0;
+}
+
+/* One pass of the main loop in FAST: 50 ms of copying what the radio writes, frame by frame (one every 0.26 ms),
+ * so the command files are still read 20 times a second. 0, or -1: the stream ended */
+static int tg_pump(void)
+{
+    const u64 until = now_us() + 50000ULL;
+    if (g_tg->stream_id != g_tg_sid || g_tg->state == TG_ST_FAILED || g_tg->state == TG_ST_STOPPED ||
+        sc6(SYS_wait4, (u64)g_tg_pid, 0, WNOHANG_, 0, 0, 0) != 0) return -1;
+    while (now_us() < until) {
+        struct { s64 sec, nsec; } ts = { 0, 20000000 };
+        const u32 seq = __atomic_load_n(&g_tg->seq, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_tg->wr, __ATOMIC_ACQUIRE) == g_tg_rd)
+            sc6(SYS_futex, (u64)&g_tg->seq, 0 /* FUTEX_WAIT, shared */, (u64)seq, (u64)&ts, 0, 0);
+        const u64 wr = __atomic_load_n(&g_tg->wr, __ATOMIC_ACQUIRE);
+        const u8 *ring = (const u8 *)g_tg + TG_SHM_HDR;
+        if (wr - g_tg_rd > TG_RING - (256u << 10)) {  /* we fell behind: what was overwritten becomes a hole */
+            static u8 mk[1024];
+            if (!mk[0]) for (u32 i = 0u; i < sizeof(mk); i += 2u) { mk[i] = 0x7fu; mk[i + 1u] = 0x80u; }
+            bb_ring_push(mk, sizeof(mk));
+            g_tg_rd = wr - (TG_RING / 2u);
+        }
+        while (g_tg_rd < wr) {
+            const u32 off = (u32)(g_tg_rd & (TG_RING - 1u));
+            u32 n = TG_RING - off;
+            if ((u64)n > wr - g_tg_rd) n = (u32)(wr - g_tg_rd);
+            if (n > 65536u) n = 65536u;               /* bb_ring_push wakes the decoder per chunk */
+            bb_ring_push(ring + off, n);
+            g_tg_rd += n;
+        }
+    }
+    g_tg_dbm = g_tg->signal_db;
+    g_tg->locked = __atomic_load_n(&g_pipe_hsync, __ATOMIC_RELAXED) >= 50u;
+    return 0;
+}
+
 /* Stream exact `total` bytes directly from USB 3.0 Bulk IN into g_bb_ring as EVERY 2048 B
  * (133 us!) async URB completes! Remembers 2048 B CherryUSB framing after first transfer so
  * subsequent epochs skip the sync probe and launch all 16 async URBs immediately! */
@@ -2829,7 +3017,7 @@ static int cpu_has_fp16(void)
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 {
     u32 cp_on   = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
-    u32 want_fs = (vmode == 1u) ? 7680000u : (cp_on ? 15360000u : 10240000u);
+    u32 want_fs = (vmode == 1u) ? 7680000u : ((cp_on || g_tg_on) ? 15360000u : 10240000u);
     int deint   = __atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
     cvbs_cfg_t c;
     c.fs         = want_fs;
@@ -2839,7 +3027,8 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.invert     = g_invert_fm;
     c.ntsc_vsign = g_ntsc_vflip ? 1 : -1;
     c.parfor     = g_par_ok ? parfor_dispatch : NULL;
-    c.no_tnr     = 0;
+    c.no_tnr     = !g_tnr_on;
+    c.preset     = g_preset ? CVBS_PRESET_HYBRID : CVBS_PRESET_QUALITY;
     c.sat_pct    = g_sat_pct;
     c.fp16       = g_fp16_on && cpu_has_fp16();
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
@@ -2866,6 +3055,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 
 static s32 compute_rssi_dbm(u32 pk_iq)
 {
+    if (__atomic_load_n(&g_tg_on, __ATOMIC_RELAXED)) return g_tg_dbm;   /* FAST: s2_tg_radio's estimate */
     s32 gain_atten_db = (g_rf_gain_idx >= 13) ? -5 : ((12 - g_rf_gain_idx) * 2);
     s32 dbm = -112 + approx_20log10(pk_iq * 6u + 1u) - 10 + gain_atten_db;
     if (dbm < -115) dbm = -115;
@@ -3068,7 +3258,7 @@ static void demod_worker_main(void)
                 __atomic_store_n(&g_st_chain, cur_chain, __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_dual_fb, (u32)(g_dual_fallback ? 1 : 0), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_valid, 1u, __ATOMIC_RELAXED);
-                pp = buf_str(pp, "[perf] mode=V10 vm="); pp = buf_u64(pp, (u64)cur_vmode); pp = buf_str(pp, " fp16="); pp = buf_u64(pp, (u64)(g_fp16_on && cpu_has_fp16()));
+                pp = buf_str(pp, "[perf] mode=V10 vm="); pp = buf_u64(pp, (u64)cur_vmode); pp = buf_str(pp, " fp16="); pp = buf_u64(pp, (u64)(g_fp16_on && cpu_has_fp16())); pp = buf_str(pp, " preset="); pp = buf_u64(pp, (u64)g_preset);
                 pp = buf_str(pp, " std="); pp = buf_str(pp, st->std == CVBS_PAL ? "PAL" : "NTSC");
                 pp = buf_str(pp, " il="); pp = buf_u64(pp, (u64)st->interlaced);
                 pp = buf_str(pp, " clr="); pp = buf_u64(pp, (u64)st->color);
@@ -3535,7 +3725,17 @@ int c_main(int argc, char **argv)
                             int fresh = !was_analog || fd < 0; /* radio not yet set up for this mode */
                             /* Already analog with a live fd (menu Apply): skip the probe, its 100 ms drain
                              * laps the warm ring. The stream loop detects a dead link. */
-                            if (!fresh || ensure_analog_rf(&fd) == 0) {
+                            if (0 && g_preset == 2) {
+                                /* Legacy external s2_tg_radio disabled: FAST now uses AnalG3N's
+                                 * Sparrow2 CP offload directly (half the E3T CPU, instant switch). */
+                                if (fd >= 0) { close_sparrow2_bulk10(fd); fd = -1; g_usb_2k_framing = 0; }
+                                if (!g_tg_on || __atomic_load_n(&g_bb_freq, __ATOMIC_RELAXED) != cur_freq) {
+                                    if (!was_analog) sys_unlink(PATH_ANALOG_ON);   /* the load takes seconds */
+                                    g_tg_retry_us = (tg_start(cur_freq, cur_band, cur_ch, cur_ant) == 0) ? 0ULL : now_us();
+                                }
+                                cur_mode = 1;
+                                write_analog_status(0, cur_dbm, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                            } else if (!fresh || ensure_analog_rf(&fd) == 0) {
                                 u32 rb = 0, tres[2] = {0};
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
@@ -3625,14 +3825,20 @@ int c_main(int argc, char **argv)
                             g_rf_gain_idx = 12;
                             g_agc_hi_streak = 0u;
                             g_agc_low_streak = 0u;
-                            if (was_active) {
+                            if (g_tg_loaded || g_tg_pid > 0) {
+                                tg_stop(1);
+                                sys_unlink(PATH_ANALOG_ON);
+                                shm_close_digital();
+                            } else if (was_active) {
                                 revert_to_stock_digital(&fd);
                             } else {
                                 shm_close_digital();
                             }
                             write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                         } else if (starts_with(line, "search ")) {
-                            if (ensure_analog_rf(&fd) == 0) {
+                            if (g_preset == 2) {
+                                out_str("s2_sdr_daemon: FAST: band scan needs HYBRID or QUALITY\n");   /* ponytail: TG hook has no scan */
+                            } else if (ensure_analog_rf(&fd) == 0) {
                                 pipe_drain();
                                 if (g_rf_gain_mode == 0 && g_rf_gain_idx != 12) {
                                     apply_rf_gain_idx(fd, 12); /* full sensitivity during band scan */
@@ -3718,6 +3924,8 @@ int c_main(int argc, char **argv)
                                     g_ant_probe_rem = 1u;
                                 }
                             }
+                            if (g_preset == 2 && g_tg_on && tg_antennas(cur_ant) != g_tg_ants)   /* FAST: new stream */
+                                g_tg_retry_us = (tg_start(cur_freq, cur_band, cur_ch, cur_ant) == 0) ? 0ULL : now_us();
                         } else if (starts_with(line, "set-gain ")) {
                             int gidx = -1;
                             if (sdr_gain_parse(line + 9, &gidx)) {
@@ -3843,8 +4051,16 @@ int c_main(int argc, char **argv)
                             g_gapfill = (parse_dec(line + 12) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-dcfit ")) {
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
+                        } else if (starts_with(line, "set-bigreq ")) {
+                            g_bigreq = (parse_dec(line + 11) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
                             g_ntsc_vflip = parse_dec(line + 15) ? 1 : 0;
+                        } else if (starts_with(line, "set-preset ")) {
+                            g_preset = preset_parse(line + 11);
+                            /* QUALITY / HYBRID / FAST all share AnalG3N's Sparrow2 CP hook now:
+                             * zero RX reboot/reflash on preset switch, instant SHM3 present_mode change. */
+                        } else if (starts_with(line, "set-tnr ")) {
+                            g_tnr_on = parse_dec(line + 8) ? 1 : 0;
                         } else if (starts_with(line, "set-fp16 ")) {
                             g_fp16_on = parse_dec(line + 9) ? 1 : 0;
                         } else if (starts_with(line, "set-sat ")) {
@@ -3974,7 +4190,23 @@ int c_main(int argc, char **argv)
         /* 3. If in ANALOG mode, stream continuous 8 KiB (0.53 ms!) FM-S8 chunks via CMD_IQ_FIELD_FM
          * directly into our 1 MiB lock-free circular ring (g_bb_ring) with ZERO blocking FIFO!
          * Demod worker beam-races half-fields live (~10 ms PAL / ~8.3 ms NTSC) with <133 us wake! */
-        if (cur_mode == 1 && fd >= 0) {
+        if (0 && cur_mode == 1 && g_preset == 2) {
+            if (g_tg_on) {
+                if (tg_pump() != 0) {
+                    err_str("s2_sdr_daemon: FAST: radio stream ended, restarting it\n");
+                    tg_stop(0);
+                    g_tg_loaded = 0;                /* load again: the hook may be gone */
+                    g_tg_retry_us = now_us();
+                }
+            } else if (now_us() - g_tg_retry_us >= 2000000ULL) {
+                if (tg_start(cur_freq, cur_band, cur_ch, cur_ant) != 0) {
+                    g_tg_retry_us = now_us();
+                    write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
+                }
+            } else {
+                sleep_ms(50);
+            }
+        } else if (cur_mode == 1 && fd >= 0) {
             int is_probe = 0;
             u32 asel;
             const u32 sel_ant = (cur_ant >= 5u && g_dual_fallback) ? 0u : cur_ant;
